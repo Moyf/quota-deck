@@ -1,0 +1,276 @@
+'use strict'
+
+// GLM Coding Plan + OpenAI Codex 配额数据层。
+// 接口、认证来源、重试与“沿用上次成功数据”的语义移植自
+// projects/glm-quota-monitor/dual-quota.py，保持两边行为一致。
+
+const path = require('node:path')
+
+const GLM_URL = 'https://open.bigmodel.cn/api/monitor/usage/quota/limit'
+const CODEX_URL = 'https://chatgpt.com/backend-api/wham/usage'
+const CODEX_RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
+const DEFAULT_TIMEOUT_MS = 15000
+const DEFAULT_ATTEMPTS = 3
+const RETRY_BASE_DELAY_MS = 2000
+
+const HOUR_MS = 3600 * 1000
+const DAY_MS = 24 * HOUR_MS
+// 时间进度预估层的窗口时长：GLM / Codex 5h 窗口，周窗口 7 天。
+const FIVE_HOUR_MS = 5 * HOUR_MS
+const WEEKLY_MS = 7 * DAY_MS
+
+function toEpochMs(value) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric) || numeric <= 0) return null
+  // GLM 的 nextResetTime 是毫秒，Codex 的 reset_at 是秒；
+  // 用 2001 年之后才可能出现的毫秒量级（>1e12）区分两种单位。
+  return numeric > 1e12 ? numeric : numeric * 1000
+}
+
+function clampPercent(value) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return 0
+  return Math.min(100, Math.max(0, numeric))
+}
+
+function optionalCount(value) {
+  const numeric = Number(value)
+  return Number.isFinite(numeric) ? numeric : null
+}
+
+function errorMessage(error) {
+  const text = error instanceof Error ? error.message : String(error ?? '未知错误')
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text
+}
+
+// --- 认证加载 ---------------------------------------------------------------
+
+function parseEnvText(text) {
+  const result = {}
+  for (const line of String(text).split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const at = trimmed.indexOf('=')
+    if (at <= 0) continue
+    result[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1).trim()
+  }
+  return result
+}
+
+async function readJson(ctx, file) {
+  return JSON.parse(await ctx.readFile(file, 'utf8'))
+}
+
+async function loadGlmKey(ctx) {
+  const fromEnv = typeof ctx.env?.GLM_API_KEY === 'string' ? ctx.env.GLM_API_KEY.trim() : ''
+  if (fromEnv) return fromEnv
+  const fromApp = await ctx.readStoredGlmKey?.()
+  if (fromApp) return fromApp
+  try {
+    const envFile = parseEnvText(await ctx.readFile(path.join(ctx.projectDir, '.env'), 'utf8'))
+    const fromFile = typeof envFile.GLM_API_KEY === 'string' ? envFile.GLM_API_KEY.trim() : ''
+    if (fromFile) return fromFile
+  } catch {
+    // .env 缺失不是错误：继续回退到下一个来源。
+  }
+  throw new Error('请在右键菜单配置 API Key')
+}
+
+async function loadCodexAuth(ctx) {
+  let tokens
+  try {
+    tokens = (await readJson(ctx, path.join(ctx.home, '.codex', 'auth.json'))).tokens
+  } catch {
+    throw new Error('未找到 Codex 登录信息（~/.codex/auth.json），请先 codex login')
+  }
+  const accessToken = typeof tokens?.access_token === 'string' ? tokens.access_token.trim() : ''
+  const accountId = typeof tokens?.account_id === 'string' ? tokens.account_id.trim() : ''
+  if (!accessToken || !accountId) throw new Error('Codex 认证信息不完整，请重新登录')
+  return { accessToken, accountId }
+}
+
+// --- 抓取与解析 -------------------------------------------------------------
+
+async function fetchJson(ctx, url, headers) {
+  let response
+  try {
+    response = await ctx.fetch(url, {
+      headers,
+      redirect: 'error',
+      signal: ctx.timeoutMs ? AbortSignal.timeout(ctx.timeoutMs) : undefined
+    })
+  } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError'))
+      throw new Error('请求超时')
+    throw new Error('网络请求失败')
+  }
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403)
+      throw new Error(`认证失败（HTTP ${response.status}，key 无效或过期）`)
+    throw new Error(`HTTP ${response.status}`)
+  }
+  try {
+    return await response.json()
+  } catch {
+    throw new Error('响应不是有效 JSON')
+  }
+}
+
+// 维护者确认的展示映射：GLM 的 TIME_LIMIT 显示为「MCP 余额」。
+function glmLimitLabel(type) {
+  if (type === 'TIME_LIMIT') return 'MCP 余额'
+  if (type === 'MCP_LIMIT') return 'MCP 调用配额'
+  return type || '其他配额'
+}
+
+function parseGlmPayload(payload) {
+  if (!payload || typeof payload !== 'object') throw new Error('响应格式异常')
+  if (!payload.success) throw new Error('GLM 接口拒绝了查询')
+  const data = payload.data || {}
+  const limits = Array.isArray(data.limits) ? data.limits : []
+  const tokenLimit =
+    limits.find((limit) => limit && typeof limit === 'object' && limit.type === 'TOKENS_LIMIT') ||
+    null
+  const others = limits.filter(
+    (limit) => limit && typeof limit === 'object' && limit.type !== 'TOKENS_LIMIT'
+  )
+  return {
+    level: typeof data.level === 'string' ? data.level : '',
+    tokenWindow: tokenLimit
+      ? {
+          usedPercent: clampPercent(tokenLimit.percentage),
+          resetAt: toEpochMs(tokenLimit.nextResetTime),
+          periodMs: FIVE_HOUR_MS
+        }
+      : null,
+    others: others.map((limit) => ({
+      type: String(limit.type || ''),
+      label: glmLimitLabel(String(limit.type || '')),
+      total: optionalCount(limit.usage) ?? 0,
+      current: optionalCount(limit.currentValue) ?? 0,
+      remaining: optionalCount(limit.remaining) ?? 0
+    }))
+  }
+}
+
+const CODEX_WINDOW_IDS = ['primary_window', 'secondary_window']
+
+// Prolite 档位没有 5h 窗口：接口的 primary_window 就是每周配额，直接按每周显示。
+function codexWindowLabel(id, planType) {
+  if (id === 'secondary_window') return '周窗口'
+  return planType === 'prolite' ? '每周' : '5h 窗口'
+}
+
+function codexPeriodMs(id, planType) {
+  if (id === 'secondary_window') return WEEKLY_MS
+  return planType === 'prolite' ? WEEKLY_MS : FIVE_HOUR_MS
+}
+
+function parseCodexPayload(payload) {
+  const rateLimit = payload?.rate_limit
+  if (!rateLimit || typeof rateLimit !== 'object') throw new Error('未获取到配额数据')
+  const planType = typeof payload?.plan_type === 'string' ? payload.plan_type : ''
+  const windows = []
+  for (const id of CODEX_WINDOW_IDS) {
+    const window = rateLimit[id]
+    if (!window || typeof window !== 'object') continue
+    windows.push({
+      id,
+      label: codexWindowLabel(id, planType),
+      usedPercent: clampPercent(window.used_percent),
+      resetAt: toEpochMs(window.reset_at),
+      periodMs: codexPeriodMs(id, planType)
+    })
+  }
+  const credits = payload?.rate_limit_reset_credits?.available_count
+  return {
+    planType,
+    windows,
+    credits: optionalCount(credits)
+  }
+}
+
+async function fetchGlmQuota(ctx) {
+  const key = await loadGlmKey(ctx)
+  const payload = await fetchJson(ctx, GLM_URL, {
+    Authorization: key,
+    'Accept-Language': 'en-US,en'
+  })
+  return parseGlmPayload(payload)
+}
+
+async function fetchCodexQuota(ctx) {
+  const { accessToken, accountId } = await loadCodexAuth(ctx)
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'ChatGPT-Account-Id': accountId,
+    Accept: 'application/json',
+    'User-Agent': 'Mozilla/5.0',
+    Origin: 'https://chatgpt.com',
+    Referer: 'https://chatgpt.com/'
+  }
+  const data = parseCodexPayload(await fetchJson(ctx, CODEX_URL, headers))
+  if (data.credits > 0) {
+    try {
+      const details = await fetchJson(
+        { ...ctx, timeoutMs: Math.min(ctx.timeoutMs ?? 3000, 3000) },
+        CODEX_RESET_CREDITS_URL,
+        headers
+      )
+      if (Array.isArray(details?.credits)) {
+        data.creditExpiries = details.credits
+          .filter((credit) => credit?.status === 'available')
+          .map(({ expires_at: expiry }) => {
+            const timestamp = typeof expiry === 'string' && expiry.includes('T')
+              ? Date.parse(expiry)
+              : toEpochMs(expiry)
+            return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= 8.64e15
+              ? timestamp
+              : null
+          })
+      }
+    } catch {
+      // 明细是可选信息；不覆盖已有券数，也不让用量查询失败。
+    }
+  }
+  return data
+}
+
+async function runProvider(ctx, fetchOne) {
+  const attempts = Math.max(1, Number(ctx.attempts) || DEFAULT_ATTEMPTS)
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return { data: await fetchOne(ctx), error: null }
+    } catch (error) {
+      if (attempt >= attempts) return { data: null, error: errorMessage(error) }
+      await ctx.sleep(RETRY_BASE_DELAY_MS * attempt)
+    }
+  }
+  return { data: null, error: '未知错误' }
+}
+
+// 并行抓取各家配额；每家独立重试，失败不影响其他家。
+async function fetchQuota(ctx) {
+  const [glm, codex] = await Promise.all([
+    runProvider(ctx, fetchGlmQuota),
+    runProvider(ctx, fetchCodexQuota)
+  ])
+  return { glm, codex }
+}
+
+module.exports = {
+  GLM_URL,
+  CODEX_URL,
+  CODEX_RESET_CREDITS_URL,
+  FIVE_HOUR_MS,
+  WEEKLY_MS,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_ATTEMPTS,
+  toEpochMs,
+  clampPercent,
+  parseGlmPayload,
+  parseCodexPayload,
+  fetchGlmQuota,
+  fetchCodexQuota,
+  fetchQuota
+}

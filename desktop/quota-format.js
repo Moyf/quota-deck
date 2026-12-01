@@ -1,0 +1,132 @@
+;(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory()
+  else root.QuotaFormat = factory()
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  // 与 dual-quota.py 一致的颜色阈值：>=90 红，>=75 黄，其余绿。
+  function levelForUsed(used) {
+    return used >= 90 ? 'red' : used >= 75 ? 'yellow' : 'green'
+  }
+
+  function pad2(value) {
+    return String(value).padStart(2, '0')
+  }
+
+  function formatCountdown(msRemaining) {
+    if (!Number.isFinite(msRemaining) || msRemaining <= 0) return '即将重置'
+    const totalMinutes = Math.floor(msRemaining / 60000)
+    const days = Math.floor(totalMinutes / 1440)
+    const hours = Math.floor((totalMinutes % 1440) / 60)
+    const minutes = totalMinutes % 60
+    if (days) return `${days}天${pad2(hours)}小时${pad2(minutes)}分`
+    return `${hours}小时${pad2(minutes)}分`
+  }
+
+  // 本机时区显示 MM-DD HH:mm；倒计时是相对时长，不受时区影响。
+  function formatDateTime(epochMs) {
+    if (!Number.isFinite(epochMs)) return ''
+    const date = new Date(epochMs)
+    return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  }
+
+  function formatClock(epochMs) {
+    if (!Number.isFinite(epochMs)) return '—'
+    const date = new Date(epochMs)
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  }
+
+  const HOUR_MS = 3600 * 1000
+  const DAY_MS = 24 * HOUR_MS
+
+  // 本机时区 MM-DD，用于按天分块的日期标签。
+  function formatMonthDay(epochMs) {
+    const date = new Date(epochMs)
+    return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+  }
+
+  // 重置券摘要左侧文案：最近一张可用券距到期还有多久。
+  function creditExpiryLabel(expiries = [], now) {
+    const current = Number.isFinite(now) ? now : Date.now()
+    const next = Math.min(...expiries.filter(Number.isFinite))
+    if (!Number.isFinite(next)) return '下次重置时间未知'
+    const left = next - current
+    if (left <= 0) return '重置券即将到期'
+    if (left >= DAY_MS) return `下次重置 ${Math.floor(left / DAY_MS)} 天后`
+    return left >= HOUR_MS ? `下次重置 ${Math.floor(left / HOUR_MS)} 小时后` : '重置券 1 小时内到期'
+  }
+
+  // 当前周期内到期、且尚未过期的重置券；同一天到期的只保留最早一张。
+  // percent 是到期时刻在周期中的位置，用来把标记画到进度条上。
+  function inPeriodResets(expiries, resetAt, periodMs, now) {
+    const current = Number.isFinite(now) ? now : Date.now()
+    if (!Number.isFinite(resetAt) || !Number.isFinite(periodMs) || periodMs <= 0) return []
+    const start = resetAt - periodMs
+    const seen = new Set()
+    const result = []
+    for (const expiry of (expiries || []).filter(Number.isFinite).sort((a, b) => a - b)) {
+      if (expiry <= current || expiry >= resetAt) continue
+      const day = Math.floor((expiry - start) / DAY_MS)
+      if (seen.has(day)) continue
+      seen.add(day)
+      result.push({ percent: ((expiry - start) / periodMs) * 100, at: expiry })
+    }
+    return result
+  }
+
+  function creditExpiryTooltip(count, expiries = []) {
+    const groups = new Map()
+    let known = 0
+    for (const expiry of expiries.filter(Number.isFinite).sort((a, b) => a - b).slice(0, count)) {
+      const date = new Date(expiry)
+      const label = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+      groups.set(label, (groups.get(label) || 0) + 1)
+      known++
+    }
+    const lines = [...groups].map(([date, total]) => `${date} · ${total} 张`)
+    if (!known) return '到期日期未知'
+    if (known < count) lines.push(`${count - known} 张到期日期未知`)
+    return `重置券到期日期\n${lines.join('\n')}`
+  }
+
+  function formatRefreshIn(msRemaining) {
+    if (!Number.isFinite(msRemaining) || msRemaining <= 0) return '即将刷新'
+    const minutes = Math.round(msRemaining / 60000)
+    return minutes >= 1 ? `${minutes} 分钟后刷新` : '1 分钟内刷新'
+  }
+
+  // 时间进度：按窗口已流逝时间比例推算的「预期用量」。
+  // 例：5h 窗口走到第 3 小时 → 60%。用于对比实际用量是快是慢。
+  function expectedPercent(resetAt, periodMs, now) {
+    const current = Number.isFinite(now) ? now : Date.now()
+    if (!Number.isFinite(resetAt) || !Number.isFinite(periodMs) || periodMs <= 0) return null
+    const elapsed = periodMs - (resetAt - current)
+    return Math.min(100, Math.max(0, (elapsed / periodMs) * 100))
+  }
+
+  // 信用额度类数字：整数原样，小数保留最多两位。
+  function formatNumber(value) {
+    const numeric = Number(value)
+    if (!Number.isFinite(numeric)) return '—'
+    if (Number.isInteger(numeric)) return String(numeric)
+    return String(Math.round(numeric * 100) / 100)
+  }
+
+  function isGlmKeyError(error) {
+    return /请在右键菜单配置 API Key|GLM API Key|认证失败/.test(error || '')
+  }
+
+  return {
+    isGlmKeyError,
+    levelForUsed,
+    formatCountdown,
+    formatDateTime,
+    formatClock,
+    creditExpiryTooltip,
+    formatMonthDay,
+    creditExpiryLabel,
+    inPeriodResets,
+    DAY_MS,
+    formatRefreshIn,
+    expectedPercent,
+    formatNumber
+  }
+})

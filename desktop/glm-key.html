@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; form-action 'none'">
+  <title>配置 GLM API Key</title>
+  <link rel="stylesheet" href="quota.css">
+  <link rel="stylesheet" href="glm-key.css">
+</head>
+<body class="key-dialog">
+  <form id="key-form">
+    <label for="key">GLM API Key</label>
+    <p id="key-hint">只在本机加密保存。已有 Key 不会回填；留空保存可清除应用内保存的 Key。</p>
+    <input id="key" type="password" autocomplete="new-password" spellcheck="false"
+      maxlength="512" aria-describedby="key-hint" autofocus>
+    <p id="key-error" role="alert" hidden></p>
+    <div class="key-actions">
+      <button id="cancel" type="button">取消</button>
+      <button id="save" type="submit">保存</button>
+    </div>
+  </form>
+  <script src="glm-key.js"></script>
+</body>
+</html>

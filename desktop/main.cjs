@@ -1,0 +1,1090 @@
+'use strict'
+
+const fs = require('node:fs/promises')
+const assert = require('node:assert/strict')
+const os = require('node:os')
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session } = require('electron')
+const { fetchQuota } = require('../src/quota.cjs')
+const { createGlmKeyStore } = require('./glm-key-store.cjs')
+const QuotaFormat = require('./quota-format.js')
+const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
+const {
+  FONT_SIZES,
+  THEMES,
+  CARD_OPACITIES,
+  PROVIDER_IDS,
+  normalizePreferences,
+  applyPreferencesPatch
+} = require('./preferences.cjs')
+const { demoQuota } = require('./demo.cjs')
+
+const smoke = process.argv.includes('--smoke-test')
+const demo = smoke || process.argv.includes('--demo')
+app.setName(demo ? 'Quota Deck Demo' : 'Quota Deck')
+// smoke 的用户数据目录由启动脚本创建并在跑完后删除；直接运行且未指定时退回系统临时目录。
+const smokeUserData =
+  process.env.QUOTA_DECK_SMOKE_DIR ||
+  path.join(os.tmpdir(), `quota-deck-community-smoke-${process.pid}`)
+app.setPath(
+  'userData',
+  smoke
+    ? smokeUserData
+    : path.join(app.getPath('appData'), demo ? 'quota-deck-community-demo' : 'quota-deck-community')
+)
+const layoutFile = path.join(app.getPath('userData'), 'layout.json')
+const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
+const keyDialogFile = path.join(__dirname, 'glm-key.html')
+const iconDir = path.join(__dirname, '..', 'assets')
+const appIconPath = path.join(iconDir, process.platform === 'win32' ? 'icon.ico' : 'icon.png')
+
+const INTERVAL_CHOICES = [1, 5, 10, 30]
+const DEFAULT_INTERVAL = 5
+const PROVIDER_LABELS = { glm: 'GLM Coding Plan', codex: 'OpenAI Codex' }
+const TASKBAR_REASSERT_MS = 2000
+
+let win
+let keyDialog
+let keyDialogUrl
+let keySaving = false
+let glmKeyRevision = 0
+let tray
+let intervalMinutes = DEFAULT_INTERVAL
+let locked = false
+let alwaysOnTop = true
+let preferences = normalizePreferences(null)
+let providers = { glm: null, codex: null }
+let refreshing = false
+let refreshAfterCurrent = false
+let fetchedAt = null
+let nextRefreshAt = null
+let refreshTimer = null
+let gesture = null
+let saveTimer
+let saving = Promise.resolve()
+let storageError = false
+let quitting = false
+let shutdownStarted = false
+
+function buildContext() {
+  return {
+    fetch: (url, options) => fetch(url, options),
+    readFile: (file) => fs.readFile(file, 'utf8'),
+    readStoredGlmKey: glmKeyStore.read,
+    env: process.env,
+    home: os.homedir(),
+    projectDir: path.resolve(__dirname, '..'),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    timeoutMs: 15000,
+    attempts: 3
+  }
+}
+
+function state() {
+  return {
+    demo,
+    locked,
+    alwaysOnTop,
+    intervalMinutes,
+    refreshing,
+    preferences,
+    providers,
+    fetchedAt,
+    nextRefreshAt
+  }
+}
+
+function traySummary() {
+  const part = (label, provider, summarize) => {
+    if (!provider) return `${label} …`
+    if (provider.error && !provider.data) return `${label} 离线`
+    const { used, resetAt } = summarize(provider.data)
+    const usedText = Number.isFinite(used) ? `${Math.round(used)}%` : '—'
+    const resetText = Number.isFinite(resetAt)
+      ? `，${QuotaFormat.formatCountdown(resetAt - Date.now())}后重置`
+      : ''
+    const staleText = provider.error ? '（沿用旧数据）' : ''
+    return `${label} ${usedText}${resetText}${staleText}`
+  }
+  return [
+    `${demo ? '演示 · ' : ''}Quota Deck`,
+    part('GLM', providers.glm, (data) => ({
+      used: data?.tokenWindow?.usedPercent,
+      resetAt: data?.tokenWindow?.resetAt
+    })),
+    part('Codex', providers.codex, (data) => ({
+      used: data?.windows?.[0]?.usedPercent,
+      resetAt: data?.windows?.[0]?.resetAt
+    }))
+  ].join(' · ')
+}
+
+function publish() {
+  if (win && !win.isDestroyed()) win.webContents.send('quota:update', state())
+  if (tray) tray.setToolTip(traySummary())
+}
+
+function saveLayout() {
+  if (demo || !win || win.isDestroyed()) return
+  const data = { bounds: win.getBounds(), alwaysOnTop, locked, intervalMinutes, preferences }
+  saving = saving
+    .catch(() => {})
+    .then(async () => {
+      await fs.mkdir(path.dirname(layoutFile), { recursive: true })
+      await fs.writeFile(`${layoutFile}.next`, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+      await fs.rename(`${layoutFile}.next`, layoutFile)
+      storageError = false
+    })
+    .catch(() => {
+      storageError = true
+    })
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(saveLayout, 300)
+}
+
+function stopGesture() {
+  if (!gesture) return
+  gesture = null
+  scheduleSave()
+}
+
+function setLocked(value) {
+  stopGesture()
+  locked = Boolean(value)
+  scheduleSave()
+  publish()
+}
+
+function setPreferences(update) {
+  preferences = applyPreferencesPatch(preferences, update)
+  scheduleSave()
+  publish()
+}
+
+// skipTaskbar 只删除一次任务栏按钮；explorer 重启后任务栏会重新登记可见窗口，
+// 定期重申，让托盘成为唯一入口。
+function keepOffTaskbar() {
+  if (win && !win.isDestroyed()) win.setSkipTaskbar(true)
+}
+
+function show() {
+  if (win.isMinimized()) win.restore()
+  win.showInactive()
+}
+
+function scheduleNextRefresh() {
+  clearTimeout(refreshTimer)
+  nextRefreshAt = Date.now() + intervalMinutes * 60000
+  refreshTimer = setTimeout(() => void refresh(), intervalMinutes * 60000)
+  publish()
+}
+
+async function refresh(context) {
+  if (refreshing) return
+  refreshing = true
+  const glmRevision = glmKeyRevision
+  publish()
+  try {
+    if (demo && !smoke) {
+      providers = demoQuota()
+      fetchedAt = Date.now()
+    } else {
+      const result = await fetchQuota(context || buildContext())
+      const now = Date.now()
+      for (const name of PROVIDER_IDS) {
+        if (name === 'glm' && glmRevision !== glmKeyRevision) continue
+        const previous = providers[name]
+        if (result[name].error) {
+          // 查询失败沿用上次成功数据，只在备注里说明，不冒充新数据。
+          providers[name] = {
+            data: previous?.data || null,
+            dataAt: previous?.dataAt || null,
+            error: result[name].error
+          }
+        } else {
+          providers[name] = { data: result[name].data, dataAt: now, error: null }
+        }
+      }
+      fetchedAt = now
+    }
+    if (process.env.QUOTA_DECK_DEBUG)
+      console.log(
+        `[refresh] glm=${providers.glm?.error || 'ok'} codex=${providers.codex?.error || 'ok'}`
+      )
+  } finally {
+    refreshing = false
+    if (refreshAfterCurrent && !shutdownStarted) {
+      refreshAfterCurrent = false
+      refreshNow()
+    } else scheduleNextRefresh()
+  }
+}
+
+function refreshNow() {
+  clearTimeout(refreshTimer)
+  if (refreshing) {
+    refreshAfterCurrent = true
+    return
+  }
+  void refresh()
+}
+
+function setIntervalMinutes(minutes) {
+  if (!INTERVAL_CHOICES.includes(minutes)) return
+  intervalMinutes = minutes
+  scheduleSave()
+  scheduleNextRefresh()
+}
+
+function diagnosticsItems() {
+  const items = []
+  for (const [name, label] of [
+    ['glm', 'GLM'],
+    ['codex', 'Codex']
+  ]) {
+    const provider = providers[name]
+    if (!provider) continue
+    if (provider.error && !(name === 'glm' && QuotaFormat.isGlmKeyError(provider.error))) {
+      const text = provider.error.length > 48 ? `${provider.error.slice(0, 48)}…` : provider.error
+      items.push({ label: `${label}：${text}`, enabled: false })
+    }
+  }
+  return items
+}
+
+function menu() {
+  return Menu.buildFromTemplate([
+    ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
+    { label: '立即刷新', click: refreshNow },
+    ...(!demo || smoke ? [{ label: '配置 GLM API Key', click: openGlmKeyDialog }] : []),
+    {
+      label: '刷新间隔',
+      submenu: INTERVAL_CHOICES.map((minutes) => ({
+        label: `${minutes} 分钟`,
+        type: 'radio',
+        checked: intervalMinutes === minutes,
+        click: () => setIntervalMinutes(minutes)
+      }))
+    },
+    { type: 'separator' },
+    {
+      label: '主题',
+      submenu: Object.entries(THEMES).map(([id, label]) => ({
+        label,
+        type: 'radio',
+        checked: preferences.theme === id,
+        click: () => setPreferences({ theme: id })
+      }))
+    },
+    {
+      label: '字号',
+      submenu: Object.entries(FONT_SIZES).map(([size, value]) => ({
+        label: `${value.label}（${value.px}px）`,
+        type: 'radio',
+        checked: preferences.fontSize === size,
+        click: () => setPreferences({ fontSize: size })
+      }))
+    },
+    {
+      label: '卡片不透明度',
+      submenu: Object.entries(CARD_OPACITIES).map(([id, value]) => ({
+        label: `${value.label}（${Math.round(value.alpha * 100)}%）`,
+        type: 'radio',
+        checked: preferences.cardOpacity === id,
+        click: () => setPreferences({ cardOpacity: id })
+      }))
+    },
+    {
+      label: '显示 MCP 余额',
+      type: 'checkbox',
+      checked: preferences.showMcp,
+      click: () => setPreferences({ showMcp: !preferences.showMcp })
+    },
+    {
+      label: 'Codex 按天显示',
+      type: 'checkbox',
+      checked: preferences.codexDaily,
+      click: () => setPreferences({ codexDaily: !preferences.codexDaily })
+    },
+    { type: 'separator' },
+    {
+      label: '显示供应商',
+      submenu: PROVIDER_IDS.map((id) => ({
+        label: PROVIDER_LABELS[id],
+        type: 'checkbox',
+        checked: preferences.visible.includes(id),
+        click: () => {
+          const current = preferences.visible
+          const next = current.includes(id)
+            ? current.filter((item) => item !== id)
+            : [...current, id]
+          // 至少保留一家：取消最后一家时菜单勾选由回推状态恢复。
+          setPreferences({ visible: next })
+        }
+      }))
+    },
+    {
+      label: '锁定位置和大小',
+      type: 'checkbox',
+      checked: locked,
+      click: () => {
+        show()
+        setLocked(!locked)
+      }
+    },
+    {
+      label: '始终置顶',
+      type: 'checkbox',
+      checked: alwaysOnTop,
+      click: () => {
+        alwaysOnTop = !alwaysOnTop
+        win.setAlwaysOnTop(alwaysOnTop)
+        scheduleSave()
+        publish()
+      }
+    },
+    {
+      label: '恢复默认布局',
+      click: () => {
+        win.setBounds(restoreBounds(null, [screen.getPrimaryDisplay().workArea]))
+        show()
+        setLocked(false)
+        scheduleSave()
+      }
+    },
+    ...diagnosticsItems(),
+    ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
+    { type: 'separator' },
+    {
+      label: '隐藏窗口',
+      click: () => {
+        stopGesture()
+        win.hide()
+      }
+    },
+    { label: '退出', click: () => app.quit() }
+  ])
+}
+
+function fromWindow(event) {
+  return (
+    win &&
+    !win.isDestroyed() &&
+    event.sender === win.webContents &&
+    event.senderFrame?.url === pathToFileURL(path.join(__dirname, 'index.html')).href
+  )
+}
+
+function fromKeyDialog(event) {
+  return keyDialog && !keyDialog.isDestroyed() &&
+    event.sender === keyDialog.webContents && event.senderFrame === keyDialog.webContents.mainFrame &&
+    event.senderFrame?.url === keyDialogUrl
+}
+
+async function openGlmKeyDialog() {
+  if ((demo && !smoke) || !win || win.isDestroyed()) return
+  if (keyDialog && !keyDialog.isDestroyed()) {
+    if (!smoke) keyDialog.focus()
+    return
+  }
+  if (!smoke && !win.isVisible()) show()
+  const dialog = new BrowserWindow({
+    icon: appIconPath,
+    parent: win,
+    modal: true,
+    show: false,
+    width: 400,
+    height: 245,
+    useContentSize: true,
+    resizable: false,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    backgroundColor: preferences.theme === 'light' ? '#f9fafc' : '#111215',
+    webPreferences: {
+      preload: path.join(__dirname, 'glm-key-preload.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      devTools: false,
+      session: session.fromPartition('glm-key-dialog')
+    }
+  })
+  keyDialog = dialog
+  const query = { theme: preferences.theme }
+  const url = pathToFileURL(keyDialogFile)
+  url.searchParams.set('theme', query.theme)
+  keyDialogUrl = url.href
+  dialog.setMenu(null)
+  dialog.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  dialog.webContents.on('will-navigate', (event) => event.preventDefault())
+  dialog.webContents.session.setPermissionRequestHandler((_contents, _permission, decide) => decide(false))
+  dialog.on('closed', () => { keyDialog = null })
+  try {
+    await dialog.loadFile(keyDialogFile, { query })
+    if (!smoke && !dialog.isDestroyed()) dialog.show()
+  } catch {
+    if (!dialog.isDestroyed()) dialog.destroy()
+  }
+}
+
+// IPC 推送与渲染进程处理是异步的：探针在页面内轮询等待目标状态。
+function probeWhen(conditionSource) {
+  return win.webContents.executeJavaScript(
+    `new Promise((resolve, reject) => {
+      const condition = ${conditionSource}
+      const started = Date.now()
+      const check = () => {
+        const probe = window.quotaDeckProbe()
+        if (probe && condition(probe)) resolve(probe)
+        else if (Date.now() - started > 5000)
+          reject(new Error('smoke probe timeout: ' + ${JSON.stringify(conditionSource)} + ' :: ' + JSON.stringify(probe)))
+        else setTimeout(check, 50)
+      }
+      check()
+    })`
+  )
+}
+
+async function captureSmokeOutput(suffix = '') {
+  const output = process.env.QUOTA_DECK_SMOKE_OUTPUT
+  if (!output) return
+  const file = suffix ? output.replace(/\.png$/, `-${suffix}.png`) : output
+  // 隐藏窗口不主动出帧，capturePage 可能返回上一次提交的画面（例如主题切换前的旧样子）：
+  // 先请求重绘并等渲染进程跑过帧，再丢弃第一张取第二张。
+  win.webContents.invalidate()
+  await Promise.race([
+    win.webContents.executeJavaScript(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))'
+    ),
+    new Promise((resolve) => setTimeout(resolve, 500))
+  ])
+  // 隐藏窗口的合成表面需要一点时间才可回读：首次 capturePage 可能抛
+  // UnknownVizError 或返回空图，短暂重试等待，全程不显示窗口。
+  let image = null
+  for (let attempt = 0; attempt < 15; attempt++) {
+    try {
+      // 第一张可能还是重绘前的画面，丢弃。
+      await win.capturePage()
+      const candidate = await win.capturePage()
+      if (!candidate.isEmpty()) {
+        image = candidate
+        break
+      }
+    } catch {
+      // surface 尚未就绪，继续等待。
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  if (image) {
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, image.toPNG())
+  } else console.error('smoke capture unavailable')
+}
+
+async function runDragSmoke() {
+  const contents = win.webContents
+  const query = (source) => contents.executeJavaScript(source)
+  const debuggerClient = contents.debugger
+  const mouse = (type, point, buttons) =>
+    debuggerClient.sendCommand('Input.dispatchMouseEvent', {
+      type,
+      ...point,
+      buttons,
+      ...(type !== 'mouseMoved' ? { button: 'left', clickCount: 1 } : {})
+    })
+  const center = (selector) =>
+    query(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    })()`)
+  const aboveMiddle = async (provider) => {
+    const { x, y } = await center(`[data-provider="${provider}"]`)
+    return { x, y: y - 6 }
+  }
+  // 拖动不依赖时序：按下、移动、松手各发一次合成鼠标事件即可。
+  const press = async (point) => {
+    await mouse('mouseMoved', point, 0)
+    await mouse('mousePressed', point, 1)
+  }
+  const pull = async (point) => {
+    await mouse('mouseMoved', point, 1)
+    await mouse('mouseReleased', point, 0)
+  }
+  debuggerClient.attach('1.3')
+  try {
+    const collapsed = { glm: true, codex: true }
+    setPreferences({ visible: PROVIDER_IDS, order: PROVIDER_IDS, collapsed })
+    await probeWhen('p => p.dom.glmCollapsed && p.dom.cardOrder.join() === "glm,codex"')
+    await press(await center('[data-provider="codex"] .grip'))
+    // 回归：指针捕获在按键仍按着时也可能丢失，丢失本身不能结束拖动。
+    // 鼠标的 pointerId 恒为 1；直接向容器派发一次 lostpointercapture。
+    await query(
+      `document.querySelector('#cards').dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 1 }))`
+    )
+    assert.equal(
+      await query('!!document.querySelector(".dragging")'),
+      true,
+      'losing pointer capture must not end the drag'
+    )
+    await pull(await aboveMiddle('glm'))
+    await probeWhen('p => p.order.join() === "codex,glm" && p.dom.cardOrder.join() === "codex,glm"')
+
+    const title = await center('[data-provider="glm"] .card-head')
+    const target = { x: title.x - 28, y: title.y }
+    await press(title)
+    await mouse('mouseMoved', target, 1)
+    assert.equal(await query('document.body.classList.contains("gesture-active")'), true)
+    await query('window.quotaDeck.state()')
+    assert.ok(gesture && !gesture.edge, 'unlocked header starts a window move, not resize')
+    await mouse('mouseReleased', target, 0)
+    assert.ok(
+      (await query('window.quotaDeck.state()')).preferences.collapsed.glm,
+      'releasing a header drag does not expand the card'
+    )
+    assert.equal(gesture, null, 'releasing the header drag ends the window gesture')
+    await press(title)
+    await pull({ x: title.x + 2, y: title.y })
+    await probeWhen('p => !p.collapsed.glm && !p.dom.glmCollapsed')
+    setPreferences({ collapsed })
+    await probeWhen('p => p.dom.glmCollapsed')
+
+    setLocked(true)
+    await probeWhen('p => p.locked')
+    await press(title)
+    await mouse('mouseMoved', target, 1)
+    await query('window.quotaDeck.state()')
+    assert.equal(gesture, null, 'locked header cannot start a window move')
+    await mouse('mouseReleased', { x: target.x, y: target.y + 22 }, 0)
+    await press(title)
+    await mouse('mouseReleased', title, 0)
+    await probeWhen('p => !p.collapsed.glm && !p.dom.glmCollapsed')
+  } finally {
+    debuggerClient.detach()
+  }
+}
+
+async function runSmoke() {
+  const fixtureKey = 'fictional-glm-key.fixture'
+  providers.glm = { data: null, error: '请在右键菜单配置 API Key' }
+  const items = menu().items
+  assert.equal(items.some((item) => item.label.startsWith('GLM：')), false)
+  const keyMenu = items.filter((item) => item.label === '配置 GLM API Key')
+  assert.equal(keyMenu.length, 1)
+  assert.equal(keyMenu[0].enabled, true)
+  await keyMenu[0].click()
+  assert.ok(keyDialog, 'GLM settings dialog loads')
+  assert.equal(await keyDialog.webContents.executeJavaScript('document.querySelector("#key").value'), '')
+  const invalidKey = await keyDialog.webContents.executeJavaScript('window.glmKeyDialog.save("not valid")')
+  assert.equal(invalidKey.ok, false)
+  assert.equal(await glmKeyStore.read(), '')
+  const submitAndClose = async (value) => {
+    const dialog = keyDialog
+    const closed = new Promise((resolve) => dialog.once('closed', resolve))
+    await dialog.webContents.executeJavaScript(`(() => {
+      document.querySelector('#key').value = ${JSON.stringify(value)}
+      document.querySelector('#key-form').requestSubmit()
+    })()`)
+    await closed
+  }
+  await submitAndClose(fixtureKey)
+  assert.equal(await glmKeyStore.read(), fixtureKey)
+  const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'glm-key.enc'))
+  assert.equal(encrypted.includes(fixtureKey), false)
+  await openGlmKeyDialog()
+  assert.equal(await keyDialog.webContents.executeJavaScript('document.querySelector("#key").value'), '')
+  await submitAndClose('')
+  assert.equal(await glmKeyStore.read(), '')
+  providers.glm = null
+
+  const glmSample = {
+    success: true,
+    data: {
+      level: 'lite',
+      limits: [
+        { type: 'TIME_LIMIT', usage: 100, currentValue: 12, remaining: 88 },
+        { type: 'TOKENS_LIMIT', percentage: 47, nextResetTime: Date.now() + 3600 * 1000 }
+      ]
+    }
+  }
+  const base = Date.now()
+  const day = 86400 * 1000
+  const codexSample = {
+    plan_type: 'prolite',
+    rate_limit: {
+      primary_window: { used_percent: 28, reset_at: Math.floor(base / 1000) + 3 * 86400 }
+    },
+    rate_limit_reset_credits: { available_count: 2 }
+  }
+  const stubContext = {
+    fetch: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        const text = String(url)
+        if (text.includes('bigmodel')) return glmSample
+        if (text.endsWith('/rate-limit-reset-credits')) {
+          return {
+            credits: [
+              { status: 'available', expires_at: new Date(base + 26 * 3600 * 1000).toISOString() },
+              { status: 'available', expires_at: new Date(base + 9 * day).toISOString() }
+            ]
+          }
+        }
+        return codexSample
+      }
+    }),
+    readFile: async (file) => {
+      if (path.basename(file) === 'auth.json')
+        return JSON.stringify({ tokens: { access_token: 'stub', account_id: 'stub' } })
+      const error = new Error('ENOENT')
+      error.code = 'ENOENT'
+      throw error
+    },
+    env: { GLM_API_KEY: 'stub' },
+    home: os.homedir(),
+    projectDir: path.resolve(__dirname, '..'),
+    sleep: async () => {},
+    timeoutMs: 1000,
+    attempts: 1
+  }
+  const failures = []
+  const expect = (label, actual, wanted) => {
+    if (actual !== wanted) failures.push(`${label}: expected ${wanted}, got ${actual}`)
+  }
+  await refresh(stubContext)
+  const probe = await probeWhen('p => p.glm.used !== null && p.codex.used !== null')
+  expect('demo flag', probe.demo, true)
+  expect('locked flag', probe.locked, false)
+  expect('interval', probe.intervalMinutes, DEFAULT_INTERVAL)
+  expect('font size', probe.fontSize, 'medium')
+  expect('show mcp default', probe.showMcp, false)
+  expect('card opacity default', probe.cardOpacity, 'medium')
+  expect('default order', JSON.stringify(probe.order), JSON.stringify(PROVIDER_IDS))
+  expect('default theme', probe.theme, 'dark')
+  const selectTheme = (index) => {
+    const item = menu().items.find(({ label }) => label === '主题').submenu.items[index]
+    item.click()
+  }
+  selectTheme(1)
+  await probeWhen('p => p.theme === "light"')
+  const lightPalette = await win.webContents.executeJavaScript(`(() => {
+    const card = getComputedStyle(document.querySelector('.provider-card'))
+    return [card.color, card.backgroundColor, getComputedStyle(document.body).backgroundColor]
+  })()`)
+  expect('light theme text', lightPalette[0], 'rgb(21, 29, 44)')
+  expect('light theme card', lightPalette[1], 'rgba(249, 250, 252, 0.82)')
+  expect('light theme window stays transparent', lightPalette[2], 'rgba(0, 0, 0, 0)')
+  selectTheme(0)
+  await probeWhen('p => p.theme === "dark"')
+  expect('dom order', JSON.stringify(probe.dom.cardOrder), JSON.stringify(PROVIDER_IDS))
+  expect('glm used', probe.glm.used, 47)
+  expect('glm level', probe.glm.level, 'lite')
+  expect('glm error', probe.glm.error, null)
+  expect('mcp hidden by default', probe.dom.glmLines, 0)
+  expect('codex used', probe.codex.used, 28)
+  expect('codex weekly', probe.codex.weekly, null)
+  expect('codex credits', probe.codex.credits, 2)
+  const tooltipAndRefresh = await win.webContents.executeJavaScript(`(() => {
+    const line = document.querySelector('.credit-line')
+    const tooltip = document.querySelector('#tooltip')
+    line.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    const shown = !tooltip.hidden && tooltip.textContent.includes('1 张')
+    line.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+    const creditLine = line.textContent
+    // 两侧同为灰色；虚线下划线只加在「共 N 张可用」上。
+    const [creditLeft, creditRight] = [...line.children].map((node) => getComputedStyle(node))
+    const creditStyle = {
+      sameColor: creditLeft.color === creditRight.color,
+      left: creditLeft.textDecorationLine + '/' + creditLeft.textDecorationStyle,
+      right: creditRight.textDecorationLine + '/' + creditRight.textDecorationStyle
+    }
+    const refresh = document.querySelector('#refresh')
+    document.body.classList.add('locked')
+    const visible = getComputedStyle(refresh).opacity === '1'
+    document.body.classList.add('refreshing')
+    const buttonAnimation = getComputedStyle(refresh).animationName
+    const iconAnimation = getComputedStyle(refresh.querySelector('.refresh-icon')).animationName
+    document.body.classList.remove('locked', 'refreshing')
+    return { shown, creditLine, creditStyle, hidden: tooltip.hidden, visible, buttonAnimation, iconAnimation,
+      reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      nativeTitles: document.querySelectorAll('[title]').length }
+  })()`)
+  expect('credit expiry hover', tooltipAndRefresh.shown, true)
+  expect('credit tooltip hides', tooltipAndRefresh.hidden, true)
+  expect('refresh visible while locked', tooltipAndRefresh.visible, true)
+  expect('refresh button stays still', tooltipAndRefresh.buttonAnimation, 'none')
+  expect('refresh icon animation', tooltipAndRefresh.iconAnimation, tooltipAndRefresh.reducedMotion ? 'none' : 'spin')
+  expect('no native title tooltips', tooltipAndRefresh.nativeTitles, 0)
+  expect('credit line summary', tooltipAndRefresh.creditLine, '下次重置 1 天后共 2 张可用')
+  expect('credit sides share one grey', tooltipAndRefresh.creditStyle.sameColor, true)
+  expect('credit left side has no underline', tooltipAndRefresh.creditStyle.left, 'none/solid')
+  expect('credit right side is dotted', tooltipAndRefresh.creditStyle.right, 'underline/dotted')
+  // Codex 按天显示：周窗口切成 7 块并标日期；本周期内到期的重置券在条上留标记。
+  const codexBar = () =>
+    win.webContents.executeJavaScript(`(() => {
+      const window = document.querySelector('[data-provider="codex"] .window')
+      const bar = getComputedStyle(window.querySelector('.bar'))
+      return {
+        daily: window.classList.contains('window-daily'),
+        mask: bar.maskImage || bar.webkitMaskImage,
+        days: [...window.querySelectorAll('.bar-day')].map((node) => node.textContent),
+        today: window.querySelectorAll('.bar-day.is-today').length,
+        resets: [...window.querySelectorAll('.bar-reset')].map((node) => node.style.left)
+      }
+    })()`)
+  const plain = await codexBar()
+  expect('daily off by default', plain.daily, false)
+  expect('no day labels by default', plain.days.length, 0)
+  expect('in-period reset marker', plain.resets.length, 1)
+  const markerPercent = Number(plain.resets[0].replace('%', ''))
+  if (!(markerPercent > 70 && markerPercent < 75))
+    failures.push(`reset marker position: ${plain.resets[0]}`)
+  setPreferences({ codexDaily: true })
+  expect('daily preference persisted', (await probeWhen('p => p.codexDaily === true')).codexDaily, true)
+  const split = await codexBar()
+  expect('weekly window split by day', split.daily, true)
+  expect('seven day labels', split.days.length, 7)
+  expect('first day label', split.days[0], QuotaFormat.formatMonthDay(base + (3 - 7) * day))
+  expect('today highlighted once', split.today, 1)
+  await captureSmokeOutput('daily')
+  if (!split.mask.includes('repeating-linear-gradient')) failures.push(`day mask missing: ${split.mask}`)
+  setPreferences({ codexDaily: false })
+  await probeWhen('p => p.codexDaily === false')
+  expect('day labels removed', (await codexBar()).days.length, 0)
+  const clickLock = () => win.webContents.executeJavaScript('document.querySelector("#lock").click()')
+  const lockView = () => win.webContents.executeJavaScript(`(() => {
+    const button = document.querySelector('#lock')
+    return {
+      visible: getComputedStyle(button).visibility === 'visible' && Number(getComputedStyle(button).opacity) === 1,
+      pressed: button.getAttribute('aria-pressed'),
+      openIcon: getComputedStyle(button.querySelector('.lock-open')).display !== 'none',
+      hint: button.dataset.tooltip
+    }
+  })()`)
+  await clickLock()
+  await probeWhen('p => p.locked === true')
+  const lockedView = await lockView()
+  expect('lock button stays visible', lockedView.visible, true)
+  expect('lock button pressed', lockedView.pressed, 'true')
+  expect('locked icon closes', lockedView.openIcon, false)
+  expect('lock button offers to unlock', lockedView.hint, '解锁位置和大小')
+  await clickLock()
+  await probeWhen('p => p.locked === false')
+  const unlockedView = await lockView()
+  expect('unlock clears pressed state', unlockedView.pressed, 'false')
+  expect('unlocked icon opens', unlockedView.openIcon, true)
+  expect('codex plan', probe.codex.planType, 'prolite')
+  expect('codex error', probe.codex.error, null)
+  // 默认只显示当日一档，周/月隐藏。
+  expect('total windows', probe.dom.windowCount, 2)
+  // 时间进度预估层：GLM 5h（数据点 1h 剩余 → 80%）、Codex 每周（5400s 剩余 → >99%）。
+  expect('ghost bar count', probe.dom.ghostBars, 2)
+  const ghostWidths = probe.dom.ghostWidths.map((value) => Math.round(Number(value.replace('%', ''))))
+  if (ghostWidths.length === 2) {
+    if (ghostWidths[0] < 75 || ghostWidths[0] > 85)
+      failures.push(`glm ghost width expected ~80%, got ${ghostWidths[0]}%`)
+  } else failures.push(`expected 2 ghost widths, got ${JSON.stringify(ghostWidths)}`)
+  // 开启 MCP 余额显示。
+  setPreferences({ showMcp: true })
+  const mcpProbe = await probeWhen('p => p.showMcp === true && p.dom.glmLines === 1')
+  expect('mcp shown', mcpProbe.dom.glmLines, 1)
+  // 卡片不透明度：切换档位后 CSS 变量跟随变化。
+  setPreferences({ cardOpacity: 'solid' })
+  const solidProbe = await probeWhen('p => p.cardOpacity === "solid"')
+  const solidAlpha = await win.webContents.executeJavaScript(
+    `getComputedStyle(document.querySelector('.provider-card')).backgroundColor`
+  )
+  if (!/rgba?\(17, ?18, ?21, ?1\)|rgba?\(17, ?18, ?21\)/.test(String(solidAlpha)))
+    failures.push(`solid card background: ${solidAlpha}`)
+  setPreferences({ cardOpacity: 'light' })
+  await probeWhen('p => p.cardOpacity === "light"')
+  const lightAlpha = await win.webContents.executeJavaScript(
+    `getComputedStyle(document.querySelector('.provider-card')).backgroundColor`
+  )
+  const lightMatch = String(lightAlpha).match(/rgba?\(17, ?18, ?21, ?([\d.]+)\)/)
+  if (!lightMatch || Math.abs(Number(lightMatch[1]) - 0.6) > 0.02)
+    failures.push(`light card background: ${lightAlpha}`)
+  setPreferences({ cardOpacity: 'medium' })
+  await probeWhen('p => p.cardOpacity === "medium"')
+  setPreferences({ visible: ['glm'] })
+  await probeWhen('p => p.dom.cardOrder.join() === "glm"')
+  setPreferences({ visible: [] })
+  expect('empty visible rejected', preferences.visible.length, 1)
+  setPreferences({ visible: PROVIDER_IDS })
+  await probeWhen('p => p.dom.cardOrder.length === 2')
+  // 折叠 GLM 卡片。
+  setPreferences({ collapsed: { glm: true } })
+  const collapsedProbe = await probeWhen('p => p.collapsed.glm === true && p.dom.glmCollapsed === true')
+  expect('glm collapsed', collapsedProbe.dom.glmCollapsed, true)
+  // 调整卡片顺序。
+  setPreferences({ order: ['codex', 'glm'] })
+  const wantedOrder = JSON.stringify(['codex', 'glm'])
+  const wantedLiteral = JSON.stringify(wantedOrder)
+  const orderedProbe = await probeWhen(
+    `p => JSON.stringify(p.order) === ${wantedLiteral} && JSON.stringify(p.dom.cardOrder) === ${wantedLiteral}`
+  )
+  expect('reordered dom', JSON.stringify(orderedProbe.dom.cardOrder), wantedOrder)
+  setPreferences({ collapsed: { glm: false } })
+  await probeWhen('p => p.collapsed.glm === false && p.dom.glmCollapsed === false')
+  // 回归：局部偏好更新（折叠/展开）不得重置已保存的卡片顺序。
+  expect(
+    'order survives partial update',
+    JSON.stringify(orderedProbe.order),
+    JSON.stringify(['codex', 'glm'])
+  )
+  expect('countdown text', QuotaFormat.formatCountdown(3725000), '1小时02分')
+  await captureSmokeOutput()
+  // 失败路径：全部失败时保留旧数据并标注错误。
+  const failingContext = {
+    ...stubContext,
+    fetch: async () => {
+      throw new Error('fetch failed')
+    }
+  }
+  await refresh(failingContext)
+  const staleProbe = await probeWhen(
+    'p => p.glm.error !== null && p.codex.error !== null'
+  )
+  expect('stale glm used', staleProbe.glm.used, 47)
+  expect('stale glm error', staleProbe.glm.error, '网络请求失败')
+  expect('stale codex used', staleProbe.codex.used, 28)
+  await runDragSmoke()
+  if (failures.length) {
+    console.error(`Quota Deck smoke failed:\n  ${failures.join('\n  ')}`)
+    process.exitCode = 1
+  } else console.log('Quota Deck smoke passed')
+}
+
+async function start() {
+  let saved = null
+  if (!demo) {
+    try {
+      saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
+    } catch (error) {
+      if (error.code !== 'ENOENT') storageError = true
+    }
+  }
+  alwaysOnTop = saved?.alwaysOnTop !== false
+  locked = saved?.locked === true
+  preferences = normalizePreferences(saved?.preferences)
+  intervalMinutes = INTERVAL_CHOICES.includes(saved?.intervalMinutes)
+    ? saved.intervalMinutes
+    : DEFAULT_INTERVAL
+  const areas = [
+    screen.getPrimaryDisplay(),
+    ...screen.getAllDisplays().filter((display) => display.id !== screen.getPrimaryDisplay().id)
+  ].map((display) => display.workArea)
+  win = new BrowserWindow({
+    icon: appIconPath,
+    ...restoreBounds(saved?.bounds, areas),
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    // 透明窗口原生缩放在 Windows 上不可靠，改用自定义手柄 + setBounds。
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    hasShadow: false,
+    skipTaskbar: true,
+    alwaysOnTop,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  })
+  win.setMenu(null)
+  // skipTaskbar 只把任务栏按钮删除一次，不是窗口的持久属性。explorer 重启后，
+  // 新任务栏会重新登记所有可见窗口（托盘图标由 Chromium 自行恢复），所以定期重申，
+  // 让托盘始终是唯一入口。
+  win.on('show', keepOffTaskbar)
+  setInterval(keepOffTaskbar, TASKBAR_REASSERT_MS).unref()
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (event) => event.preventDefault())
+  // 渲染进程的警告／错误与崩溃原因进主进程日志，便于真实模式排障。
+  win.webContents.on('console-message', (event) => {
+    const level = event?.level ?? event?.sender?.level
+    const message = event?.message ?? event?.sender?.message
+    // 0/1 是 info 与 warning，2/3 是 error 与 warning（旧签名）。
+    if ((Number.isFinite(level) && level >= 2) || String(message).includes('Uncaught'))
+      console.log(`[renderer] ${message}`)
+  })
+  win.webContents.on('render-process-gone', (_event, details) =>
+    console.error(`renderer gone: ${details.reason}`)
+  )
+  win.webContents.on('did-fail-load', (_event, code, description, url, isMain) => {
+    if (isMain) console.error(`load failed ${code} ${description} ${url}`)
+  })
+  win.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) =>
+    callback(false)
+  )
+  win.on('move', scheduleSave)
+  win.on('resize', scheduleSave)
+  win.on('blur', () => {
+    stopGesture()
+  })
+  win.on('close', (event) => {
+    if (!quitting) {
+      event.preventDefault()
+      stopGesture()
+      win.hide()
+    }
+  })
+  ipcMain.handle('quota:state', (event) => (fromWindow(event) ? state() : null))
+  ipcMain.on('quota:menu', (event) => {
+    if (fromWindow(event)) menu().popup({ window: win })
+  })
+  ipcMain.on('quota:lock', (event, enabled) => {
+    if (fromWindow(event) && typeof enabled === 'boolean') setLocked(enabled)
+  })
+  ipcMain.on('quota:refresh', (event) => {
+    if (fromWindow(event)) refreshNow()
+  })
+  ipcMain.on('quota:interval', (event, minutes) => {
+    if (fromWindow(event) && Number.isFinite(minutes)) setIntervalMinutes(Number(minutes))
+  })
+  ipcMain.on('quota:preferences', (event, update) => {
+    if (fromWindow(event)) setPreferences(update)
+  })
+  ipcMain.on('quota:glm-key', (event) => {
+    if (fromWindow(event) && !demo) void openGlmKeyDialog()
+  })
+  ipcMain.handle('glm-key:save', async (event, value) => {
+    if (!fromKeyDialog(event) || keySaving || typeof value !== 'string' || value.length > 512)
+      return { ok: false, error: '无法保存 GLM API Key' }
+    const key = value.trim()
+    if (key && !/^[\x21-\x7e]+$/.test(key))
+      return { ok: false, error: 'Key 不能包含空格、换行或非 ASCII 字符' }
+    keySaving = true
+    try {
+      await glmKeyStore.write(key)
+      if (!demo) {
+        glmKeyRevision++
+        providers.glm = null
+        publish()
+        refreshNow()
+      }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: error.message }
+    } finally {
+      keySaving = false
+    }
+  })
+  ipcMain.on('glm-key:cancel', (event) => {
+    if (fromKeyDialog(event)) keyDialog.close()
+  })
+  ipcMain.on('quota:move-start', (event) => {
+    if (!fromWindow(event) || locked) return
+    stopGesture()
+    gesture = {
+      edge: null,
+      bounds: win.getBounds(),
+      point: screen.getCursorScreenPoint(),
+      areas: screen.getAllDisplays().map((display) => display.workArea)
+    }
+  })
+  ipcMain.on('quota:resize-start', (event, edge) => {
+    if (
+      !fromWindow(event) ||
+      locked ||
+      !['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].includes(edge)
+    )
+      return
+    stopGesture()
+    gesture = {
+      edge,
+      bounds: win.getBounds(),
+      point: screen.getCursorScreenPoint(),
+      areas: screen.getAllDisplays().map((display) => display.workArea)
+    }
+  })
+  ipcMain.on('quota:gesture-step', (event) => {
+    if (!fromWindow(event) || locked || !gesture) return
+    // 原生 DIP 坐标换算，避免渲染进程 screenX 缩放差异。
+    const point = screen.getCursorScreenPoint()
+    const dx = point.x - gesture.point.x
+    const dy = point.y - gesture.point.y
+    const bounds = gesture.edge
+      ? resizeBounds(
+          gesture.bounds,
+          gesture.edge,
+          dx,
+          dy,
+          screen.getDisplayMatching(gesture.bounds).workArea
+        )
+      : moveBounds(gesture.bounds, dx, dy, gesture.areas)
+    win.setBounds(bounds)
+  })
+  ipcMain.on('quota:gesture-end', (event) => {
+    if (fromWindow(event)) stopGesture()
+  })
+  if (!smoke) {
+    tray = new Tray(process.platform === 'win32'
+      ? appIconPath
+      : nativeImage.createFromPath(appIconPath).resize({ width: 22 }))
+    tray.setToolTip(traySummary())
+    tray.on('click', show)
+    tray.on('right-click', () => menu().popup())
+  }
+  await win.loadFile(path.join(__dirname, 'index.html'))
+  publish()
+  if (!smoke) {
+    show()
+    scheduleNextRefresh()
+    void refresh()
+  } else {
+    try {
+      await runSmoke()
+    } catch (error) {
+      console.error(error)
+      process.exitCode = 1
+    }
+    if (!process.env.QUOTA_DECK_SMOKE_DIR)
+      console.log(
+        `Smoke data was kept in ${app.getPath('userData')}; run through scripts/start-desktop.mjs to remove it automatically.`
+      )
+    app.quit()
+  }
+}
+
+if (!smoke && !app.requestSingleInstanceLock()) app.quit()
+else {
+  app.on('second-instance', () => {
+    if (win) show()
+  })
+  app
+    .whenReady()
+    .then(start)
+    .catch((error) => {
+      console.error('Quota Deck failed to start. Check the Electron runtime.')
+      if (smoke) console.error(error)
+      process.exitCode = 1
+      app.quit()
+    })
+}
+
+app.on('before-quit', (event) => {
+  if (quitting) return
+  event.preventDefault()
+  if (shutdownStarted) return
+  shutdownStarted = true
+  stopGesture()
+  clearTimeout(saveTimer)
+  clearTimeout(refreshTimer)
+  saveLayout()
+  void Promise.allSettled([saving]).then(() => {
+    quitting = true
+    tray?.destroy()
+    if (smoke) app.exit(process.exitCode || 0)
+    else app.quit()
+  })
+})

@@ -1,0 +1,562 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const { normalizeExample, SAMPLE_RESPONSE } = require('../examples/provider.cjs')
+const {
+  GLM_URL,
+  CODEX_URL,
+  CODEX_RESET_CREDITS_URL,
+  FIVE_HOUR_MS,
+  WEEKLY_MS,
+  toEpochMs,
+  clampPercent,
+  parseGlmPayload,
+  parseCodexPayload,
+  fetchCodexQuota,
+  fetchGlmQuota,
+  fetchQuota
+} = require('../src/quota.cjs')
+const {
+  levelForUsed,
+  formatCountdown,
+  formatRefreshIn,
+  creditExpiryTooltip,
+  formatMonthDay,
+  creditExpiryLabel,
+  inPeriodResets,
+  expectedPercent,
+  formatNumber
+} = require('../desktop/quota-format.js')
+const {
+  restoreBounds,
+  resizeBounds,
+  moveBounds,
+  DEFAULT_WIDTH,
+  DEFAULT_HEIGHT
+} = require('../desktop/layout.js')
+const {
+  FONT_SIZES,
+  CARD_OPACITIES,
+  normalizePreferences,
+  applyPreferencesPatch
+} = require('../desktop/preferences.cjs')
+
+function stubContext(overrides = {}) {
+  return {
+    fetch: async () => {
+      throw new Error('no fetch configured')
+    },
+    readFile: async () => {
+      const error = new Error('ENOENT')
+      error.code = 'ENOENT'
+      throw error
+    },
+    env: {},
+    home: '/home/test',
+    projectDir: '/project',
+    sleep: async () => {},
+    timeoutMs: 1000,
+    attempts: 1,
+    ...overrides
+  }
+}
+
+const GLM_SAMPLE = {
+  success: true,
+  data: {
+    level: 'lite',
+    limits: [
+      { type: 'TIME_LIMIT', usage: 100, currentValue: 12, remaining: 88 },
+      { type: 'TOKENS_LIMIT', percentage: 30, nextResetTime: 1795154428640 }
+    ]
+  }
+}
+
+test('fictional provider yields a renderer-ready quota window without I/O', () => {
+  const result = normalizeExample(SAMPLE_RESPONSE, 1000)
+  assert.equal(result.windows[0].usedPercent, 30)
+  assert.equal(result.windows[0].resetAt, 1000 + 90 * 60_000)
+})
+
+const CODEX_SAMPLE = {
+  plan_type: 'pro',
+  rate_limit: {
+    primary_window: { used_percent: 28, reset_at: 1799999999 },
+    secondary_window: { used_percent: 81, reset_at: 1800681599 }
+  },
+  rate_limit_reset_credits: { available_count: 3 }
+}
+
+test('toEpochMs 区分毫秒与秒', () => {
+  assert.equal(toEpochMs(1799999999999), 1799999999999)
+  assert.equal(toEpochMs(1799999999), 1799999999000)
+  assert.equal(toEpochMs(0), null)
+  assert.equal(toEpochMs('abc'), null)
+  assert.equal(toEpochMs(null), null)
+})
+
+test('clampPercent 限制在 0-100', () => {
+  assert.equal(clampPercent(120), 100)
+  assert.equal(clampPercent(-3), 0)
+  assert.equal(clampPercent(63.5), 63.5)
+  assert.equal(clampPercent('n/a'), 0)
+})
+
+test('parseGlmPayload 解析 5h 窗口与 MCP 余额标签', () => {
+  const data = parseGlmPayload(GLM_SAMPLE)
+  assert.equal(data.level, 'lite')
+  assert.deepEqual(data.tokenWindow, {
+    usedPercent: 30,
+    resetAt: 1795154428640,
+    periodMs: FIVE_HOUR_MS
+  })
+  assert.deepEqual(data.others, [
+    { type: 'TIME_LIMIT', label: 'MCP 余额', total: 100, current: 12, remaining: 88 }
+  ])
+})
+
+test('parseGlmPayload MCP_LIMIT 保留调用配额标签', () => {
+  const data = parseGlmPayload({
+    success: true,
+    data: { level: '', limits: [{ type: 'MCP_LIMIT', usage: 150, currentValue: 12, remaining: 138 }] }
+  })
+  assert.equal(data.others[0].label, 'MCP 调用配额')
+})
+
+test('GLM errors do not forward the raw service message', () => {
+  assert.throws(() => parseGlmPayload({ success: false, msg: 'synthetic raw error' }), {
+    message: 'GLM 接口拒绝了查询'
+  })
+})
+
+test('parseCodexPayload pro 档解析双窗口与重置券', () => {
+  const data = parseCodexPayload(CODEX_SAMPLE)
+  assert.equal(data.planType, 'pro')
+  assert.deepEqual(data.windows, [
+    {
+      id: 'primary_window',
+      label: '5h 窗口',
+      usedPercent: 28,
+      resetAt: 1799999999000,
+      periodMs: FIVE_HOUR_MS
+    },
+    {
+      id: 'secondary_window',
+      label: '周窗口',
+      usedPercent: 81,
+      resetAt: 1800681599000,
+      periodMs: WEEKLY_MS
+    }
+  ])
+  assert.equal(data.credits, 3)
+})
+
+test('parseCodexPayload prolite 主窗口按每周显示', () => {
+  const data = parseCodexPayload({
+    plan_type: 'prolite',
+    rate_limit: {
+      primary_window: { used_percent: 4, reset_at: 1795697337 }
+    },
+    rate_limit_reset_credits: { available_count: 2 }
+  })
+  assert.equal(data.planType, 'prolite')
+  assert.equal(data.windows.length, 1)
+  assert.equal(data.windows[0].id, 'primary_window')
+  assert.equal(data.windows[0].label, '每周')
+  assert.equal(data.windows[0].resetAt, 1795697337000)
+})
+
+test('parseCodexPayload 缺少 rate_limit 时报错', () => {
+  assert.throws(() => parseCodexPayload({ plan_type: 'pro' }), /未获取到配额数据/)
+})
+
+test('parseGlmPayload 附带 5h 时间进度周期', () => {
+  const data = parseGlmPayload(GLM_SAMPLE)
+  assert.equal(data.tokenWindow.periodMs, FIVE_HOUR_MS)
+})
+
+test('parseCodexPayload prolite 主窗口按每周周期', () => {
+  const data = parseCodexPayload({
+    plan_type: 'prolite',
+    rate_limit: { primary_window: { used_percent: 4, reset_at: 1795697337 } }
+  })
+  assert.equal(data.windows[0].periodMs, WEEKLY_MS)
+})
+
+test('expectedPercent 按已流逝时间推算预期用量', () => {
+  const now = 10000000
+  // 5h 窗口剩 2h → 已过 3h → 60%。
+  assert.equal(expectedPercent(now + 2 * 3600 * 1000, 5 * 3600 * 1000, now), 60)
+  // 剩余超过整个窗口（数据异常）→ 0。
+  assert.equal(expectedPercent(now + 10 * 3600 * 1000, 5 * 3600 * 1000, now), 0)
+  // 已过重置点 → 100。
+  assert.equal(expectedPercent(now - 1000, 5 * 3600 * 1000, now), 100)
+  assert.equal(expectedPercent(null, 5 * 3600 * 1000, now), null)
+  assert.equal(expectedPercent(now + 1000, 0, now), null)
+})
+
+test('formatNumber 整数原样、小数最多两位', () => {
+  assert.equal(formatNumber(2), '2')
+  assert.equal(formatNumber(2.4), '2.4')
+  assert.equal(formatNumber(2.456), '2.46')
+  assert.equal(formatNumber('n/a'), '—')
+})
+
+test('fetchQuota 双家成功', async () => {
+  const result = await fetchQuota(
+    stubContext({
+      env: { GLM_API_KEY: 'glm-key' },
+      readFile: async (file) => {
+        if (file.endsWith('auth.json'))
+          return JSON.stringify({ tokens: { access_token: 't', account_id: 'a' } })
+        const error = new Error('ENOENT')
+        error.code = 'ENOENT'
+        throw error
+      },
+      fetch: async (url) => ({
+        ok: true,
+        status: 200,
+        json: async () => (url === GLM_URL ? GLM_SAMPLE : CODEX_SAMPLE)
+      })
+    })
+  )
+  assert.equal(result.glm.error, null)
+  assert.equal(result.glm.data.tokenWindow.usedPercent, 30)
+  assert.equal(result.glm.data.others[0].label, 'MCP 余额')
+  assert.equal(result.codex.error, null)
+  assert.equal(result.codex.data.windows[0].usedPercent, 28)
+})
+
+test('fetchQuota 一家失败不影响另一家', async () => {
+  const result = await fetchQuota(
+    stubContext({
+      env: { GLM_API_KEY: 'glm-key' },
+      readFile: async (file) => {
+        if (file.endsWith('auth.json'))
+          return JSON.stringify({ tokens: { access_token: 't', account_id: 'a' } })
+        const error = new Error('ENOENT')
+        error.code = 'ENOENT'
+        throw error
+      },
+      fetch: async (url) => {
+        if (url === GLM_URL) return { ok: true, status: 200, json: async () => GLM_SAMPLE }
+        throw new TypeError('fetch failed')
+      }
+    })
+  )
+  assert.equal(result.glm.data.tokenWindow.usedPercent, 30)
+  assert.equal(result.codex.error, '网络请求失败')
+  assert.equal(result.codex.data, null)
+})
+
+test('fetchQuota 按退避重试后成功', async () => {
+  const sleeps = []
+  let calls = 0
+  const result = await fetchQuota(
+    stubContext({
+      attempts: 3,
+      env: { GLM_API_KEY: 'glm-key' },
+      readFile: async (file) => {
+        if (file.endsWith('auth.json'))
+          return JSON.stringify({ tokens: { access_token: 't', account_id: 'a' } })
+        const error = new Error('ENOENT')
+        error.code = 'ENOENT'
+        throw error
+      },
+      fetch: async (url) => {
+        if (url === CODEX_URL) return { ok: true, status: 200, json: async () => CODEX_SAMPLE }
+        if (url === CODEX_RESET_CREDITS_URL)
+          return { ok: true, status: 200, json: async () => ({ credits: [] }) }
+        calls++
+        if (calls < 3) return { ok: false, status: 502, json: async () => ({}) }
+        return { ok: true, status: 200, json: async () => GLM_SAMPLE }
+      },
+      sleep: async (ms) => sleeps.push(ms)
+    })
+  )
+  assert.equal(result.glm.error, null)
+  assert.equal(calls, 3)
+  assert.deepEqual(sleeps, [2000, 4000])
+})
+
+test('fetchQuota 缺少认证时给出可读错误', async () => {
+  const result = await fetchQuota(stubContext())
+  assert.equal(result.glm.error, '请在右键菜单配置 API Key')
+  assert.match(result.codex.error, /未找到 Codex 登录信息/)
+})
+
+test('GLM only uses explicitly configured credentials', async () => {
+  const visited = []
+  const result = await fetchQuota(stubContext({
+    readFile: async (file) => {
+      visited.push(file)
+      if (file === path.join('/project', '.env')) return 'GLM_API_KEY=synthetic-fixture\n'
+      throw new Error('ENOENT')
+    },
+    fetch: async (url, options) => {
+      assert.equal(url, GLM_URL)
+      assert.equal(options.headers.Authorization, 'synthetic-fixture')
+      assert.equal(options.redirect, 'error')
+      return { ok: true, json: async () => GLM_SAMPLE }
+    }
+  }))
+  assert.equal(result.glm.error, null)
+  assert.equal(visited.some((file) => file.includes('.claude')), false)
+})
+
+test('GLM credential priority is environment, encrypted store, then project file', async () => {
+  async function authorization(env, saved) {
+    let header
+    await fetchGlmQuota(stubContext({
+      env,
+      readStoredGlmKey: async () => saved,
+      readFile: async () => 'GLM_API_KEY=fixture-dotenv\n',
+      fetch: async (_url, { headers }) => {
+        header = headers.Authorization
+        return { ok: true, json: async () => GLM_SAMPLE }
+      }
+    }))
+    return header
+  }
+  assert.equal(await authorization({ GLM_API_KEY: 'fixture-env' }, 'fixture-saved'), 'fixture-env')
+  assert.equal(await authorization({}, 'fixture-saved'), 'fixture-saved')
+  assert.equal(await authorization({}, ''), 'fixture-dotenv')
+})
+
+test('fetchQuota Codex 请求带完整浏览器头', async () => {
+  const headers = {}
+  await fetchQuota(
+    stubContext({
+      env: { GLM_API_KEY: 'k' },
+      readFile: async (file) => {
+        if (file.endsWith('auth.json'))
+          return JSON.stringify({ tokens: { access_token: 'tok', account_id: 'acc' } })
+        const error = new Error('ENOENT')
+        error.code = 'ENOENT'
+        throw error
+      },
+      fetch: async (url, options) => {
+        if (url === CODEX_URL) Object.assign(headers, options.headers)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => (url === GLM_URL ? GLM_SAMPLE : CODEX_SAMPLE)
+        }
+      }
+    })
+  )
+  assert.equal(headers.Authorization, 'Bearer tok')
+  assert.equal(headers['ChatGPT-Account-Id'], 'acc')
+  assert.equal(headers.Referer, 'https://chatgpt.com/')
+})
+
+test('Codex 重置券到期明细独立降级，只在有券时查询', async () => {
+  const urls = []
+  let count = 2
+  let detailsOk = true
+  const expiry = new Date(2026, 10, 24, 12).toISOString()
+  const ctx = stubContext({
+    readFile: async () => JSON.stringify({ tokens: { access_token: 't', account_id: 'a' } }),
+    fetch: async (url) => {
+      urls.push(url)
+      if (url === CODEX_URL) return { ok: true, json: async () => ({
+        ...CODEX_SAMPLE, rate_limit_reset_credits: { available_count: count }
+      }) }
+      if (!detailsOk) return { ok: false, status: 503 }
+      return { ok: true, json: async () => ({ credits: [
+        { status: 'available', expires_at: expiry },
+        { status: 'redeemed', expires_at: expiry },
+        { status: 'available', expires_at: 'invalid' }
+      ] }) }
+    }
+  })
+  const data = await fetchCodexQuota(ctx)
+  assert.deepEqual(urls, [CODEX_URL, CODEX_RESET_CREDITS_URL])
+  assert.deepEqual(data.creditExpiries, [Date.parse(expiry), null])
+  assert.equal(creditExpiryTooltip(data.credits, data.creditExpiries),
+    '重置券到期日期\n2026-11-24 · 1 张\n1 张到期日期未知')
+  detailsOk = false
+  const fallback = await fetchCodexQuota(ctx)
+  assert.equal(fallback.credits, 2)
+  assert.equal(creditExpiryTooltip(fallback.credits, fallback.creditExpiries), '到期日期未知')
+  count = 0
+  urls.length = 0
+  await fetchCodexQuota(ctx)
+  assert.deepEqual(urls, [CODEX_URL])
+})
+
+test('levelForUsed 阈值一致', () => {
+  assert.equal(levelForUsed(0), 'green')
+  assert.equal(levelForUsed(74.9), 'green')
+  assert.equal(levelForUsed(75), 'yellow')
+  assert.equal(levelForUsed(89.9), 'yellow')
+  assert.equal(levelForUsed(90), 'red')
+})
+
+test('formatCountdown 输出一致', () => {
+  assert.equal(formatCountdown(0), '即将重置')
+  assert.equal(formatCountdown(-5000), '即将重置')
+  assert.equal(formatCountdown(62 * 60000 + 5000), '1小时02分')
+  assert.equal(formatCountdown((26 * 60 + 3) * 60000), '1天02小时03分')
+})
+
+test('formatMonthDay 输出 MM-DD', () => {
+  assert.equal(formatMonthDay(new Date(2026, 10, 25, 8, 30).getTime()), '11-25')
+})
+
+test('creditExpiryLabel 描述最近一张可用券的到期', () => {
+  const now = new Date(2026, 10, 25, 12).getTime()
+  const day = 86400 * 1000
+  assert.equal(creditExpiryLabel([now + 3 * day], now), '下次重置 3 天后')
+  assert.equal(creditExpiryLabel([now + 5 * day, now + 26 * 3600 * 1000], now), '下次重置 1 天后')
+  assert.equal(creditExpiryLabel([now + 3 * 3600 * 1000], now), '下次重置 3 小时后')
+  assert.equal(creditExpiryLabel([now + 60 * 1000], now), '重置券 1 小时内到期')
+  assert.equal(creditExpiryLabel([now - 1000], now), '重置券即将到期')
+  assert.equal(creditExpiryLabel([null], now), '下次重置时间未知')
+  assert.equal(creditExpiryLabel([], now), '下次重置时间未知')
+})
+
+test('inPeriodResets 只保留本周期内未过期的券并按天去重', () => {
+  const now = new Date(2026, 10, 25, 12).getTime()
+  const day = 86400 * 1000
+  const resetAt = now + 3 * day
+  const resets = inPeriodResets(
+    [now + 9 * day, now - day, now + 26 * 3600 * 1000, now + 27 * 3600 * 1000, null, resetAt],
+    resetAt,
+    7 * day,
+    now
+  )
+  assert.equal(resets.length, 1)
+  assert.ok(Math.abs(resets[0].percent - (122 / 168) * 100) < 0.01)
+  assert.deepEqual(inPeriodResets([now + 3600 * 1000], now + 1800 * 1000, 5 * 3600 * 1000, now), [])
+  assert.deepEqual(inPeriodResets(undefined, resetAt, 7 * day, now), [])
+})
+
+test('formatRefreshIn 分钟取整', () => {
+  assert.equal(formatRefreshIn(300000), '5 分钟后刷新')
+  assert.equal(formatRefreshIn(20000), '1 分钟内刷新')
+  assert.equal(formatRefreshIn(0), '即将刷新')
+})
+
+test('restoreBounds 默认落在主工作区右下角', () => {
+  const area = { x: 0, y: 0, width: 1920, height: 1080 }
+  const bounds = restoreBounds(null, [area])
+  assert.equal(bounds.width, DEFAULT_WIDTH)
+  assert.equal(bounds.height, DEFAULT_HEIGHT)
+  assert.equal(bounds.x, 1920 - bounds.width - 24)
+  assert.equal(bounds.y, 1080 - bounds.height - 24)
+})
+
+test('restoreBounds 离屏位置收回可见区', () => {
+  const area = { x: 0, y: 0, width: 1920, height: 1080 }
+  const bounds = restoreBounds({ x: -500, y: 4000, width: 300, height: 320 }, [area])
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 1920)
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 1080)
+})
+
+test('resizeBounds 边缘缩放并保持最小尺寸', () => {
+  const start = { x: 100, y: 100, width: 300, height: 320 }
+  const workArea = { x: 0, y: 0, width: 1920, height: 1080 }
+  const east = resizeBounds(start, 'e', 50, 0, workArea)
+  assert.deepEqual([east.x, east.width], [100, 350])
+  // 左边缘向右拖：缩到最小宽度，右缘不动。
+  const shrink = resizeBounds(start, 'w', 5000, 0, workArea)
+  assert.deepEqual([shrink.x, shrink.width], [140, 260])
+  // 左边缘向左拖出屏幕：贴住工作区左缘，右缘不动。
+  const grow = resizeBounds(start, 'w', -5000, 0, workArea)
+  assert.deepEqual([grow.x, grow.width], [0, 400])
+})
+
+test('moveBounds 拖出屏幕仍保留可抓回边缘', () => {
+  const start = { x: 900, y: 500, width: 300, height: 320 }
+  const moved = moveBounds(start, -10000, 0, [{ x: 0, y: 0, width: 1920, height: 1080 }])
+  assert.equal(moved.x, -300 + 32)
+  assert.equal(moved.y, 500)
+})
+
+test('normalizePreferences 填充默认值并拒绝非法字段', () => {
+  const defaults = normalizePreferences(null)
+  assert.deepEqual(defaults, {
+    theme: 'dark',
+    fontSize: 'medium',
+    showMcp: false,
+    codexDaily: false,
+    cardOpacity: 'medium',
+    visible: ['glm', 'codex'],
+    collapsed: { glm: false, codex: false },
+    order: ['glm', 'codex']
+  })
+  assert.equal(FONT_SIZES[defaults.fontSize].px, 15)
+  assert.equal(CARD_OPACITIES[defaults.cardOpacity].alpha, 0.82)
+  assert.equal(CARD_OPACITIES.solid.alpha, 1)
+  const weird = normalizePreferences({
+    fontSize: 'huge',
+    showMcp: 'yes',
+    cardOpacity: 'invisible',
+    visible: 'nope',
+    collapsed: { glm: 1 },
+    order: ['glm']
+  })
+  assert.deepEqual(weird, defaults)
+})
+
+test('theme persists on restore and survives unrelated preference updates', () => {
+  const light = applyPreferencesPatch(normalizePreferences(null), { theme: 'light' })
+  assert.equal(normalizePreferences(JSON.parse(JSON.stringify(light))).theme, 'light')
+  assert.equal(applyPreferencesPatch(light, { cardOpacity: 'solid' }).theme, 'light')
+  assert.equal(applyPreferencesPatch(light, { theme: '__proto__' }).theme, 'light')
+  assert.equal(normalizePreferences({ theme: 'invalid' }).theme, 'dark')
+})
+
+test('normalizePreferences 接受合法偏好', () => {
+  const preferences = normalizePreferences({
+    fontSize: 'large',
+    showMcp: true,
+    collapsed: { glm: true },
+    order: ['codex', 'glm']
+  })
+  assert.equal(preferences.fontSize, 'large')
+  assert.equal(preferences.showMcp, true)
+  assert.deepEqual(preferences.collapsed, { glm: true, codex: false })
+  assert.deepEqual(preferences.order, ['codex', 'glm'])
+})
+
+test('applyPreferencesPatch 局部更新并校验顺序排列', () => {
+  const base = normalizePreferences(null)
+  const collapsed = applyPreferencesPatch(base, { collapsed: { codex: true } })
+  assert.deepEqual(collapsed.collapsed, { glm: false, codex: true })
+  assert.equal(collapsed.fontSize, 'medium')
+  const duplicate = applyPreferencesPatch(base, { order: ['glm', 'glm'] })
+  assert.deepEqual(duplicate.order, ['glm', 'codex'])
+  const reordered = applyPreferencesPatch(base, {
+    order: ['codex', 'glm'],
+    fontSize: 'small'
+  })
+  assert.deepEqual(reordered.order, ['codex', 'glm'])
+  assert.equal(reordered.fontSize, 'small')
+})
+
+test('applyPreferencesPatch 局部更新不重置已保存的卡片顺序', () => {
+  const custom = applyPreferencesPatch(normalizePreferences(null), {
+    order: ['codex', 'glm']
+  })
+  for (const update of [
+    { collapsed: { glm: true } },
+    { fontSize: 'large' },
+    { showMcp: true },
+    { cardOpacity: 'solid' },
+    { visible: ['glm'] }
+  ]) {
+    const patched = applyPreferencesPatch(custom, update)
+    assert.deepEqual(patched.order, ['codex', 'glm'], JSON.stringify(update))
+  }
+})
+
+test('visible subset is preserved when all cards are unchecked', () => {
+  const one = normalizePreferences({ visible: ['codex'] })
+  assert.deepEqual(one.visible, ['codex'])
+  assert.deepEqual(applyPreferencesPatch(one, { visible: [] }).visible, ['codex'])
+  assert.deepEqual(normalizePreferences({ visible: ['invalid'] }).visible, ['glm', 'codex'])
+})

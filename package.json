@@ -1,0 +1,23 @@
+{
+  "name": "quota-deck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Transparent always-on-top desktop widget for GLM Coding Plan and OpenAI Codex quota",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "desktop": "node scripts/start-desktop.mjs",
+    "desktop:demo": "node scripts/start-desktop.mjs --demo",
+    "test:desktop": "node scripts/start-desktop.mjs --smoke-test",
+    "test": "node --test \"test/**/*.test.cjs\"",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "pack:desktop": "node scripts/build-desktop.mjs --portable"
+  },
+  "devDependencies": {
+    "electron": "45.3.2",
+    "resedit": "3.1.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}
