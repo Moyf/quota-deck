@@ -5,16 +5,19 @@
   "description": "Transparent always-on-top desktop widget for GLM Coding Plan and OpenAI Codex quota",
   "license": "MIT",
   "type": "module",
+  "packageManager": "pnpm@10.33.4",
   "scripts": {
     "desktop": "node scripts/start-desktop.mjs",
     "desktop:demo": "node scripts/start-desktop.mjs --demo",
     "test:desktop": "node scripts/start-desktop.mjs --smoke-test",
     "test": "node --test \"test/**/*.test.cjs\"",
     "build:desktop": "node scripts/build-desktop.mjs",
-    "pack:desktop": "node scripts/build-desktop.mjs --portable"
+    "pack:desktop": "node scripts/build-desktop.mjs --portable",
+    "pack:installer": "node scripts/build-desktop.mjs --installer"
   },
   "devDependencies": {
     "electron": "45.3.2",
+    "electron-builder": "26.18.0",
     "resedit": "3.1.1"
   },
   "engines": {

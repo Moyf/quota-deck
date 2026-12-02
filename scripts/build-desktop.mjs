@@ -1,61 +1,105 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
 const portable = process.argv.includes('--portable')
+const installer = process.argv.includes('--installer')
 if (portable && process.platform !== 'win32')
   throw new Error('Portable desktop packaging currently targets Windows only')
+if (installer && (portable || !['win32', 'darwin'].includes(process.platform)))
+  throw new Error('Installer packaging requires a native Windows or macOS runner')
 const requestedOutput = process.argv.find((arg) => arg.startsWith('--output='))
 const destination = requestedOutput
   ? path.resolve(root, requestedOutput.slice('--output='.length))
   : path.join(root, 'dist', 'desktop')
-const output = portable ? path.join(destination, 'resources', 'app') : path.join(destination, 'app')
-await fs.mkdir(path.join(output, 'desktop'), { recursive: true })
-await fs.mkdir(path.join(output, 'src'), { recursive: true })
-await fs.mkdir(path.join(output, 'assets'), { recursive: true })
-for (const icon of ['icon.png', 'icon.ico'])
-  await fs.copyFile(path.join(root, 'assets', icon), path.join(output, 'assets', icon))
-for (const file of [
-  'main.cjs',
-  'preload.cjs',
-  'preferences.cjs',
-  'glm-key-store.cjs',
-  'glm-key-preload.cjs',
-  'glm-key.html',
-  'glm-key.css',
-  'glm-key.js',
-  'index.html',
-  'renderer.js',
-  'quota.css',
-  'quota-format.js',
-  'layout.js',
-  'demo.cjs'
-]) {
-  await fs.copyFile(path.join(root, 'desktop', file), path.join(output, 'desktop', file))
-}
-await fs.copyFile(path.join(root, 'src', 'quota.cjs'), path.join(output, 'src', 'quota.cjs'))
 const pkg = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
-await fs.writeFile(
-  path.join(output, 'package.json'),
-  `${JSON.stringify(
-    {
-      name: 'quota-deck',
+const staging = installer ? await fs.mkdtemp(path.join(os.tmpdir(), 'quota-deck-installer-')) : null
+const output = staging ?? (portable ? path.join(destination, 'resources', 'app') : path.join(destination, 'app'))
+try {
+  await stageApp()
+  if (installer) await buildInstaller()
+  else if (portable) await buildPortable()
+  else console.log(`Desktop app: ${output}`)
+} finally {
+  if (staging) await fs.rm(staging, { recursive: true, force: true })
+}
+
+async function stageApp() {
+  await fs.mkdir(path.join(output, 'desktop'), { recursive: true })
+  await fs.mkdir(path.join(output, 'src'), { recursive: true })
+  await fs.mkdir(path.join(output, 'assets'), { recursive: true })
+  for (const icon of ['icon.png', 'icon.ico'])
+    await fs.copyFile(path.join(root, 'assets', icon), path.join(output, 'assets', icon))
+  for (const file of [
+    'main.cjs',
+    'preload.cjs',
+    'preferences.cjs',
+    'glm-key-store.cjs',
+    'glm-key-preload.cjs',
+    'glm-key.html',
+    'glm-key.css',
+    'glm-key.js',
+    'index.html',
+    'renderer.js',
+    'quota.css',
+    'quota-format.js',
+    'layout.js',
+    'demo.cjs'
+  ]) {
+    await fs.copyFile(path.join(root, 'desktop', file), path.join(output, 'desktop', file))
+  }
+  await fs.copyFile(path.join(root, 'src', 'quota.cjs'), path.join(output, 'src', 'quota.cjs'))
+  await fs.writeFile(
+    path.join(output, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: pkg.name,
+        productName: 'Quota Deck',
+        version: pkg.version,
+        description: pkg.description,
+        main: 'desktop/main.cjs',
+        type: 'commonjs',
+        license: pkg.license
+      },
+      null,
+      2
+    )}\n`
+  )
+  await fs.copyFile(path.join(root, 'README.md'), path.join(output, 'README.md'))
+  await fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'LICENSE'))
+}
+
+async function buildInstaller() {
+  const { build } = await import('electron-builder')
+  await build({
+    projectDir: root,
+    publish: 'never',
+    config: {
+      appId: 'io.github.moyf.quota-deck',
       productName: 'Quota Deck',
-      version: pkg.version,
-      main: 'desktop/main.cjs',
-      type: 'commonjs',
-      license: 'MIT'
-    },
-    null,
-    2
-  )}\n`
-)
-await fs.copyFile(path.join(root, 'README.md'), path.join(output, 'README.md'))
-await fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'LICENSE'))
-if (portable) {
+      electronVersion: pkg.devDependencies.electron,
+      directories: { app: staging, output: requestedOutput ? destination : 'dist/installers' },
+      artifactName: 'Quota-Deck-${version}-${os}-${arch}.${ext}',
+      npmRebuild: false,
+      win: { target: 'nsis', icon: path.join(root, 'assets', 'icon.ico') },
+      nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true },
+      mac: {
+        target: 'dmg',
+        icon: path.join(root, 'assets', 'icon.png'),
+        category: 'public.app-category.utilities',
+        identity: '-',
+        hardenedRuntime: false,
+        notarize: false
+      }
+    }
+  })
+}
+
+async function buildPortable() {
   const runtime = path.dirname(require('electron'))
   await fs.cp(runtime, destination, { recursive: true })
   // 只替换生成的应用入口图标，保留原始 Electron 可执行文件。
@@ -71,4 +115,4 @@ if (portable) {
   const executable = path.join(destination, 'Quota Deck.exe')
   await fs.writeFile(executable, Buffer.from(exe.generate()))
   console.log(`Portable desktop: ${executable}`)
-} else console.log(`Desktop app: ${output}`)
+}

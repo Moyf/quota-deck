@@ -1,6 +1,15 @@
 # Quota Deck
 
-透明置顶桌面挂件，显示 **GLM Coding Plan** 和 **OpenAI Codex** 的额度、重置倒计时和用量进度。当前界面为简体中文，主要在 Windows 上验证。
+透明置顶桌面挂件，显示 **GLM Coding Plan** 和 **OpenAI Codex** 的额度、重置倒计时和用量进度。当前界面为简体中文。
+
+## 安装
+
+从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
+
+- Windows x64：运行 `.exe` 安装程序，然后在开始菜单打开 Quota Deck。安装程序未签名。
+- macOS：Apple Silicon 选 `arm64`，Intel 选 `x64`。打开 `.dmg`，将 Quota Deck 拖入「应用程序」。应用仅使用临时签名（ad hoc），未使用开发者证书或公证；首次启动可能被 Gatekeeper 拦截，确认下载来源后可在「系统设置 → 隐私与安全性」选择「仍要打开」。
+
+安装版在应用内配置 GLM Key，更新或重装无需将 `.env` 放入应用目录。普通构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml) 对应运行的 Artifacts 下载。
 
 ## 快速开始
 
@@ -32,6 +41,7 @@ pnpm desktop:demo
 | `pnpm test:desktop` | 使用隐藏 Electron 窗口和假数据跑回归测试，临时数据跑完自动清理 |
 | `pnpm build:desktop` | 构建应用目录 |
 | `pnpm pack:desktop` | 构建 Windows 便携版，运行 `dist/desktop/Quota Deck.exe` |
+| `pnpm pack:installer` | 在原生 Windows 或 macOS 上构建当前架构的安装包，输出到 `dist/installers/` |
 
 想让 agent 接入自己的额度来源？从 [虚构供应商示例](examples/README.md) 开始。
 

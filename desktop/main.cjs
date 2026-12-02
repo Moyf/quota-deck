@@ -127,6 +127,10 @@ function publish() {
 
 function saveLayout() {
   if (demo || !win || win.isDestroyed()) return
+  queueLayoutSave()
+}
+
+function queueLayoutSave() {
   const data = { bounds: win.getBounds(), alwaysOnTop, locked, intervalMinutes, preferences }
   saving = saving
     .catch(() => {})
@@ -853,6 +857,12 @@ async function runSmoke() {
   expect('stale glm error', staleProbe.glm.error, '网络请求失败')
   expect('stale codex used', staleProbe.codex.used, 28)
   await runDragSmoke()
+  queueLayoutSave()
+  await saving
+  assert.equal(storageError, false, 'layout can be saved in the user data directory')
+  const saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
+  assert.deepEqual(saved.preferences, preferences)
+  console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
     console.error(`Quota Deck smoke failed:\n  ${failures.join('\n  ')}`)
     process.exitCode = 1
@@ -1027,7 +1037,7 @@ async function start() {
   ipcMain.on('quota:gesture-end', (event) => {
     if (fromWindow(event)) stopGesture()
   })
-  if (!smoke) {
+  if (!smoke || app.isPackaged) {
     tray = new Tray(process.platform === 'win32'
       ? appIconPath
       : nativeImage.createFromPath(appIconPath).resize({ width: 22 }))

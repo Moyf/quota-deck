@@ -1,0 +1,127 @@
+name: Desktop packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: windows-x64
+            extension: exe
+          - runner: macos-15
+            target: macos-arm64
+            extension: dmg
+          - runner: macos-15-intel
+            target: macos-x64
+            extension: dmg
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        shell: bash
+        run: |
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          pnpm install --frozen-lockfile
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+      - run: pnpm test
+      - run: pnpm pack:installer
+      - name: Install and smoke-test Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Invoke-CheckedProcess($file, $arguments, [switch]$CaptureOutput) {
+            $options = @{}
+            if ($CaptureOutput) {
+              $options.RedirectStandardOutput = Join-Path $env:RUNNER_TEMP 'quota-smoke.log'
+              $options.RedirectStandardError = Join-Path $env:RUNNER_TEMP 'quota-smoke-error.log'
+            }
+            $process = Start-Process -FilePath $file -ArgumentList $arguments -PassThru @options
+            if (!$process.WaitForExit(120000)) {
+              $process.Kill($true)
+              throw "Timed out: $file"
+            }
+            if ($CaptureOutput) {
+              Get-Content $options.RedirectStandardOutput, $options.RedirectStandardError
+            }
+            if ($process.ExitCode -ne 0) { throw "$file exited with $($process.ExitCode)" }
+          }
+
+          $install = Join-Path $env:RUNNER_TEMP 'Quota Deck Installed'
+          $env:QUOTA_DECK_SMOKE_DIR = Join-Path $env:RUNNER_TEMP 'quota-deck-smoke'
+          $installer = Get-ChildItem dist/installers/Quota-Deck-*.exe
+          Invoke-CheckedProcess $installer.FullName "/S /D=$install"
+          Invoke-CheckedProcess (Join-Path $install 'Quota Deck.exe') '--smoke-test' -CaptureOutput
+          $uninstaller = Get-ChildItem $install -Filter 'Uninstall*.exe'
+          Invoke-CheckedProcess $uninstaller.FullName '/S'
+      - name: Mount and smoke-test macOS package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          keychain="$RUNNER_TEMP/quota-ci.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          mount="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist/installers/Quota-Deck-*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$RUNNER_TEMP/Quota Deck.app"
+          ditto "$mount/Quota Deck.app" "$app"
+          executable="$app/Contents/MacOS/Quota Deck"
+          codesign --verify --deep --strict "$app"
+          test "$(lipo -archs "$executable")" = "$(uname -m)"
+          QUOTA_DECK_SMOKE_DIR="$RUNNER_TEMP/quota-deck-smoke" "$executable" --smoke-test
+        timeout-minutes: 5
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: quota-deck-${{ matrix.target }}
+          path: dist/installers/Quota-Deck-*.${{ matrix.extension }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: quota-deck-*
+          path: packages
+          merge-multiple: true
+      - name: Attach all installers to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" packages/Quota-Deck-* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" packages/Quota-Deck-* --verify-tag --generate-notes \
+              --notes 'Windows 安装包未签名；macOS 安装包仅有临时签名，未使用开发者证书，也未公证。'
+          fi
