@@ -30,6 +30,9 @@ jobs:
     timeout-minutes: 25
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      # ad-hoc 签名（identity: '-'）不依赖证书；electron-builder 在 pull_request 构建里默认跳过签名，
+      # 而 smoke 的 codesign --verify 要求已签名，这里显式打开。
+      CSC_FOR_PULL_REQUEST: 'true'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
