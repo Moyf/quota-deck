@@ -69,7 +69,7 @@ let shutdownStarted = false
 
 function buildContext() {
   return {
-    fetch: (url, options) => fetch(url, options),
+    fetch: (url, options) => session.defaultSession.fetch(url, options),
     readFile: (file) => fs.readFile(file, 'utf8'),
     readStoredGlmKey: glmKeyStore.read,
     env: process.env,
