@@ -43,6 +43,26 @@
     return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
   }
 
+  // 按本地自然日切分周期：块边界是本地零点，首尾两天可能不满 24h。
+  // 例：周期从 11-25 15:42 到 12-02 15:42 → 11-25(8.3h)、11-26…12-01（各 24h）、12-02(15.7h)。
+  // 返回 [{ label, start, end }]；超过 maxDays 块时返回空，避免超长窗口逐天铺开。
+  function daySegments(resetAt, periodMs, maxDays = 16) {
+    if (!Number.isFinite(resetAt) || !Number.isFinite(periodMs) || periodMs <= 0) return []
+    const startMs = resetAt - periodMs
+    const segments = []
+    let midnight = new Date(startMs)
+    midnight.setHours(0, 0, 0, 0)
+    let cursor = startMs
+    while (cursor < resetAt) {
+      midnight = new Date(midnight)
+      midnight.setDate(midnight.getDate() + 1)
+      const end = Math.min(midnight.getTime(), resetAt)
+      segments.push({ label: formatMonthDay(cursor), start: cursor, end })
+      cursor = end
+    }
+    return segments.length > maxDays ? [] : segments
+  }
+
   // 重置券摘要左侧文案：最近一张可用券距到期还有多久。
   function creditExpiryLabel(expiries = [], now) {
     const current = Number.isFinite(now) ? now : Date.now()
@@ -122,6 +142,7 @@
     formatClock,
     creditExpiryTooltip,
     formatMonthDay,
+    daySegments,
     creditExpiryLabel,
     inPeriodResets,
     DAY_MS,

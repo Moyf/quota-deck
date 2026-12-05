@@ -121,6 +121,8 @@ function windowBlock(win, now, options = {}) {
   bar.append(fill)
   // 时间进度预估层：按窗口已流逝比例推算的预期用量位置。
   if (node.dataset.resetAt && node.dataset.periodMs) bar.append(el('div', 'bar-expected'))
+  // 自然日块的边界分隔线：位置随首尾不满一天变化，覆盖在进度条与预估层之上。
+  if (daily) bar.append(el('div', 'bar-seps'))
   // 标记层是进度条的兄弟：菱形标记比进度条高，不能被它的 overflow 裁掉。
   const row = el('div', 'bar-row')
   row.append(bar)
@@ -145,16 +147,26 @@ function updateWindowMeta(node, now) {
   const expected = format.expectedPercent(resetAt, periodMs, now)
   const ghost = node.querySelector('.bar-expected')
   if (ghost && expected !== null) ghost.style.width = `${expected}%`
+  const start = resetAt - periodMs
+  const segments = format.daySegments(resetAt, periodMs)
+  const seps = node.querySelector('.bar-seps')
+  if (seps)
+    seps.replaceChildren(
+      ...segments.slice(0, -1).map(({ end }) => {
+        const line = el('span', 'bar-sep')
+        line.style.left = `${((end - start) / periodMs) * 100}%`
+        return line
+      })
+    )
   const days = node.querySelector('.bar-days')
   if (days) {
-    // 周期从重置时间往前推一个周期；今天所在的那一块高亮。
-    const start = resetAt - periodMs
+    // 块按本地自然日划分（首尾不满一天），标签宽度与实际块宽一致；今天所在块高亮。
     days.replaceChildren(
-      ...Array.from({ length: Math.round(periodMs / format.DAY_MS) }, (_, index) => {
-        const dayStart = start + index * format.DAY_MS
-        const label = el('span', 'bar-day', format.formatMonthDay(dayStart))
-        if (now >= dayStart && now < dayStart + format.DAY_MS) label.classList.add('is-today')
-        return label
+      ...segments.map(({ label, start: from, end }) => {
+        const day = el('span', 'bar-day', label)
+        day.style.flex = `0 0 ${(((end - from) / periodMs) * 100).toFixed(4)}%`
+        if (now >= from && now < end) day.classList.add('is-today')
+        return day
       })
     )
   }

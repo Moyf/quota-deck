@@ -44,7 +44,7 @@ function normalizePreferences(value) {
     theme: 'dark',
     fontSize: 'medium',
     showMcp: false,
-    codexDaily: false,
+    codexDaily: true,
     cardOpacity: 'medium',
     visible: [...PROVIDER_IDS],
     collapsed: { glm: false, codex: false },

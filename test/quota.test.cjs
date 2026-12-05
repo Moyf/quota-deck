@@ -24,6 +24,7 @@ const {
   formatRefreshIn,
   creditExpiryTooltip,
   formatMonthDay,
+  daySegments,
   creditExpiryLabel,
   inPeriodResets,
   expectedPercent,
@@ -406,6 +407,45 @@ test('formatMonthDay 输出 MM-DD', () => {
   assert.equal(formatMonthDay(new Date(2026, 10, 25, 8, 30).getTime()), '11-25')
 })
 
+test('daySegments 按本地自然日切块，首尾不满一天', () => {
+  // 周期从 11-25 15:42 起，7 天后在 12-02 15:42 重置。
+  const resetAt = new Date(2026, 11, 2, 15, 42).getTime()
+  const periodMs = 7 * 24 * 3600 * 1000
+  const segments = daySegments(resetAt, periodMs)
+  assert.deepEqual(
+    segments.map((segment) => segment.label),
+    ['11-25', '11-26', '11-27', '11-28', '11-29', '11-30', '12-01', '12-02']
+  )
+  assert.equal(segments[0].start, resetAt - periodMs)
+  assert.equal(segments.at(-1).end, resetAt)
+  // 每个内部边界都是本地零点；总时长守恒，首尾两块都小于 24h。
+  for (const segment of segments.slice(0, -1))
+    assert.deepEqual(
+      [new Date(segment.end).getHours(), new Date(segment.end).getMinutes()],
+      [0, 0]
+    )
+  assert.equal(
+    segments.reduce((total, segment) => total + segment.end - segment.start, 0),
+    periodMs
+  )
+  assert.ok(segments[0].end - segments[0].start < 24 * 3600 * 1000)
+  assert.ok(segments.at(-1).end - segments.at(-1).start < 24 * 3600 * 1000)
+  // 当天块：now 落在标签对应的自然日内。
+  const now = new Date(2026, 10, 29, 15, 0).getTime()
+  const current = segments.find((segment) => now >= segment.start && now < segment.end)
+  assert.equal(current.label, '11-29')
+})
+
+test('daySegments 起点恰为零点时不产生零块，超长窗口返回空', () => {
+  const resetAt = new Date(2026, 11, 2, 0, 0).getTime()
+  const dayMs = 24 * 3600 * 1000
+  const segments = daySegments(resetAt, 7 * dayMs)
+  assert.equal(segments.length, 7)
+  assert.equal(segments[0].start, resetAt - 7 * dayMs)
+  assert.deepEqual(daySegments(resetAt, 40 * dayMs, 16), [])
+  assert.deepEqual(daySegments(null, 7 * dayMs), [])
+})
+
 test('creditExpiryLabel 描述最近一张可用券的到期', () => {
   const now = new Date(2026, 10, 25, 12).getTime()
   const day = 86400 * 1000
@@ -482,7 +522,7 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     theme: 'dark',
     fontSize: 'medium',
     showMcp: false,
-    codexDaily: false,
+    codexDaily: true,
     cardOpacity: 'medium',
     visible: ['glm', 'codex'],
     collapsed: { glm: false, codex: false },

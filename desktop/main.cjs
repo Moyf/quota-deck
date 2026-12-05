@@ -736,29 +736,45 @@ async function runSmoke() {
         daily: window.classList.contains('window-daily'),
         mask: bar.maskImage || bar.webkitMaskImage,
         days: [...window.querySelectorAll('.bar-day')].map((node) => node.textContent),
-        today: window.querySelectorAll('.bar-day.is-today').length,
-        resets: [...window.querySelectorAll('.bar-reset')].map((node) => node.style.left)
+        todayLabel: window.querySelector('.bar-day.is-today')?.textContent || '',
+        seps: [...window.querySelectorAll('.bar-sep')].map((node) => node.style.left),
+        resets: [...window.querySelectorAll('.bar-reset')].map((node) => node.style.left),
       }
     })()`)
+  const weeklyResetAt = base + 3 * day
+  const expectedDays = QuotaFormat.daySegments(weeklyResetAt, 7 * day).map((segment) => segment.label)
   const plain = await codexBar()
-  expect('daily off by default', plain.daily, false)
-  expect('no day labels by default', plain.days.length, 0)
+  expect('daily on by default', plain.daily, true)
+  expect(
+    'default day labels follow calendar',
+    JSON.stringify(plain.days),
+    JSON.stringify(expectedDays)
+  )
   expect('in-period reset marker', plain.resets.length, 1)
   const markerPercent = Number(plain.resets[0].replace('%', ''))
   if (!(markerPercent > 70 && markerPercent < 75))
     failures.push(`reset marker position: ${plain.resets[0]}`)
+  setPreferences({ codexDaily: false })
+  expect('daily preference saved', (await probeWhen('p => p.codexDaily === false')).codexDaily, false)
+  const merged = await codexBar()
+  expect('daily class removed', merged.daily, false)
+  expect('day labels removed', merged.days.length, 0)
+  if (merged.mask !== 'none') failures.push(`day mask still present: ${merged.mask}`)
   setPreferences({ codexDaily: true })
-  expect('daily preference persisted', (await probeWhen('p => p.codexDaily === true')).codexDaily, true)
+  expect('daily preference restored', (await probeWhen('p => p.codexDaily === true')).codexDaily, true)
   const split = await codexBar()
   expect('weekly window split by day', split.daily, true)
-  expect('seven day labels', split.days.length, 7)
-  expect('first day label', split.days[0], QuotaFormat.formatMonthDay(base + (3 - 7) * day))
-  expect('today highlighted once', split.today, 1)
+  expect(
+    'day labels follow calendar',
+    JSON.stringify(split.days),
+    JSON.stringify(expectedDays)
+  )
+  expect('boundary ticks between days', split.seps.length, expectedDays.length - 1)
+  const sepPercents = split.seps.map((value) => Number(value.replace('%', '')))
+  if (sepPercents.some((percent) => !(percent > 0 && percent < 100)))
+    failures.push(`boundary tick out of range: ${split.seps.join(', ')}`)
+  expect('today highlighted once', split.todayLabel, QuotaFormat.formatMonthDay(Date.now()))
   await captureSmokeOutput('daily')
-  if (!split.mask.includes('repeating-linear-gradient')) failures.push(`day mask missing: ${split.mask}`)
-  setPreferences({ codexDaily: false })
-  await probeWhen('p => p.codexDaily === false')
-  expect('day labels removed', (await codexBar()).days.length, 0)
   const clickLock = () => win.webContents.executeJavaScript('document.querySelector("#lock").click()')
   const lockView = () => win.webContents.executeJavaScript(`(() => {
     const button = document.querySelector('#lock')
