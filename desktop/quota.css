@@ -343,6 +343,16 @@ body.gesture-active #surface {
   text-align: center;
   white-space: nowrap;
 }
+/* 能放下时轨道撑满格子，文字居中；放不下时首格保留右侧，末格保留左侧。 */
+.bar-day:first-child,
+.bar-day:last-child {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
+  justify-content: start;
+}
+.bar-day:first-child {
+  justify-content: end;
+}
 .bar-day.is-today {
   color: var(--foreground);
   font-weight: 600;
