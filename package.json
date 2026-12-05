@@ -13,6 +13,7 @@
     "test": "node --test \"test/**/*.test.cjs\"",
     "build:desktop": "node scripts/build-desktop.mjs",
     "pack:desktop": "node scripts/build-desktop.mjs --portable",
+    "pack:portable": "node scripts/build-desktop.mjs --portable --zip",
     "pack:installer": "node scripts/build-desktop.mjs --installer"
   },
   "devDependencies": {

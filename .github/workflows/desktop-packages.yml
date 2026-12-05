@@ -76,6 +76,24 @@ jobs:
           Invoke-CheckedProcess (Join-Path $install 'Quota Deck.exe') '--smoke-test' -CaptureOutput
           $uninstaller = Get-ChildItem $install -Filter 'Uninstall*.exe'
           Invoke-CheckedProcess $uninstaller.FullName '/S'
+      - name: Build and verify portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Invoke-CheckedProcess($file, $arguments) {
+            $process = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+            if (!$process.WaitForExit(120000)) {
+              $process.Kill($true)
+              throw "Timed out: $file"
+            }
+            if ($process.ExitCode -ne 0) { throw "$file exited with $($process.ExitCode)" }
+          }
+
+          pnpm pack:portable
+          $stage = Join-Path $env:RUNNER_TEMP 'quota-deck-portable'
+          Expand-Archive -Path dist/installers/Quota-Deck-*-portable.zip -DestinationPath $stage
+          $env:QUOTA_DECK_SMOKE_DIR = Join-Path $env:RUNNER_TEMP 'quota-deck-portable-smoke'
+          Invoke-CheckedProcess (Join-Path $stage 'Quota Deck' 'Quota Deck.exe') '--smoke-test'
       - name: Mount and smoke-test macOS package
         if: runner.os == 'macOS'
         shell: bash
@@ -99,7 +117,9 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: quota-deck-${{ matrix.target }}
-          path: dist/installers/Quota-Deck-*.${{ matrix.extension }}
+          path: |
+            dist/installers/Quota-Deck-*.${{ matrix.extension }}
+            dist/installers/Quota-Deck-*-portable.zip
           if-no-files-found: error
 
   release:

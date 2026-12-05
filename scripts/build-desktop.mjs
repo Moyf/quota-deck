@@ -8,6 +8,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
 const portable = process.argv.includes('--portable')
 const installer = process.argv.includes('--installer')
+const zip = process.argv.includes('--zip')
+if (zip && !portable) throw new Error('--zip currently only applies to --portable packaging')
 if (portable && process.platform !== 'win32')
   throw new Error('Portable desktop packaging currently targets Windows only')
 if (installer && (portable || !['win32', 'darwin'].includes(process.platform)))
@@ -22,8 +24,10 @@ const output = staging ?? (portable ? path.join(destination, 'resources', 'app')
 try {
   await stageApp()
   if (installer) await buildInstaller()
-  else if (portable) await buildPortable()
-  else console.log(`Desktop app: ${output}`)
+  else if (portable) {
+    await buildPortable()
+    if (zip) await zipPortable(pkg.version)
+  } else console.log(`Desktop app: ${output}`)
 } finally {
   if (staging) await fs.rm(staging, { recursive: true, force: true })
 }
@@ -115,4 +119,36 @@ async function buildPortable() {
   const executable = path.join(destination, 'Quota Deck.exe')
   await fs.writeFile(executable, Buffer.from(exe.generate()))
   console.log(`Portable desktop: ${executable}`)
+}
+
+// 绿色版压缩包：解压出一个「Quota Deck」文件夹，无需安装即可运行。
+// 用 PowerShell Compress-Archive，路径经环境变量传入避免引号转义问题。
+async function zipPortable(version) {
+  const stagingRoot = path.join(destination, '..', 'portable-zip')
+  const folder = path.join(stagingRoot, 'Quota Deck')
+  await fs.rm(stagingRoot, { recursive: true, force: true })
+  await fs.mkdir(folder, { recursive: true })
+  await fs.cp(destination, folder, { recursive: true })
+  const installers = path.join(root, 'dist', 'installers')
+  await fs.mkdir(installers, { recursive: true })
+  const zipPath = path.join(installers, `Quota-Deck-${version}-win-x64-portable.zip`)
+  await new Promise((resolve, reject) => {
+    const { spawn } = require('node:child_process')
+    const child = spawn(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Compress-Archive -LiteralPath $env:QUOTA_ZIP_SOURCE -DestinationPath $env:QUOTA_ZIP -CompressionLevel Optimal -Force'
+      ],
+      { stdio: 'inherit', env: { ...process.env, QUOTA_ZIP_SOURCE: folder, QUOTA_ZIP: zipPath } }
+    )
+    child.once('exit', (code) =>
+      code === 0 ? resolve() : reject(new Error(`Compress-Archive exited with ${code}`))
+    )
+    child.once('error', reject)
+  })
+  await fs.rm(stagingRoot, { recursive: true, force: true })
+  console.log(`Portable zip: ${zipPath}`)
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- Windows 绿色版压缩包：`pnpm pack:portable` 产出 `Quota-Deck-<版本>-win-x64-portable.zip`，解压出「Quota Deck」文件夹即可运行；CI 在 Windows 任务里打包并解压运行 smoke 后随 Release 发布。
+
 ## [0.1.1] - 2026-12-05
 
 ### 新增
