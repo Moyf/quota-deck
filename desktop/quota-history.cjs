@@ -38,46 +38,55 @@ async function loadSamples(file, since) {
   return samples.sort((a, b) => a.t - b.t)
 }
 
-// 连续有效段内，以每个采样时刻为终点回看一小时。左边界落在两点之间时按时间插值。
+// 在连续段内按时间插值，窗口右端使用已知的最新采样。
 function hourlyRates(run) {
+  const halfHour = HOUR_MS / 2
+  if (run.length < 2) return []
+  const valueAt = time => {
+    let i = 1
+    while (i < run.length - 1 && run[i][0] < time) i++
+    const [t0, x0] = run[i - 1]
+    const [t1, x1] = run[i]
+    return x0 + (x1 - x0) * (time - t0) / (t1 - t0)
+  }
   const rates = []
-  let left = 0
-  for (let i = 1; i < run.length; i++) {
-    const [time, remaining] = run[i]
-    const from = time - HOUR_MS
+  for (const [time] of run) {
+    const from = time - halfHour
     if (from < run[0][0]) continue
-    while (left + 1 < i && run[left + 1][0] <= from) left++
-    const [t0, x0] = run[left]
-    const [t1, x1] = run[left + 1]
-    const startRemaining = x0 + (x1 - x0) * ((from - t0) / (t1 - t0))
-    rates.push([time, startRemaining - remaining])
+    const to = Math.min(time + halfHour, run.at(-1)[0])
+    rates.push([time, (valueAt(from) - valueAt(to)) * HOUR_MS / (to - from)])
   }
-  return smoothRateTrend(rates)
+  // 20 分钟居中时间加权平滑，边缘只使用已有的速率。
+  return rates.map(([time, value]) => {
+    const from = Math.max(time - 10 * 60000, rates[0][0])
+    const to = Math.min(time + 10 * 60000, rates.at(-1)[0])
+    if (from === to) return [time, value]
+    let area = 0
+    for (let i = 1; i < rates.length; i++) {
+      const [t0, v0] = rates[i - 1]
+      const [t1, v1] = rates[i]
+      const a = Math.max(t0, from)
+      const b = Math.min(t1, to)
+      if (b <= a) continue
+      const va = v0 + (v1 - v0) * (a - t0) / (t1 - t0)
+      const vb = v0 + (v1 - v0) * (b - t0) / (t1 - t0)
+      area += (va + vb) * (b - a) / 2
+    }
+    return [time, area / (to - from)]
+  })
 }
-
-// 对小时速率按经过时间取均值，避免短间隔和手动刷新获得额外权重。
-// 梯形累计面积配合移动左端点；一小时边界上的半段也按实际时长计入。
-function smoothRateTrend(rates) {
-  if (rates.length < 2) return rates
-  const trend = [rates[0]]
-  const integral = [0]
-  let left = 0
-  for (let i = 1; i < rates.length; i++) {
-    const [t, v] = rates[i]
-    const [prevT, prevV] = rates[i - 1]
-    integral.push(integral[i - 1] + (prevV + v) * (t - prevT) / 2)
-    const from = Math.max(t - HOUR_MS, rates[0][0])
-    while (rates[left + 1][0] <= from) left++
-    const [t0, v0] = rates[left]
-    const [t1, v1] = rates[left + 1]
-    const cut = from - t0
-    const atCut = v0 + (v1 - v0) * cut / (t1 - t0)
-    const areaBefore = integral[left] + (v0 + atCut) * cut / 2
-    trend.push([t, Math.max(0, (integral[i] - areaBefore) / (t - from))])
-  }
-  return trend
+function forecastRate(run) {
+  if (!run || run.length < 2) return null
+  const [lastTime, lastBalance] = run.at(-1)
+  const from = lastTime - 24 * HOUR_MS
+  if (from < run[0][0]) return null
+  let i = 1
+  while (run[i][0] < from) i++
+  const [t0, x0] = run[i - 1]
+  const [t1, x1] = run[i]
+  const beginning = x0 + (x1 - x0) * (from - t0) / (t1 - t0)
+  return Math.max(0, (beginning - lastBalance) / 24)
 }
-
 function buildSeries(samples, win) {
   const end = win.resetAt
   const start = end - win.periodMs
@@ -104,7 +113,18 @@ function buildSeries(samples, win) {
   }
   // 余额显示每个实测端点；速率仍只取有有效前驱的点，灰色缺口不参与计算。
   const rate = balance.map(run => hourlyRates(run.slice(1))).filter(run => run.length > 0)
-  return { id: win.id, start, end, balance, gaps, resets, rate }
+  // 预测使用余额未回升的历史端点，允许采样断档，但不跨越余额回升。
+  const forecastRun = []
+  for (const point of points) {
+    const previous = forecastRun.at(-1)
+    if (previous && point.t === previous[0]) {
+      forecastRun.pop()
+    } else if (previous && point.x > previous[1]) {
+      forecastRun.length = 0
+    }
+    forecastRun.push([point.t, point.x])
+  }
+  return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun) }
 }
 
 module.exports = { samplesFrom, loadSamples, buildSeries, WEEK_MS }

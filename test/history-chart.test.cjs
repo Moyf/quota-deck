@@ -64,48 +64,61 @@ test('缺口只连接实际端点，持平和下降可连，回升留白，单�
   assert.deepEqual(buildSeries([],win).gaps,[])
 })
 
-test('不等距采样：小时边界插值，趋势按实际覆盖时间加权', () => {
+test('居中窗口、最新端估算和停用后归零', () => {
   const window = { ...win, resetAt: 180 * minute, periodMs: 180 * minute }
-  const samples = [[0,100],[10,100],[30,90],[55,85],[80,85],[100,84],[125,84],[150,84]]
-    .map(([t,x]) => ({ ...window, t: t * minute, x, interval: 30 * minute }))
-  const [run] = buildSeries(samples, window).rate
-  const at = new Map(run)
-  assert.equal(at.has(30 * minute), false)
-  assert.equal(at.get(80 * minute), 10)
-  assert.equal(at.get(100 * minute), 7)
-  assert.equal(at.get(150 * minute), (10 * 5.5 + 25 * 2.5 + 25 * 0.75) / 60)
-})
-
-test('断档后五分钟掉一个百分点：满一小时才出值，同时保留有完整数据支持的高用量', () => {
-  const window = { ...win, resetAt: 180 * minute, periodMs: 180 * minute }
-  const samples = []
-  for (let t = 0; t <= 175; t += 5) {
-    if (t > 70 && t < 95) continue
-    const used = t <= 70 ? t / 5 : 14 + Number(t >= 105)
-    samples.push({ ...window, t: t * minute, x: 100 - used, interval: 5 * minute })
-  }
-  const [first, second] = buildSeries(samples, window).rate
-  assert.deepEqual(first[0], [65 * minute, 12])
-  assert.deepEqual(second[0], [160 * minute, 1])
-  assert.deepEqual(second[1], [165 * minute, 0.5])
-})
-
-test('60 分钟平滑窗口只取交叠区间，持续停用后精确归零', () => {
-  const window = { ...win, resetAt: 240 * minute, periodMs: 240 * minute }
-  const times = [...Array.from({length: 22}, (_, i) => i * 10), 145].sort((a,b) => a-b)
-  const samples = times.map(t => ({
-    ...window, t: t * minute, x: t < 30 ? 100 : 90, interval: 10 * minute
-  }))
+  const samples = Array.from({ length: 25 }, (_, i) => {
+    const t = i * 5
+    return { ...window, t: t * minute, x: 100 - Math.min(t, 60) / 5, interval: 5 * minute }
+  })
   const [trend] = buildSeries(samples, window).rate
   const at = new Map(trend)
-  // 145 分钟时左界在 85 分钟：原始速率从 5 线性降到 0，只计入 5 分钟三角形。
-  assert.equal(at.get(145 * minute), 12.5 / 60)
-  assert.equal(at.get(150 * minute), 0)
-  assert.equal(at.get(210 * minute), 0)
+  assert.equal(at.get(60 * minute), 6)
+  assert.equal(at.get(120 * minute), 0)
+  const latestDuringUse = new Map(buildSeries(samples.slice(0, 13), window).rate[0])
+  assert.equal(latestDuringUse.get(60 * minute), 12)
 })
 
+test('缺口隔开速率计算，半小时后才出现新段', () => {
+  const window = { ...win, resetAt: 180 * minute, periodMs: 180 * minute }
+  const samples = []
+  for (let t = 0; t <= 150; t += 5) {
+    if (t > 60 && t < 90) continue
+    samples.push({ ...window, t: t * minute, x: 100 - t / 10, interval: 5 * minute })
+  }
+  const [first, second] = buildSeries(samples, window).rate
+  assert.equal(first[0][0], 35 * minute)
+  assert.equal(second[0][0], 125 * minute)
+  assert.equal(second.at(-1)[1], 6)
+})
 test('两种图表高度独立保存并拒绝无效值', () => {
   const prefs = applyPreferencesPatch(normalizePreferences(null),{balanceChart:'medium',rateChart:'low'})
   assert.equal(normalizePreferences(prefs).balanceChart,'medium')
   assert.equal(applyPreferencesPatch(prefs,{balanceChart:'off',rateChart:'invalid'}).rateChart,'low')
+})
+
+test('预测跨过余额下降的断档，余额回升后重新计算', () => {
+  const window = { ...win, resetAt: 72 * 60 * minute, periodMs: 72 * 60 * minute }
+  const samples = Array.from({ length: 26 }, (_, h) => ({
+    ...window, t: h * 60 * minute, x: 100 - h, interval: 60 * minute
+  }))
+  assert.equal(buildSeries(samples, window).forecastRate, 1)
+  assert.equal(buildSeries(samples.slice(0, 24), window).forecastRate, null)
+  assert.equal(buildSeries(samples.filter(p => p.t !== 20 * 60 * minute), window).forecastRate, 1)
+  assert.equal(buildSeries(samples.map((p, i) => i >= 20 ? { ...p, x: p.x + 30 } : p), window).forecastRate, null)
+})
+test('预测线和推荐线开关独立保存，旧配置默认启用', () => {
+  const defaults = normalizePreferences({ balanceChart: 'high' })
+  assert.equal(defaults.showForecast, true)
+  assert.equal(defaults.showRecommended, true)
+  const changed = applyPreferencesPatch(defaults, { showForecast: false })
+  assert.equal(normalizePreferences(changed).showForecast, false)
+  assert.equal(changed.showRecommended, true)
+  assert.equal(applyPreferencesPatch(changed, { showRecommended: false }).showRecommended, false)
+})
+test('消耗图对数坐标偏好默认关闭并可保存', () => {
+  const defaults = normalizePreferences({})
+  assert.equal(defaults.rateLogScale, false)
+  const enabled = applyPreferencesPatch(defaults, { rateLogScale: true })
+  assert.equal(normalizePreferences(enabled).rateLogScale, true)
+  assert.equal(applyPreferencesPatch(enabled, { rateLogScale: 'invalid' }).rateLogScale, true)
 })

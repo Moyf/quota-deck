@@ -49,6 +49,9 @@ function normalizePreferences(value) {
     codexDaily: true,
     balanceChart: 'off',
     rateChart: 'off',
+    showForecast: true,
+    showRecommended: true,
+    rateLogScale: false,
     cardOpacity: 'medium',
     visible: [...PROVIDER_IDS],
     collapsed: { glm: false, codex: false },
@@ -61,6 +64,9 @@ function normalizePreferences(value) {
     preferences.fontSize = value.fontSize
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
+  }
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale']) {
+    if (typeof value[key] === 'boolean') preferences[key] = value[key]
   }
   if (typeof value.showMcp === 'boolean') preferences.showMcp = value.showMcp
   if (typeof value.codexDaily === 'boolean') preferences.codexDaily = value.codexDaily
@@ -87,6 +93,9 @@ function applyPreferencesPatch(preferences, update) {
     next.fontSize = update.fontSize
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
+  }
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale']) {
+    if (typeof update[key] === 'boolean') next[key] = update[key]
   }
   if (typeof update.showMcp === 'boolean') next.showMcp = update.showMcp
   if (typeof update.codexDaily === 'boolean') next.codexDaily = update.codexDaily

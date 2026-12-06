@@ -103,14 +103,19 @@ function providerSummary(provider) {
 function historyChart(kind, height, series) {
   const balance = kind === 'balance'
   const label = balance ? '余额' : '消耗'
-  const unit = balance ? '%' : ' 百分点/小时'
+  const unit = balance ? '%' : ' % / h'
   const runs = series[kind]
   const section = el('div', 'history-chart')
   section.dataset.kind = kind
   section.dataset.height = height
   const caption = el('div', 'chart-caption')
+  const latestBalance = series.balance.at(-1)?.at(-1)
+  const recommendation = now => latestBalance && now < series.end && now >= series.start
+    ? Math.max(0, latestBalance[1]) * 3600000 / (series.end - now) : null
+  const initialRecommendation = recommendation(Date.now())
   const max = balance ? 100 : runs.reduce((top, run) =>
-    run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top), 1)
+    run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top),
+    Math.max(1, Math.ceil(initialRecommendation || 0)))
   const scale = `0–${max}${unit}`
   const value = el('span', 'chart-value', scale)
   caption.append(el('span', '', label), value)
@@ -119,7 +124,81 @@ function historyChart(kind, height, series) {
     role: 'img', 'aria-label': label + '，' + scale })
   plot.append(svg)
   const px = t => 1000 * (t - series.start) / (series.end - series.start)
-  const py = v => 97 - 94 * v / max
+  const logarithmic = !balance && prefs().rateLogScale === true
+  const py = v => 97 - 94 * (logarithmic ? Math.log1p(Math.max(0, v)) / Math.log1p(max) : v / max)
+  svg.append(svgEl('path', 'chart-zero', { d: 'M0 ' + py(0) + ' H1000', 'vector-effect': 'non-scaling-stroke' }))
+  const guideHit = svgEl('path', 'chart-guide-hit', { 'vector-effect': 'non-scaling-stroke' })
+  if (!balance && prefs().showRecommended !== false && latestBalance) {
+    const guide = svgEl('path', 'chart-recommended', {
+      'vector-effect': 'non-scaling-stroke', role: 'img'
+    })
+    svg.append(guide)
+    section.updateRecommendation = now => {
+      const rate = recommendation(now)
+      if (rate === null) {
+        guide.setAttribute('display', 'none')
+        guideHit.setAttribute('display', 'none')
+        return
+      }
+      if (rate > max) {
+        section.replaceWith(historyChart(kind, height, series))
+        return
+      }
+      const y = py(rate)
+      guide.removeAttribute('display')
+      guide.setAttribute('d', 'M' + px(now) + ' ' + y + ' H1000')
+      guideHit.removeAttribute('display')
+      guideHit.setAttribute('d', guide.getAttribute('d'))
+      guide.setAttribute('aria-label', '推荐速率 ' + format.formatNumber(rate * 24) + ' % / 天')
+      guide.dataset.tooltip = '推荐速率 ' + format.formatNumber(rate * 24) + ' % / 天'
+      guideHit.dataset.tooltip = guide.dataset.tooltip
+    }
+    section.updateRecommendation(Date.now())
+  }
+  if (balance && prefs().showForecast !== false && latestBalance && Number.isFinite(series.forecastRate)) {
+    const forecast = svgEl('path', 'chart-forecast', {
+      'vector-effect': 'non-scaling-stroke', role: 'img'
+    })
+    svg.append(forecast)
+    const diamond = el('span', 'chart-forecast-marker')
+    diamond.setAttribute('role', 'img')
+    diamond.tabIndex = 0
+    plot.append(diamond)
+    section.updateForecast = now => {
+      const age = now - latestBalance[0]
+      if (now < series.start || now >= series.end || age < 0 ||
+          age > 1.5 * state.intervalMinutes * 60000) {
+        diamond.hidden = true
+        forecast.setAttribute('display', 'none')
+        guideHit.setAttribute('display', 'none')
+        return
+      }
+      const rate = series.forecastRate
+      const endTime = rate > 0
+        ? Math.min(series.end, now + latestBalance[1] / rate * 3600000)
+        : series.end
+      const endBalance = Math.max(0, latestBalance[1] - rate * (endTime - now) / 3600000)
+      forecast.removeAttribute('display')
+      forecast.setAttribute('d', 'M' + px(now) + ' ' + py(latestBalance[1]) +
+        ' L' + px(endTime) + ' ' + py(endBalance))
+      guideHit.removeAttribute('display')
+      guideHit.setAttribute('d', forecast.getAttribute('d'))
+      const depletionTime = rate > 0 ? now + latestBalance[1] / rate * 3600000 : null
+      forecast.dataset.tooltip = depletionTime !== null && depletionTime <= series.end
+        ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽（根据 24 小时用量估计）'
+        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%（根据 24 小时用量估计）'
+      diamond.hidden = !(rate > 0 && endBalance <= 0)
+      if (!diamond.hidden) {
+        diamond.style.left = (px(endTime) / 10) + '%'
+        diamond.style.top = py(0) + '%'
+        diamond.dataset.tooltip = forecast.dataset.tooltip
+        diamond.setAttribute('aria-label', forecast.dataset.tooltip)
+      }
+      forecast.setAttribute('aria-label', forecast.dataset.tooltip)
+      guideHit.dataset.tooltip = forecast.dataset.tooltip
+    }
+    section.updateForecast(Date.now())
+  }
   const latest = runs.at(-1)?.at(-1)
   if (latest) {
     plot.dataset.sampleTime = latest[0]
@@ -176,7 +255,7 @@ function historyChart(kind, height, series) {
     })
     plot.addEventListener('pointerleave', () => { value.textContent = scale })
   } else {
-    plot.append(el('span', 'chart-empty', balance ? '暂无连续有效采样' : '需连续采样满 1 小时'))
+    plot.append(el('span', 'chart-empty', balance ? '暂无连续有效采样' : '需连续有效采样满 30 分钟'))
   }
   if (balance) {
     for (const reset of series.resets) {
@@ -192,6 +271,7 @@ function historyChart(kind, height, series) {
       plot.append(marker)
     }
   }
+  if (guideHit.hasAttribute('d')) svg.append(guideHit)
   section.append(caption, plot)
   return section
 }
@@ -255,6 +335,8 @@ function updateTimeProgress(node, now) {
     const age = now - Number(plot.dataset.sampleTime)
     plot.toggleAttribute('data-current', age >= 0 && age <= 1.5 * state.intervalMinutes * 60000)
   }
+  for (const chart of node.querySelectorAll('.history-chart[data-kind=rate]')) chart.updateRecommendation?.(now)
+  for (const chart of node.querySelectorAll('.history-chart[data-kind=balance]')) chart.updateForecast?.(now)
   const ghost = node.querySelector('.bar-expected')
   if (ghost) ghost.style.width = width
 }
