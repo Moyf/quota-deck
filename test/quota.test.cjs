@@ -523,6 +523,8 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
+    balanceChart: 'off',
+    rateChart: 'off',
     cardOpacity: 'medium',
     visible: ['glm', 'codex'],
     collapsed: { glm: false, codex: false },

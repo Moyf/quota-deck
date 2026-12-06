@@ -100,6 +100,115 @@ function providerSummary(provider) {
 
 // 所有 API 派生文本（level、planType、error）都经 textContent 写入，
 // 不使用 innerHTML，来源数据无法注入标记。
+function historyChart(kind, height, series) {
+  const balance = kind === 'balance'
+  const label = balance ? '余额' : '消耗'
+  const unit = balance ? '%' : ' 百分点/小时'
+  const runs = series[kind]
+  const section = el('div', 'history-chart')
+  section.dataset.kind = kind
+  section.dataset.height = height
+  const caption = el('div', 'chart-caption')
+  const max = balance ? 100 : runs.reduce((top, run) =>
+    run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top), 1)
+  const scale = `0–${max}${unit}`
+  const value = el('span', 'chart-value', scale)
+  caption.append(el('span', '', label), value)
+  const plot = el('div', 'chart-plot')
+  const svg = svgEl('svg', '', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none',
+    role: 'img', 'aria-label': label + '，' + scale })
+  plot.append(svg)
+  const px = t => 1000 * (t - series.start) / (series.end - series.start)
+  const py = v => 97 - 94 * v / max
+  const latest = runs.at(-1)?.at(-1)
+  if (latest) {
+    plot.dataset.sampleTime = latest[0]
+    plot.style.setProperty('--chart-now-top', py(latest[1]) + '%')
+    plot.style.setProperty('--chart-zero', py(0) + '%')
+  }
+  if (balance && runs.length) {
+    const gapLines = []
+    const gapAreas = []
+    for (const [[t0, v0], [t1, v1]] of series.gaps) {
+      const x0 = px(t0)
+      const line = 'M' + x0 + ' ' + py(v0) + ' L' + px(t1) + ' ' + py(v1)
+      gapLines.push(line)
+      gapAreas.push(line + ' V' + py(0) + ' H' + x0 + ' Z')
+    }
+    if (gapLines.length) {
+      svg.append(svgEl('path', 'chart-gap-area', { d: gapAreas.join(' ') }),
+        svgEl('path', 'chart-gap-line', { d: gapLines.join(' '), 'vector-effect': 'non-scaling-stroke' }))
+    }
+    const [t, v] = runs[0][0]
+    svg.append(svgEl('path', 'chart-start', {
+      d: 'M' + px(t) + ' ' + py(0) + ' V' + py(v), 'vector-effect': 'non-scaling-stroke'
+    }))
+  }
+  if (!balance && runs.length > 1) {
+    const edges = []
+    for (let i = 1; i < runs.length; i++) {
+      for (const [t, v] of [runs[i - 1].at(-1), runs[i][0]]) {
+        edges.push('M' + px(t) + ' ' + py(0) + ' V' + py(v))
+      }
+    }
+    svg.append(svgEl('path', 'chart-gap-edge', { d: edges.join(' '), 'vector-effect': 'non-scaling-stroke' }))
+  }
+  const path = []
+  const areas = []
+  for (const run of runs) {
+    const line = format.smoothChartPath(run.map(([t, v]) => [px(t), py(v)]))
+    // 单点只画圆点；有长度的曲线各自闭合到零线，保留段间空白。
+    path.push(run.length === 1 ? line + ' h0' : line)
+    if (run.length > 1) areas.push(line + ' V' + py(0) + ' H' + px(run[0][0]).toFixed(3) + ' Z')
+  }
+  if (path.length) {
+    if (areas.length) svg.append(svgEl('path', 'chart-area', { d: areas.join(' ') }))
+    svg.append(svgEl('path', 'chart-line', { d: path.join(' '), 'vector-effect': 'non-scaling-stroke' }))
+    plot.addEventListener('pointermove', event => {
+      const box = plot.getBoundingClientRect()
+      const t = series.start + (event.clientX - box.left) / box.width * (series.end - series.start)
+      const tolerance = (series.end - series.start) / box.width * 2
+      const run = runs.find(r => t >= r[0][0] - tolerance && t <= r.at(-1)[0] + tolerance)
+      if (!run) { value.textContent = scale; return }
+      const nearest = run.reduce((a, b) => Math.abs(a[0] - t) < Math.abs(b[0] - t) ? a : b)
+      value.textContent = format.formatDateTime(nearest[0]) + ' · ' +
+        Number(nearest[1].toFixed(2)) + unit
+    })
+    plot.addEventListener('pointerleave', () => { value.textContent = scale })
+  } else {
+    plot.append(el('span', 'chart-empty', balance ? '暂无连续有效采样' : '需连续采样满 1 小时'))
+  }
+  if (balance) {
+    for (const reset of series.resets) {
+      const marker = el('span', 'chart-reset')
+      marker.style.left = (px(reset.t) / 10) + '%'
+      marker.style.top = py(reset.to) + '%'
+      marker.style.height = (py(reset.from) - py(reset.to)) + '%'
+      marker.dataset.tooltip = format.formatClock(reset.t) + ' 检测到重置 · ' +
+        reset.from + '% → ' + reset.to + '%（+' + format.formatNumber(reset.to - reset.from) + '%）'
+      marker.setAttribute('aria-label', marker.dataset.tooltip)
+      marker.setAttribute('role', 'img')
+      marker.tabIndex = 0
+      plot.append(marker)
+    }
+  }
+  section.append(caption, plot)
+  return section
+}
+
+function addHistoryCharts(parent, series, showDates) {
+  if (!series || !(series.end > series.start)) return
+  for (const kind of ['balance', 'rate']) {
+    const height = prefs()[kind + 'Chart']
+    if (height && height !== 'off') parent.append(historyChart(kind, height, series))
+  }
+  if (showDates) {
+    const dates = el('div', 'chart-dates')
+    dates.append(el('span', '', format.formatDateTime(series.start)), el('span', '', format.formatDateTime(series.end)))
+    parent.append(dates)
+  }
+}
+
 function windowBlock(win, now, options = {}) {
   const node = el('div', 'window')
   node.dataset.level = format.levelForUsed(win.usedPercent)
@@ -129,10 +238,25 @@ function windowBlock(win, now, options = {}) {
   if (node.dataset.resetAt && node.dataset.periodMs && node.dataset.creditExpiries)
     row.append(el('div', 'bar-resets'))
   const meta = el('div', 'window-meta')
-  node.append(head, row, meta)
+  node.append(head)
+  addHistoryCharts(node, options.series, !daily)
+  node.append(row, meta)
   if (daily) node.insertBefore(el('div', 'bar-days'), meta)
   updateWindowMeta(node, now)
   return node
+}
+
+function updateTimeProgress(node, now) {
+  const percent = format.expectedPercent(Number(node.dataset.resetAt), Number(node.dataset.periodMs), now)
+  if (percent === null) return
+  const width = percent + '%'
+  node.style.setProperty('--time-progress', width)
+  for (const plot of node.querySelectorAll('.chart-plot[data-sample-time]')) {
+    const age = now - Number(plot.dataset.sampleTime)
+    plot.toggleAttribute('data-current', age >= 0 && age <= 1.5 * state.intervalMinutes * 60000)
+  }
+  const ghost = node.querySelector('.bar-expected')
+  if (ghost) ghost.style.width = width
 }
 
 function updateWindowMeta(node, now) {
@@ -144,9 +268,7 @@ function updateWindowMeta(node, now) {
     return
   }
   const periodMs = Number(node.dataset.periodMs)
-  const expected = format.expectedPercent(resetAt, periodMs, now)
-  const ghost = node.querySelector('.bar-expected')
-  if (ghost && expected !== null) ghost.style.width = `${expected}%`
+  updateTimeProgress(node, now)
   const start = resetAt - periodMs
   const segments = format.daySegments(resetAt, periodMs)
   const seps = node.querySelector('.bar-seps')
@@ -221,7 +343,19 @@ function updateCardBody(card, provider, now) {
       configure.addEventListener('click', () => window.quotaDeck.configureGlmKey())
       body.append(configure)
     }
-    if (note.kind !== 'stale') return
+    if (note.kind !== 'stale') {
+      if (card.dataset.provider === 'codex') {
+        for (const series of state.charts || []) {
+          const period = el('div', 'history-period')
+          period.dataset.resetAt = series.end
+          period.dataset.periodMs = series.end - series.start
+          addHistoryCharts(period, series, true)
+          updateTimeProgress(period, now)
+          body.append(period)
+        }
+      }
+      return
+    }
   }
   const data = provider?.data
   if (!data) return
@@ -240,7 +374,10 @@ function updateCardBody(card, provider, now) {
   } else {
     const expiries = Array.isArray(data.creditExpiries) ? data.creditExpiries : []
     for (const win of data.windows || [])
-      body.append(windowBlock(win, now, { daily: prefs().codexDaily, creditExpiries: expiries }))
+      body.append(windowBlock(win, now, {
+        daily: prefs().codexDaily, creditExpiries: expiries,
+        series: state.charts?.find(series => series.id === win.id)
+      }))
     if (Number.isFinite(data.credits)) {
       // 左侧是最近一张可用券的到期提示，右侧是总数；悬浮查看各券到期日。
       const line = el('div', 'quota-line credit-line')
@@ -429,6 +566,7 @@ function tick() {
   if (!state) return
   const now = Date.now()
   for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)
+  for (const node of cards.querySelectorAll('.history-period')) updateTimeProgress(node, now)
   renderFooter(now)
 }
 

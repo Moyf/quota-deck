@@ -130,11 +130,41 @@
     return String(Math.round(numeric * 100) / 100)
   }
 
+  // 一个连续段一条路径。相邻斜率异号时切线为零；同号时限于较小斜率，
+  // 使每段贝塞尔的控制点都位于两个观测值之间。
+  function smoothChartPath(points) {
+    if (!points.length) return ''
+    const pair = (x, y) => x.toFixed(3) + ' ' + y.toFixed(3)
+    const commands = ['M' + pair(...points[0])]
+    const slopes = []
+    for (let i = 1; i < points.length; i++) {
+      const [x, y] = points[i]
+      const [prevX, prevY] = points[i - 1]
+      slopes.push((y - prevY) / (x - prevX))
+    }
+    function tangent(i) {
+      if (i === 0) return slopes[0]
+      if (i === slopes.length) return slopes[i - 1]
+      const a = slopes[i - 1]
+      const b = slopes[i]
+      return Math.sign(a) === Math.sign(b) ? Math.sign(a) * Math.min(Math.abs(a), Math.abs(b)) : 0
+    }
+    for (let i = 1; i < points.length; i++) {
+      const [x0, y0] = points[i - 1]
+      const [x1, y1] = points[i]
+      const dx = (x1 - x0) / 3
+      commands.push('C' + pair(x0 + dx, y0 + dx * tangent(i - 1)),
+        pair(x1 - dx, y1 - dx * tangent(i)), pair(x1, y1))
+    }
+    return commands.join(' ')
+  }
+
   function isGlmKeyError(error) {
     return /请在右键菜单配置 API Key|GLM API Key|认证失败/.test(error || '')
   }
 
   return {
+    smoothChartPath,
     isGlmKeyError,
     levelForUsed,
     formatCountdown,
