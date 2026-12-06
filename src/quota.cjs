@@ -240,7 +240,8 @@ async function runProvider(ctx, fetchOne) {
   const attempts = Math.max(1, Number(ctx.attempts) || DEFAULT_ATTEMPTS)
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      return { data: await fetchOne(ctx), error: null }
+      const data = await fetchOne(ctx)
+      return { data, dataAt: Date.now(), error: null }
     } catch (error) {
       if (attempt >= attempts) return { data: null, error: errorMessage(error) }
       await ctx.sleep(RETRY_BASE_DELAY_MS * attempt)

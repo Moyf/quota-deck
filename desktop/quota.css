@@ -287,7 +287,6 @@ body.gesture-active #surface {
   z-index: 1;
   width: 0;
   height: 100%;
-  border-right: 2px solid rgb(var(--ink-rgb) / 0.85);
   background: rgb(var(--ink-rgb) / 0.22);
   transition: width 400ms ease;
 }
@@ -330,6 +329,82 @@ body.gesture-active #surface {
   width: 2px;
   transform: translateX(-50%);
   background: rgb(var(--panel-rgb) / 0.9);
+}
+.history-chart {
+  --plot-height: 52px;
+  --chart-stroke: 1.6px;
+  color: var(--green);
+}
+.history-chart[data-kind='rate'] { color: #74b5ff; }
+body[data-theme='light'] .history-chart[data-kind='rate'] { color: #1564ad; }
+.history-chart[data-height='low'] { --plot-height: 28px; }
+.history-chart[data-height='high'] { --plot-height: 84px; }
+.chart-caption, .chart-dates {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 0.72em;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.chart-value, .chart-dates { color: var(--faint); }
+.chart-plot {
+  position: relative;
+  height: var(--plot-height);
+  background: linear-gradient(to bottom, transparent calc(50% - 0.5px), var(--card-border) 50%, transparent calc(50% + 0.5px));
+  border-block: 1px solid var(--card-border);
+}
+.chart-plot[data-current]::after {
+  content: '';
+  position: absolute;
+  inset: var(--chart-now-top) auto calc(100% - var(--chart-zero)) 0;
+  opacity: 0.45;
+  box-sizing: border-box;
+  width: var(--time-progress, 0%);
+  pointer-events: none;
+  transition: width 400ms ease;
+}
+.chart-plot::after, .bar-expected {
+  border-right: 2px solid rgb(var(--ink-rgb) / 0.85);
+}
+.chart-plot svg { display: block; width: 100%; height: 100%; }
+.chart-gap-area { fill: rgb(var(--ink-rgb) / 0.09); }
+.chart-gap-line, .chart-gap-edge { fill: none; stroke: var(--faint); stroke-width: 1.6; }
+.chart-start { fill: none; stroke: currentColor; stroke-width: 1.6; }
+.chart-area { fill: currentColor; fill-opacity: 0.17; pointer-events: none; }
+.chart-line { fill: none; stroke: currentColor; stroke-width: var(--chart-stroke); stroke-linejoin: round; stroke-linecap: round; }
+.chart-reset {
+  position: absolute;
+  width: 12px;
+  transform: translateX(-50%);
+  z-index: 1;
+}
+.chart-reset::before, .chart-reset::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+}
+.chart-reset::before {
+  top: 0;
+  bottom: 0;
+  width: var(--chart-stroke);
+  background: currentColor;
+  transform: translateX(-50%);
+}
+.chart-reset::after {
+  top: 0;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+.chart-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 0.72em;
 }
 .bar-days {
   display: flex;

@@ -1,6 +1,8 @@
 'use strict'
 
 const PROVIDER_IDS = ['glm', 'codex']
+const CHART_HEIGHTS = { high: '高', medium: '中', low: '低', off: '关闭' }
+const CHART_KEYS = ['balanceChart', 'rateChart']
 const THEMES = { dark: '深色', light: '浅色' }
 // 至少显示一家：全关时回退为全部显示。
 const MIN_VISIBLE_PROVIDERS = 1
@@ -45,6 +47,8 @@ function normalizePreferences(value) {
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
+    balanceChart: 'off',
+    rateChart: 'off',
     cardOpacity: 'medium',
     visible: [...PROVIDER_IDS],
     collapsed: { glm: false, codex: false },
@@ -55,6 +59,9 @@ function normalizePreferences(value) {
     preferences.theme = value.theme
   if (typeof value.fontSize === 'string' && FONT_SIZES[value.fontSize])
     preferences.fontSize = value.fontSize
+  for (const key of CHART_KEYS) {
+    if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
+  }
   if (typeof value.showMcp === 'boolean') preferences.showMcp = value.showMcp
   if (typeof value.codexDaily === 'boolean') preferences.codexDaily = value.codexDaily
   if (typeof value.cardOpacity === 'string' && CARD_OPACITIES[value.cardOpacity])
@@ -78,6 +85,9 @@ function applyPreferencesPatch(preferences, update) {
     next.theme = update.theme
   if (typeof update.fontSize === 'string' && FONT_SIZES[update.fontSize])
     next.fontSize = update.fontSize
+  for (const key of CHART_KEYS) {
+    if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
+  }
   if (typeof update.showMcp === 'boolean') next.showMcp = update.showMcp
   if (typeof update.codexDaily === 'boolean') next.codexDaily = update.codexDaily
   if (typeof update.cardOpacity === 'string' && CARD_OPACITIES[update.cardOpacity])
@@ -98,4 +108,4 @@ function applyPreferencesPatch(preferences, update) {
   return next
 }
 
-module.exports = { PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch }
+module.exports = { CHART_HEIGHTS, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch }

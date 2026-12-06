@@ -51,6 +51,7 @@ async function stageApp() {
     'renderer.js',
     'quota.css',
     'quota-format.js',
+    'quota-history.cjs',
     'layout.js',
     'demo.cjs'
   ]) {

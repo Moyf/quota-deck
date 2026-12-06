@@ -8,10 +8,12 @@ const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
+const { loadSamples, samplesFrom, buildSeries, WEEK_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
   FONT_SIZES,
+  CHART_HEIGHTS,
   THEMES,
   CARD_OPACITIES,
   PROVIDER_IDS,
@@ -34,6 +36,7 @@ app.setPath(
     : path.join(app.getPath('appData'), demo ? 'quota-deck-community-demo' : 'quota-deck-community')
 )
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
+const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
 const iconDir = path.join(__dirname, '..', 'assets')
@@ -64,6 +67,10 @@ let gesture = null
 let saveTimer
 let saving = Promise.resolve()
 let storageError = false
+let historySaving = Promise.resolve()
+let historyError = false
+let historyReadError = false
+let samples = []
 let quitting = false
 let shutdownStarted = false
 
@@ -82,7 +89,14 @@ function buildContext() {
 }
 
 function state() {
+  let charts = []
+  if (preferences.balanceChart !== 'off' || preferences.rateChart !== 'off') {
+    const lastTime = samples.at(-1)?.t
+    const windows = providers.codex?.data?.windows || samples.filter((sample) => sample.t === lastTime)
+    charts = windows.map((win) => buildSeries(samples, win))
+  }
   return {
+    charts,
     demo,
     locked,
     alwaysOnTop,
@@ -191,6 +205,7 @@ async function refresh(context) {
   if (refreshing) return
   refreshing = true
   const glmRevision = glmKeyRevision
+  const sampleIntervalMs = intervalMinutes * 60000
   publish()
   try {
     if (demo && !smoke) {
@@ -199,6 +214,7 @@ async function refresh(context) {
     } else {
       const result = await fetchQuota(context || buildContext())
       const now = Date.now()
+      const records = []
       for (const name of PROVIDER_IDS) {
         if (name === 'glm' && glmRevision !== glmKeyRevision) continue
         const previous = providers[name]
@@ -210,10 +226,21 @@ async function refresh(context) {
             error: result[name].error
           }
         } else {
-          providers[name] = { data: result[name].data, dataAt: now, error: null }
+          const { data, dataAt } = result[name]
+          providers[name] = { data, dataAt, error: null }
+          records.push({ timestampMs: dataAt, sampleIntervalMs, provider: name, data })
         }
       }
       fetchedAt = now
+      if (records.length) {
+        samples = samples.filter((sample) => sample.t >= now - WEEK_MS)
+        for (const record of records) samples.push(...samplesFrom(record))
+        const lines = records.map((record) => JSON.stringify(record)).join('\n') + '\n'
+        historySaving = fs.appendFile(historyFile, lines, { mode: 0o600, flush: true })
+          .then(() => { historyError = false })
+          .catch(() => { historyError = true })
+        await historySaving
+      }
     }
     if (process.env.QUOTA_DECK_DEBUG)
       console.log(
@@ -315,6 +342,15 @@ function menu() {
       click: () => setPreferences({ codexDaily: !preferences.codexDaily })
     },
     { type: 'separator' },
+    ...[['balanceChart', '余额趋势图'], ['rateChart', '消耗速率图']].map(([key, label]) => ({
+      label,
+      submenu: Object.entries(CHART_HEIGHTS).map(([height, text]) => ({
+        label: text,
+        type: 'radio',
+        checked: preferences[key] === height,
+        click: () => setPreferences({ [key]: height })
+      }))
+    })),
     {
       label: '显示供应商',
       submenu: PROVIDER_IDS.map((id) => ({
@@ -361,6 +397,8 @@ function menu() {
       }
     },
     ...diagnosticsItems(),
+    ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
+    ...(historyError ? [{ label: '额度历史写入失败，请检查磁盘空间和用户目录权限', enabled: false }] : []),
     ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
     { type: 'separator' },
     {
@@ -669,6 +707,47 @@ async function runSmoke() {
   expect('card opacity default', probe.cardOpacity, 'medium')
   expect('default order', JSON.stringify(probe.order), JSON.stringify(PROVIDER_IDS))
   expect('default theme', probe.theme, 'dark')
+  const chartData = providers.codex.data
+  for (let minutesAgo = 165; minutesAgo >= 90; minutesAgo -= 5) {
+    samples.push(...samplesFrom({ provider: 'codex', data: chartData, timestampMs: base - minutesAgo * 60000 }))
+  }
+  for (let minutesAgo = 70; minutesAgo >= 5; minutesAgo -= 5) {
+    samples.push(...samplesFrom({ provider: 'codex', data: chartData, timestampMs: base - minutesAgo * 60000 }))
+  }
+  const chartMenu = label => menu().items.find(item => item.label === label).submenu.items
+  for (const label of ['余额趋势图', '消耗速率图']) {
+    assert.deepEqual(chartMenu(label).map(item => item.label), ['高', '中', '低', '关闭'])
+  }
+  chartMenu('余额趋势图')[1].click()
+  chartMenu('消耗速率图')[0].click()
+  await probeWhen(`p => document.querySelector('.history-chart[data-kind="balance"][data-height="medium"] .chart-area + .chart-line')?.getAttribute('d').includes('C') &&
+    document.querySelector('.history-chart[data-kind="rate"][data-height="high"] .chart-area + .chart-line')?.getAttribute('d').includes('C')`)
+  await probeWhen(`p => document.querySelector('[data-kind="balance"] .chart-start') &&
+    document.querySelector('[data-kind="balance"] .chart-gap-area + .chart-gap-line') &&
+    document.querySelector('[data-kind="rate"] .chart-gap-edge')?.getAttribute('d').split('M').length === 3 &&
+    !document.querySelector('[data-kind="rate"] .chart-gap-area, [data-kind="rate"] .chart-start')`)
+  const alignedMarkers = await win.webContents.executeJavaScript(`(() => {
+    const w = document.querySelector('[data-provider="codex"] .window')
+    const bar = w.querySelector('.bar-expected').getBoundingClientRect()
+    return [...w.querySelectorAll('.chart-plot')].map(plot => {
+      const line = getComputedStyle(plot, '::after')
+      const right = plot.getBoundingClientRect().left + parseFloat(line.width)
+      const svg = plot.querySelector('svg')
+      const last = plot.querySelector('.chart-line')
+      const lastY = last.getPointAtLength(last.getTotalLength()).y
+      const height = svg.getBoundingClientRect().height
+      const baseline = height * 0.97
+      return Math.abs(right - bar.right) < 1 && line.borderRightWidth === '2px' &&
+        Math.abs(parseFloat(line.top) - height * lastY / 100) < 1 &&
+        Math.abs(parseFloat(line.top) + parseFloat(line.height) - baseline) < 1 &&
+        Number(line.opacity) === 0.45
+    })
+  })()`)
+  assert.deepEqual(alignedMarkers, [true, true], 'both chart time markers align with the quota bar')
+  chartMenu('余额趋势图')[3].click()
+  await probeWhen(`p => !document.querySelector('[data-kind="balance"]') && document.querySelector('[data-kind="rate"]')`)
+  chartMenu('消耗速率图')[3].click()
+  await probeWhen(`p => !document.querySelector('.history-chart')`)
   const selectTheme = (index) => {
     const item = menu().items.find(({ label }) => label === '主题').submenu.items[index]
     item.click()
@@ -865,7 +944,20 @@ async function runSmoke() {
       throw new Error('fetch failed')
     }
   }
+  const before = await fs.readFile(historyFile, 'utf8')
+  await refresh(stubContext)
+  const after = await fs.readFile(historyFile, 'utf8')
+  assert.ok(after.startsWith(before), 'refresh appends to existing history')
+  const added = after.slice(before.length).trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(added.map((record) => record.provider), PROVIDER_IDS)
+  for (const record of added) {
+    const provider = providers[record.provider]
+    assert.equal(record.timestampMs, provider.dataAt)
+    assert.ok(Number.isSafeInteger(record.timestampMs))
+    assert.deepEqual(record.data, provider.data)
+  }
   await refresh(failingContext)
+  assert.equal(await fs.readFile(historyFile, 'utf8'), after, 'stale values do not create history')
   const staleProbe = await probeWhen(
     'p => p.glm.error !== null && p.codex.error !== null'
   )
@@ -892,6 +984,13 @@ async function start() {
       saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
     } catch (error) {
       if (error.code !== 'ENOENT') storageError = true
+    }
+  }
+  if (!demo) {
+    try {
+      samples = await loadSamples(historyFile, Date.now() - WEEK_MS)
+    } catch (error) {
+      historyReadError = error.code !== 'ENOENT'
     }
   }
   alwaysOnTop = saved?.alwaysOnTop !== false
@@ -1107,7 +1206,7 @@ app.on('before-quit', (event) => {
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  void Promise.allSettled([saving]).then(() => {
+  void Promise.allSettled([saving, historySaving]).then(() => {
     quitting = true
     tray?.destroy()
     if (smoke) app.exit(process.exitCode || 0)
