@@ -342,14 +342,32 @@ function menu() {
       click: () => setPreferences({ codexDaily: !preferences.codexDaily })
     },
     { type: 'separator' },
-    ...[['balanceChart', '余额趋势图'], ['rateChart', '消耗速率图']].map(([key, label]) => ({
+    ...[
+      ['balanceChart', '余额趋势图', 'showForecast', '显示预测线'],
+      ['rateChart', '消耗速率图', 'showRecommended', '显示推荐速率线']
+    ].map(([key, label, lineKey, lineLabel]) => ({
       label,
-      submenu: Object.entries(CHART_HEIGHTS).map(([height, text]) => ({
-        label: text,
-        type: 'radio',
-        checked: preferences[key] === height,
-        click: () => setPreferences({ [key]: height })
-      }))
+      submenu: [
+        ...Object.entries(CHART_HEIGHTS).map(([height, text]) => ({
+          label: text,
+          type: 'radio',
+          checked: preferences[key] === height,
+          click: () => setPreferences({ [key]: height })
+        })),
+        { type: 'separator' },
+        {
+          label: lineLabel,
+          type: 'checkbox',
+          checked: preferences[lineKey],
+          click: () => setPreferences({ [lineKey]: !preferences[lineKey] })
+        },
+        ...(key === 'rateChart' ? [{
+          label: '对数坐标',
+          type: 'checkbox',
+          checked: preferences.rateLogScale,
+          click: () => setPreferences({ rateLogScale: !preferences.rateLogScale })
+        }] : [])
+      ]
     })),
     {
       label: '显示供应商',
@@ -716,7 +734,7 @@ async function runSmoke() {
   }
   const chartMenu = label => menu().items.find(item => item.label === label).submenu.items
   for (const label of ['余额趋势图', '消耗速率图']) {
-    assert.deepEqual(chartMenu(label).map(item => item.label), ['高', '中', '低', '关闭'])
+    assert.deepEqual(chartMenu(label).slice(0, 4).map(item => item.label), ['高', '中', '低', '关闭'])
   }
   chartMenu('余额趋势图')[1].click()
   chartMenu('消耗速率图')[0].click()

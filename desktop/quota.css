@@ -368,11 +368,24 @@ body[data-theme='light'] .history-chart[data-kind='rate'] { color: #1564ad; }
   border-right: 2px solid rgb(var(--ink-rgb) / 0.85);
 }
 .chart-plot svg { display: block; width: 100%; height: 100%; }
+.chart-guide-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; }
+.chart-forecast { fill: none; stroke: var(--green); stroke-opacity: 0.55; stroke-width: 1.4; stroke-dasharray: 4 3; }
+.chart-recommended { fill: none; stroke: #e5bd72; stroke-opacity: 0.45; stroke-width: 1.4; stroke-dasharray: 4 3; }
+.chart-zero { fill: none; stroke: rgb(var(--ink-rgb) / 0.35); stroke-width: 1; }
 .chart-gap-area { fill: rgb(var(--ink-rgb) / 0.09); }
 .chart-gap-line, .chart-gap-edge { fill: none; stroke: var(--faint); stroke-width: 1.6; }
 .chart-start { fill: none; stroke: currentColor; stroke-width: 1.6; }
 .chart-area { fill: currentColor; fill-opacity: 0.17; pointer-events: none; }
 .chart-line { fill: none; stroke: currentColor; stroke-width: var(--chart-stroke); stroke-linejoin: round; stroke-linecap: round; }
+.chart-forecast-marker {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  background: var(--green);
+  transform: translate(-50%, -50%) rotate(45deg);
+  z-index: 1;
+}
+.chart-forecast-marker[hidden] { display: none; }
 .chart-reset {
   position: absolute;
   width: 12px;
