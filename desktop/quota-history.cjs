@@ -1,10 +1,14 @@
 'use strict'
 
 const fs = require('node:fs')
-const { createInterface } = require('node:readline')
-const { rateAtHour } = require('./quota-format.js')
+const { localHour, rateAtHour } = require('./quota-format.js')
 const HOUR_MS = 3600000
 const WEEK_MS = 168 * HOUR_MS
+const HISTORY_MS = 4 * WEEK_MS
+const MAX_INTERVAL_MS = HOUR_MS
+const BIN_MS = HOUR_MS / 4
+const MAX_SAMPLES = 2 * 28 * 24 * 60 * 4
+const MAX_LINE_LENGTH = 1024 * 1024
 
 function samplesFrom(record) {
   if (record?.provider !== 'codex' || !Number.isSafeInteger(record.timestampMs)) return []
@@ -12,30 +16,61 @@ function samplesFrom(record) {
   if (!Array.isArray(windows)) return []
   // 早期历史按五分钟采样，当时尚未保存每条记录的采样间隔。
   const interval = record.sampleIntervalMs ?? 300000
-  if (!Number.isFinite(interval) || interval <= 0) return []
-  return windows.filter(w => w && typeof w.id === 'string' &&
-    Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100 &&
-    Number.isFinite(w.resetAt) && Number.isFinite(w.periodMs) && w.periodMs > 0
-  ).map(w => ({
-    id: w.id, resetAt: w.resetAt, periodMs: w.periodMs, label: w.label,
-    t: record.timestampMs, x: 100 - w.usedPercent, interval
-  }))
+  if (!Number.isSafeInteger(interval) || interval <= 0 || interval > MAX_INTERVAL_MS) return []
+  const result = []
+  for (const w of windows) {
+    if (!w || !['primary_window', 'secondary_window'].includes(w.id) ||
+        result.some(sample => sample.id === w.id) ||
+        !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100 ||
+        !Number.isFinite(w.resetAt) || !Number.isFinite(w.periodMs) ||
+        w.periodMs <= 0 || w.periodMs > WEEK_MS) continue
+    result.push({
+      id: w.id, resetAt: w.resetAt, periodMs: w.periodMs, label: w.label,
+      t: record.timestampMs, x: 100 - w.usedPercent, interval
+    })
+    if (result.length === 2) break
+  }
+  return result
 }
 
-async function loadSamples(file, since) {
+async function loadSamples(file, since, until = Date.now(), scope) {
   const stream = fs.createReadStream(file, { encoding: 'utf8' })
-  const lines = createInterface({ input: stream, crlfDelay: Infinity })
   const samples = []
-  try {
-    for await (const line of lines) {
-      let record
-      try { record = JSON.parse(line) } catch { continue }
-      if (record?.timestampMs >= since) samples.push(...samplesFrom(record))
+  let next = 0
+  let line = ''
+  let oversized = false
+  const cutoff = Math.max(since, until - HISTORY_MS)
+  function acceptLine() {
+    if (oversized) return
+    let record
+    try { record = JSON.parse(line) } catch { return }
+    if (record?.timestampMs < cutoff || record?.timestampMs > until ||
+        (scope !== undefined && record?.historyScope !== scope)) return
+    for (const sample of samplesFrom(record)) {
+      if (samples.length < MAX_SAMPLES) samples.push(sample)
+      else {
+        samples[next] = sample
+        next = (next + 1) % MAX_SAMPLES
+      }
     }
-  } finally {
-    lines.close()
-    stream.destroy()
   }
+  for await (const chunk of stream) {
+    let from = 0
+    while (from < chunk.length) {
+      const newline = chunk.indexOf('\n', from)
+      const end = newline < 0 ? chunk.length : newline
+      if (!oversized) {
+        if (line.length + end - from > MAX_LINE_LENGTH) oversized = true
+        else line += chunk.slice(from, end)
+      }
+      if (newline < 0) break
+      acceptLine()
+      line = ''
+      oversized = false
+      from = newline + 1
+    }
+  }
+  if (line || oversized) acceptLine()
   return samples.sort((a, b) => a.t - b.t)
 }
 
@@ -94,7 +129,7 @@ function forecastRate(run) {
   const beginning = x0 + (x1 - x0) * (from - t0) / (t1 - t0)
   return Math.max(0, (beginning - lastBalance) / 24)
 }
-// 保留绝对小时，先拟合日内变化，再从残差中寻找跨日周期。
+// 分桶保留绝对时间以验证跨日周期；日内相位按每个时刻的本地时间计算。
 function consumptionHours(samples, win) {
   const bins = new Map()
   let previous
@@ -104,34 +139,36 @@ function consumptionHours(samples, win) {
     previous = sample
     if (!prior) continue
     const dt = sample.t - prior.t
-    if (dt <= 0 || dt > sample.interval * 1.5 || sample.x > prior.x ||
+    if (!Number.isSafeInteger(sample.t) || !Number.isSafeInteger(prior.t) ||
+        !Number.isSafeInteger(sample.interval) || sample.interval <= 0 ||
+        sample.interval > MAX_INTERVAL_MS || dt <= 0 || dt > sample.interval * 1.5 || sample.x > prior.x ||
         Math.abs(sample.resetAt - prior.resetAt) > 1000) continue
     for (let t = prior.t; t < sample.t;) {
-      const h = Math.floor(t / HOUR_MS)
-      const end = Math.min(sample.t, (h + 1) * HOUR_MS)
-      const bin = bins.get(h) || { h: h + 0.5, hours: 0, used: 0 }
-      bin.hours += (end - t) / HOUR_MS
+      const index = Math.floor(t / BIN_MS)
+      const end = Math.min(sample.t, (index + 1) * BIN_MS)
+      const bin = bins.get(index) || { h: (index + 0.5) / 4, durationMs: 0, used: 0 }
+      bin.durationMs += end - t
       bin.used += (prior.x - sample.x) * (end - t) / dt
-      bins.set(h, bin)
+      bins.set(index, bin)
       t = end
     }
   }
-  return [...bins.values()]
+  return [...bins.values()].sort((a, b) => a.h - b.h)
 }
 
 function dailyFit(bins) {
-  const hours = Array(24).fill(0)
+  const durations = Array(24).fill(0)
   const used = Array(24).fill(0)
   for (const bin of bins) {
-    const slot = Math.floor(bin.h) % 24
-    hours[slot] += bin.hours
+    const slot = ((Math.floor(localHour(bin.h)) % 24) + 24) % 24
+    durations[slot] += bin.durationMs
     used[slot] += bin.used
   }
-  const coverage = hours.reduce((a, b) => a + b, 0)
-  if (coverage < 24) return null
-  const mean = used.reduce((a, b) => a + b, 0) / coverage
+  const coverage = durations.reduce((a, b) => a + b, 0)
+  if (coverage < 24 * HOUR_MS) return null
+  const mean = used.reduce((a, b) => a + b, 0) * HOUR_MS / coverage
   if (!mean) return null
-  const rates = used.map((v, h) => hours[h] ? v / hours[h] : mean)
+  const rates = used.map((v, h) => durations[h] ? v * HOUR_MS / durations[h] : mean)
   const terms = []
   for (let k = 1; k <= 3; k++) {
     let cos = 0
@@ -148,8 +185,9 @@ function dailyFit(bins) {
 }
 
 function residuals(bins, profile) {
-  return bins.map(({ h, hours, used }) => ({
-    h, hours, residual: used / hours - rateAtHour(profile, h)
+  return bins.map(({ h, durationMs, used }) => ({
+    h, durationMs, hours: durationMs / HOUR_MS,
+    residual: used * HOUR_MS / durationMs - rateAtHour(profile, h)
   }))
 }
 
@@ -175,18 +213,18 @@ function consumptionProfile(samples, win) {
   const profile = dailyFit(bins)
   if (!profile) return null
   const start = bins[0].h
-  const split = start + (bins.at(-1).h + 1 - start) * 2 / 3
+  const split = start + (bins.at(-1).h + 0.25 - start) * 2 / 3
   const training = bins.filter(b => b.h < split)
   const baseline = dailyFit(training)
   if (!baseline) return profile
   const train = residuals(training, baseline)
   const valid = residuals(bins.filter(b => b.h >= split), baseline)
-  const trainHours = train.reduce((sum, b) => sum + b.hours, 0)
-  const validHours = valid.reduce((sum, b) => sum + b.hours, 0)
+  const trainMs = train.reduce((sum, b) => sum + b.durationMs, 0)
+  const validMs = valid.reduce((sum, b) => sum + b.durationMs, 0)
   const baselineError = valid.reduce((sum, b) => sum + b.hours * b.residual ** 2, 0)
   let bestError = baselineError * 0.9
   let bestPeriod
-  for (let period = 30; period <= 168 && period * 2 <= trainHours && period <= validHours; period += 6) {
+  for (let period = 30; period <= 168 && period * 2 * HOUR_MS <= trainMs && period * HOUR_MS <= validMs; period += 6) {
     const term = fitPeriod(train, period)
     if (!term) continue
     const candidate = { base: 0, terms: [term] }
@@ -243,4 +281,4 @@ function buildSeries(samples, win, predictRate = false) {
     rateProfile: predictRate ? consumptionProfile(samples, win) : null }
 }
 
-module.exports = { samplesFrom, loadSamples, buildSeries, WEEK_MS, HISTORY_MS: 4 * WEEK_MS }
+module.exports = { samplesFrom, loadSamples, buildSeries, WEEK_MS, HISTORY_MS }

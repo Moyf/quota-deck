@@ -159,10 +159,16 @@
     return commands.join(' ')
   }
 
+  // 日内分量跟随本地墙上时间，包括夏令时；跨日分量仍使用实际流逝小时。
+  function localHour(hour) {
+    return hour - new Date(hour * HOUR_MS).getTimezoneOffset() / 60
+  }
+
   function rateAtHour(profile, hour) {
     let value = profile.base
     for (const { period, cos, sin } of profile.terms) {
-      const angle = 2 * Math.PI * (hour % period) / period
+      const phase = period <= 24 ? localHour(hour) : hour
+      const angle = 2 * Math.PI * (phase % period) / period
       value += cos * Math.cos(angle) + sin * Math.sin(angle)
     }
     return value
@@ -190,6 +196,7 @@
   }
 
   return {
+    localHour,
     rateAtHour,
     predictedRates,
     smoothChartPath,

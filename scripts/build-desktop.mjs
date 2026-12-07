@@ -43,6 +43,7 @@ async function stageApp() {
     'preload.cjs',
     'preferences.cjs',
     'glm-key-store.cjs',
+    'history-scope.cjs',
     'glm-key-preload.cjs',
     'glm-key.html',
     'glm-key.css',

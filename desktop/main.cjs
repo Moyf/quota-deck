@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
+const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
@@ -38,6 +39,7 @@ app.setPath(
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
+const historyScopeStore = createHistoryScopeStore(path.join(app.getPath('userData'), 'history-scope.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
 const iconDir = path.join(__dirname, '..', 'assets')
 const appIconPath = path.join(iconDir, process.platform === 'win32' ? 'icon.ico' : 'icon.png')
@@ -70,7 +72,10 @@ let storageError = false
 let historySaving = Promise.resolve()
 let historyError = false
 let historyReadError = false
+let historyScopeError = false
 let samples = []
+let activeCodexAccount = null
+let activeHistoryScope = null
 let quitting = false
 let shutdownStarted = false
 
@@ -137,6 +142,39 @@ function traySummary() {
 function publish() {
   if (win && !win.isDestroyed()) win.webContents.send('quota:update', state())
   if (tray) tray.setToolTip(traySummary())
+}
+
+// 账号变化或认证消失时先清空旧快照，再恢复当前账号的历史。
+async function activateCodexHistory(accountId) {
+  if (accountId !== activeCodexAccount) {
+    activeCodexAccount = accountId
+    activeHistoryScope = null
+    samples = []
+    providers.codex = null
+    publish()
+  }
+  if (!accountId) {
+    historyScopeError = false
+    return
+  }
+  if (activeHistoryScope) return
+  try {
+    const scope = await historyScopeStore.forAccount(accountId)
+    let restored = []
+    try {
+      const now = Date.now()
+      restored = await loadSamples(historyFile, now - HISTORY_MS, now, scope)
+      historyReadError = false
+    } catch (error) {
+      historyReadError = error.code !== 'ENOENT'
+    }
+    activeHistoryScope = scope
+    samples = [...restored, ...samples].sort((a, b) => a.t - b.t)
+    historyScopeError = false
+  } catch {
+    // 没有安全分组时仍可显示本次运行的采样，但不写入无法归属的 Codex 历史。
+    historyScopeError = true
+  }
 }
 
 function saveLayout() {
@@ -216,7 +254,7 @@ async function refresh(context) {
       providers = demoQuota()
       fetchedAt = Date.now()
     } else {
-      const result = await fetchQuota(context || buildContext())
+      const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory })
       const now = Date.now()
       const records = []
       for (const name of PROVIDER_IDS) {
@@ -232,18 +270,22 @@ async function refresh(context) {
         } else {
           const { data, dataAt } = result[name]
           providers[name] = { data, dataAt, error: null }
-          records.push({ timestampMs: dataAt, sampleIntervalMs, provider: name, data })
+          records.push({ timestampMs: dataAt, sampleIntervalMs, provider: name, data,
+            ...(name === 'codex' && activeHistoryScope ? { historyScope: activeHistoryScope } : {}) })
         }
       }
       fetchedAt = now
       if (records.length) {
         samples = samples.filter((sample) => sample.t >= now - HISTORY_MS)
         for (const record of records) samples.push(...samplesFrom(record))
-        const lines = records.map((record) => JSON.stringify(record)).join('\n') + '\n'
-        historySaving = fs.appendFile(historyFile, lines, { mode: 0o600, flush: true })
-          .then(() => { historyError = false })
-          .catch(() => { historyError = true })
-        await historySaving
+        const persistent = records.filter(record => record.provider !== 'codex' || record.historyScope)
+        if (persistent.length) {
+          const lines = persistent.map((record) => JSON.stringify(record)).join('\n') + '\n'
+          historySaving = fs.appendFile(historyFile, lines, { mode: 0o600, flush: true })
+            .then(() => { historyError = false })
+            .catch(() => { historyError = true })
+          await historySaving
+        }
       }
     }
     if (process.env.QUOTA_DECK_DEBUG)
@@ -426,6 +468,7 @@ function menu() {
     },
     ...diagnosticsItems(),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
+    ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
     ...(historyError ? [{ label: '额度历史写入失败，请检查磁盘空间和用户目录权限', enabled: false }] : []),
     ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
     { type: 'separator' },
@@ -689,6 +732,7 @@ async function runSmoke() {
     },
     rate_limit_reset_credits: { available_count: 2 }
   }
+  let fixtureAccount = 'fictional-account-a'
   const stubContext = {
     fetch: async (url) => ({
       ok: true,
@@ -709,7 +753,7 @@ async function runSmoke() {
     }),
     readFile: async (file) => {
       if (path.basename(file) === 'auth.json')
-        return JSON.stringify({ tokens: { access_token: 'stub', account_id: 'stub' } })
+        return JSON.stringify({ tokens: { access_token: 'stub', account_id: fixtureAccount } })
       const error = new Error('ENOENT')
       error.code = 'ENOENT'
       throw error
@@ -1008,6 +1052,43 @@ async function runSmoke() {
   assert.equal(storageError, false, 'layout can be saved in the user data directory')
   const saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
   assert.deepEqual(saved.preferences, preferences)
+  // 切换账号即使网络失败也不能沿用前一账号，切回后仅恢复其已归属历史。
+  const scopeA = activeHistoryScope
+  assert.ok(scopeA, 'synthetic account history is scoped')
+  fixtureAccount = 'fictional-account-b'
+  await refresh(failingContext)
+  assert.equal(providers.codex.data, null)
+  assert.equal(samples.length, 0)
+  assert.notEqual(activeHistoryScope, scopeA)
+  fixtureAccount = 'fictional-account-a'
+  await refresh(failingContext)
+  assert.equal(activeHistoryScope, scopeA)
+  assert.ok(samples.length >= 2, 'switching back restores only the matching history')
+  setPreferences({ rateChart: 'low', predictRate: true })
+  const visibleState = JSON.stringify(state())
+  assert.equal(visibleState.includes(fixtureAccount), false)
+  assert.equal(visibleState.includes(scopeA), false)
+  const historyText = await fs.readFile(historyFile, 'utf8')
+  assert.equal(historyText.includes('fictional-account-'), false)
+  const originalScope = historyScopeStore.forAccount
+  historyScopeStore.forAccount = async () => { throw new Error('synthetic encryption failure') }
+  fixtureAccount = 'fictional-account-c'
+  const beforeUnavailable = await fs.readFile(historyFile, 'utf8')
+  await refresh(stubContext)
+  assert.equal(historyScopeError, true)
+  assert.ok(samples.length, 'samples remain available in memory')
+  const unavailableRecords = (await fs.readFile(historyFile, 'utf8'))
+    .slice(beforeUnavailable.length).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(unavailableRecords.map(record => record.provider), ['glm'])
+  historyScopeStore.forAccount = originalScope
+  await refresh(stubContext)
+  assert.equal(historyScopeError, false)
+  assert.ok(activeHistoryScope, 'history storage can recover on a later refresh')
+  const missingAuth = { ...failingContext, readFile: async () => { throw new Error('missing') } }
+  await refresh(missingAuth)
+  assert.equal(activeCodexAccount, null)
+  assert.equal(samples.length, 0)
+  assert.equal(providers.codex.data, null)
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
     console.error(`Quota Deck smoke failed:\n  ${failures.join('\n  ')}`)
@@ -1022,13 +1103,6 @@ async function start() {
       saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
     } catch (error) {
       if (error.code !== 'ENOENT') storageError = true
-    }
-  }
-  if (!demo) {
-    try {
-      samples = await loadSamples(historyFile, Date.now() - HISTORY_MS)
-    } catch (error) {
-      historyReadError = error.code !== 'ENOENT'
     }
   }
   alwaysOnTop = saved?.alwaysOnTop !== false

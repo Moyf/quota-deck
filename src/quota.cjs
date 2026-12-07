@@ -199,8 +199,25 @@ async function fetchGlmQuota(ctx) {
   return parseGlmPayload(payload)
 }
 
+async function notifyCodexAccount(ctx, accountId) {
+  try {
+    await ctx.onCodexAccount?.(accountId)
+  } catch {
+    // 不让回调异常将账号或其他私有数据带进供应商错误。
+    throw new Error('无法安全隔离 Codex 历史')
+  }
+}
+
 async function fetchCodexQuota(ctx) {
-  const { accessToken, accountId } = await loadCodexAuth(ctx)
+  let auth
+  try {
+    auth = await loadCodexAuth(ctx)
+  } catch (error) {
+    await notifyCodexAccount(ctx, null)
+    throw error
+  }
+  const { accessToken, accountId } = auth
+  await notifyCodexAccount(ctx, accountId)
   const headers = {
     Authorization: `Bearer ${accessToken}`,
     'ChatGPT-Account-Id': accountId,
