@@ -5,9 +5,12 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
+const vm = require('node:vm')
+const { createRequire } = require('node:module')
 const { spawnSync } = require('node:child_process')
 const { samplesFrom, loadSamples, buildSeries, limitSamples, HISTORY_MS,
-  SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES } = require('../desktop/quota-history.cjs')
+  SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES,
+  MAX_HISTORY_READ_BYTES } = require('../desktop/quota-history.cjs')
 const { parseCodexPayload, FIVE_HOUR_MS, WEEKLY_MS } = require('../src/quota.cjs')
 const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
 const { predictedRates, smoothChartPath } = require('../desktop/quota-format.js')
@@ -31,6 +34,97 @@ test('不等距曲线经过采样点，峰谷不越界，平台保持水平', ()
 
 const minute = 60000
 const win = { id: 'primary_window', resetAt: 60 * minute, periodMs: 60 * minute }
+
+function historyWithOpen(open) {
+  const file = require.resolve('../desktop/quota-history.cjs')
+  const module = { exports: {} }
+  const realRequire = createRequire(file)
+  vm.runInNewContext(require('node:fs').readFileSync(file, 'utf8'), {
+    module, exports: module.exports, Buffer,
+    require: spec => spec === 'node:fs'
+      ? { constants: require('node:fs').constants, promises: { open } }
+      : realRequire(spec)
+  }, { filename: file })
+  return module.exports
+}
+
+function historyRecord(time, usedPercent) {
+  return { provider: 'codex', timestampMs: time, historyScope: 'fictional-scope',
+    data: { windows: [{ id: 'primary_window', usedPercent, resetAt: time + minute, periodMs: 5 * minute }] } }
+}
+
+test('大历史文件仅扫描有界尾部并保留原文件', async t => {
+  assert.equal(MAX_HISTORY_READ_BYTES, 64 * 1024 * 1024)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-history-tail-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'history.jsonl')
+  const now = Date.now(), size = MAX_HISTORY_READ_BYTES + 512
+  const start = size - MAX_HISTORY_READ_BYTES
+  const leading = JSON.stringify(historyRecord(now - 1000, 10)) + '\n'
+  const tail = '\n' + JSON.stringify(historyRecord(now, 20)) + '\n'
+  const handle = await fs.open(file, 'w')
+  await handle.truncate(size)
+  const partial = Buffer.from('x' + leading)
+  await handle.write(partial, 0, partial.length, start - 1)
+  await handle.write(Buffer.from(tail), 0, Buffer.byteLength(tail), size - Buffer.byteLength(tail))
+  await handle.close()
+  let range
+  const history = historyWithOpen(async (...args) => {
+    const actual = await fs.open(...args)
+    return {
+      stat: () => actual.stat(),
+      read: (...readArgs) => actual.read(...readArgs),
+      createReadStream(options) { range = options; return actual.createReadStream(options) },
+      close: () => actual.close()
+    }
+  })
+  const samples = await history.loadSamples(file, now - minute, now, 'fictional-scope')
+  assert.equal(samples.length, 1)
+  assert.equal(samples[0].x, 80)
+  assert.equal(range.start, start)
+  assert.equal(range.end, size - 1)
+  assert.equal((await fs.stat(file)).size, size)
+  const writer = await fs.open(file, 'r+')
+  await writer.write(Buffer.from('\n'), 0, 1, start - 1)
+  await writer.close()
+  const aligned = await history.loadSamples(file, now - minute, now, 'fictional-scope')
+  assert.deepEqual(Array.from(aligned, sample => sample.x), [90, 80], 'a complete boundary record is retained')
+  const after = await fs.open(file, 'r')
+  const buffer = Buffer.alloc(Buffer.byteLength(tail))
+  await after.read(buffer, 0, buffer.length, size - buffer.length)
+  await after.close()
+  assert.equal(buffer.toString(), tail)
+})
+
+test('历史读取限制在打开文件的快照范围内，追加不会扩展本次读取', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-history-grow-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'history.jsonl')
+  const now = Date.now()
+  const first = JSON.stringify(historyRecord(now - 1000, 20)) + '\n'
+  const appended = JSON.stringify(historyRecord(now, 30)) + '\n'
+  await fs.writeFile(file, first)
+  let range, closed = false
+  const history = historyWithOpen(async (...args) => {
+    const actual = await fs.open(...args)
+    return {
+      async stat() {
+        const snapshot = await actual.stat()
+        await fs.appendFile(file, appended)
+        return snapshot
+      },
+      read: (...readArgs) => actual.read(...readArgs),
+      createReadStream(options) { range = options; return actual.createReadStream(options) },
+      async close() { closed = true; await actual.close() }
+    }
+  })
+  const samples = await history.loadSamples(file, now - minute, now, 'fictional-scope')
+  assert.equal(samples.length, 1)
+  assert.equal(samples[0].x, 80)
+  assert.equal(range.end, Buffer.byteLength(first) - 1)
+  assert.equal(await fs.readFile(file, 'utf8'), first + appended)
+  assert.equal(closed, true)
+})
 
 test('各个有效段不足一小时，缺测和额度回升后不跨段补足', () => {
   const points = [[0,100], [5,99], [10,98], [17.5,98], [26,97], [30,95], [35,94],

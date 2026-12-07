@@ -13,6 +13,7 @@ const MAX_RETAINED_SAMPLE_BYTES = 32 * 1024 * 1024
 const MAX_SAMPLES = 2 * 28 * 24 * 60 * 4
 const MAX_RETAINED_SAMPLES = Math.min(MAX_SAMPLES, Math.floor(MAX_RETAINED_SAMPLE_BYTES / SAMPLE_BUDGET_BYTES))
 const MAX_LINE_LENGTH = 1024 * 1024
+const MAX_HISTORY_READ_BYTES = 64 * 1024 * 1024
 const WINDOW_TOLERANCE_MS = 1000
 
 function inSampleWindow(t, resetAt, periodMs) {
@@ -49,44 +50,68 @@ function samplesFrom(record) {
 }
 
 async function loadSamples(file, since, until = Date.now(), scope) {
-  const stream = fs.createReadStream(file, { encoding: 'utf8' })
-  const samples = []
-  let next = 0
-  let line = ''
-  let oversized = false
-  const cutoff = Math.max(since, until - HISTORY_MS)
-  function acceptLine() {
-    if (oversized) return
-    let record
-    try { record = JSON.parse(line) } catch { return }
-    if (record?.timestampMs < cutoff || record?.timestampMs > until ||
-        (scope !== undefined && record?.historyScope !== scope)) return
-    for (const sample of samplesFrom(record)) {
-      if (samples.length < MAX_RETAINED_SAMPLES) samples.push(sample)
-      else {
-        samples[next] = sample
-        next = (next + 1) % MAX_RETAINED_SAMPLES
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0)
+  const handle = await fs.promises.open(file, flags)
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || !Number.isSafeInteger(stat.size) || stat.size < 0)
+      throw new Error('历史文件无效')
+    if (stat.size === 0) return []
+    const start = Math.max(0, stat.size - MAX_HISTORY_READ_BYTES)
+    let skipLeadingLine = false
+    if (start > 0) {
+      const previous = Buffer.allocUnsafe(1)
+      const { bytesRead } = await handle.read(previous, 0, 1, start - 1)
+      skipLeadingLine = bytesRead !== 1 || previous[0] !== 10
+    }
+    // end 固定在已打开文件的快照上，追加或替换不会使本次读取无限增长。
+    const stream = handle.createReadStream({ encoding: 'utf8', start, end: stat.size - 1, autoClose: false })
+    const samples = []
+    let next = 0
+    let line = ''
+    let oversized = false
+    const cutoff = Math.max(since, until - HISTORY_MS)
+    function acceptLine() {
+      if (oversized) return
+      let record
+      try { record = JSON.parse(line) } catch { return }
+      if (record?.timestampMs < cutoff || record?.timestampMs > until ||
+          (scope !== undefined && record?.historyScope !== scope)) return
+      for (const sample of samplesFrom(record)) {
+        if (samples.length < MAX_RETAINED_SAMPLES) samples.push(sample)
+        else {
+          samples[next] = sample
+          next = (next + 1) % MAX_RETAINED_SAMPLES
+        }
       }
     }
-  }
-  for await (const chunk of stream) {
-    let from = 0
-    while (from < chunk.length) {
-      const newline = chunk.indexOf('\n', from)
-      const end = newline < 0 ? chunk.length : newline
-      if (!oversized) {
-        if (line.length + end - from > MAX_LINE_LENGTH) oversized = true
-        else line += chunk.slice(from, end)
+    for await (const chunk of stream) {
+      let from = 0
+      if (skipLeadingLine) {
+        const newline = chunk.indexOf('\n')
+        if (newline < 0) continue
+        skipLeadingLine = false
+        from = newline + 1
       }
-      if (newline < 0) break
-      acceptLine()
-      line = ''
-      oversized = false
-      from = newline + 1
+      while (from < chunk.length) {
+        const newline = chunk.indexOf('\n', from)
+        const end = newline < 0 ? chunk.length : newline
+        if (!oversized) {
+          if (line.length + end - from > MAX_LINE_LENGTH) oversized = true
+          else line += chunk.slice(from, end)
+        }
+        if (newline < 0) break
+        acceptLine()
+        line = ''
+        oversized = false
+        from = newline + 1
+      }
     }
+    if (line || oversized) acceptLine()
+    return samples.sort((a, b) => a.t - b.t)
+  } finally {
+    await handle.close()
   }
-  if (line || oversized) acceptLine()
-  return samples.sort((a, b) => a.t - b.t)
 }
 
 // 在连续段内按时间插值，窗口右端使用已知的最新采样。
@@ -302,4 +327,4 @@ function buildSeries(samples, win, predictRate = false) {
 }
 
 module.exports = { samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,
-  SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES }
+  SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES, MAX_HISTORY_READ_BYTES }
