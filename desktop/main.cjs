@@ -762,6 +762,16 @@ async function runSmoke() {
     })
   })()`)
   assert.deepEqual(alignedMarkers, [true, true], 'both chart time markers align with the quota bar')
+  chartMenu('消耗速率图').find(item => item.label === '显示推荐速率线').click()
+  await probeWhen(`p => prefs().showRecommended === false`)
+  const scaleWithoutGuide = await win.webContents.executeJavaScript(`(() => {
+    const now = Date.now()
+    const chart = historyChart('rate', 'high', {
+      start: now - 3600000, end: now + 60000, balance: [[[now, 50]]], rate: [[[now, 1]]]
+    })
+    return [chart.querySelector('svg').getAttribute('aria-label'), Boolean(chart.querySelector('.chart-recommended'))]
+  })()`)
+  assert.deepEqual(scaleWithoutGuide, ['消耗，0–1 % / h', false], 'a hidden recommendation does not change the rate scale')
   chartMenu('余额趋势图')[3].click()
   await probeWhen(`p => !document.querySelector('[data-kind="balance"]') && document.querySelector('[data-kind="rate"]')`)
   chartMenu('消耗速率图')[3].click()

@@ -42,32 +42,38 @@ async function loadSamples(file, since) {
 function hourlyRates(run) {
   const halfHour = HOUR_MS / 2
   if (run.length < 2) return []
-  const valueAt = time => {
+  // 两端的查询时间各自递增，沿采样向前移动即可。
+  const interpolate = () => {
     let i = 1
-    while (i < run.length - 1 && run[i][0] < time) i++
-    const [t0, x0] = run[i - 1]
-    const [t1, x1] = run[i]
-    return x0 + (x1 - x0) * (time - t0) / (t1 - t0)
+    return time => {
+      while (i < run.length - 1 && run[i][0] < time) i++
+      const [t0, x0] = run[i - 1]
+      const [t1, x1] = run[i]
+      return x0 + (x1 - x0) * (time - t0) / (t1 - t0)
+    }
   }
+  const valueFrom = interpolate()
+  const valueTo = interpolate()
   const rates = []
   for (const [time] of run) {
     const from = time - halfHour
     if (from < run[0][0]) continue
     const to = Math.min(time + halfHour, run.at(-1)[0])
-    rates.push([time, (valueAt(from) - valueAt(to)) * HOUR_MS / (to - from)])
+    rates.push([time, (valueFrom(from) - valueTo(to)) * HOUR_MS / (to - from)])
   }
   // 20 分钟居中时间加权平滑，边缘只使用已有的速率。
+  let firstSegment = 1
   return rates.map(([time, value]) => {
     const from = Math.max(time - 10 * 60000, rates[0][0])
     const to = Math.min(time + 10 * 60000, rates.at(-1)[0])
     if (from === to) return [time, value]
     let area = 0
-    for (let i = 1; i < rates.length; i++) {
+    while (rates[firstSegment][0] <= from) firstSegment++
+    for (let i = firstSegment; i < rates.length && rates[i - 1][0] < to; i++) {
       const [t0, v0] = rates[i - 1]
       const [t1, v1] = rates[i]
       const a = Math.max(t0, from)
       const b = Math.min(t1, to)
-      if (b <= a) continue
       const va = v0 + (v1 - v0) * (a - t0) / (t1 - t0)
       const vb = v0 + (v1 - v0) * (b - t0) / (t1 - t0)
       area += (va + vb) * (b - a) / 2
@@ -115,13 +121,11 @@ function buildSeries(samples, win) {
   const rate = balance.map(run => hourlyRates(run.slice(1))).filter(run => run.length > 0)
   // 预测使用余额未回升的历史端点，允许采样断档，但不跨越余额回升。
   const forecastRun = []
-  for (const point of points) {
+  for (const [index, point] of points.entries()) {
+    // 同一时刻以最后一条为准，再和上一个不同时刻的余额比较。
+    if (point.t === points[index + 1]?.t) continue
     const previous = forecastRun.at(-1)
-    if (previous && point.t === previous[0]) {
-      forecastRun.pop()
-    } else if (previous && point.x > previous[1]) {
-      forecastRun.length = 0
-    }
+    if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
   }
   return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun) }
