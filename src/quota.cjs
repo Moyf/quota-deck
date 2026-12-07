@@ -105,21 +105,32 @@ function codexHistoryIdentity(tokens, accountId) {
   if (!auth || typeof auth !== 'object' || Array.isArray(auth)) return null
   const user = auth.chatgpt_user_id ?? auth.user_id
   if (!validIdentityPart(accountId) || !validIdentityPart(user) ||
-      auth.chatgpt_account_id !== accountId ||
-      (auth.chatgpt_user_id != null && auth.user_id != null && auth.chatgpt_user_id !== auth.user_id))
-    return null
-  // 若 access token 也有身份声明，冲突时不得把它与 ID token 归为同一成员。
+      (auth.chatgpt_account_id != null && !validIdentityPart(auth.chatgpt_account_id))) return null
+  // 工作区切换只更新 access token；ID token 可能仍属于切换前的工作区。
   const accessClaims = jwtClaims(tokens?.access_token)
   if (typeof tokens?.access_token === 'string' && tokens.access_token.split('.').length === 3 && !accessClaims)
     return null
+  let matchedUser = false
+  let accessWorkspace
   if (accessClaims && Object.hasOwn(accessClaims, CODEX_AUTH_CLAIM)) {
     const accessAuth = accessClaims[CODEX_AUTH_CLAIM]
     if (!accessAuth || typeof accessAuth !== 'object' || Array.isArray(accessAuth)) return null
-    for (const value of [accessAuth.chatgpt_user_id, accessAuth.user_id]) {
-      if (value != null && value !== user) return null
+    for (const field of ['chatgpt_user_id', 'user_id']) {
+      const value = accessAuth[field]
+      if (value == null) continue
+      if (!validIdentityPart(value)) return null
+      if (auth[field] != null) {
+        if (!validIdentityPart(auth[field]) || value !== auth[field]) return null
+      }
     }
-    if (accessAuth.chatgpt_account_id != null && accessAuth.chatgpt_account_id !== accountId) return null
+    // Codex 将 chatgpt_user_id 缺失时的 user_id 作为同一成员标识的回退。
+    const accessUser = accessAuth.chatgpt_user_id ?? accessAuth.user_id
+    if (accessUser != null && accessUser !== user) return null
+    matchedUser = accessUser != null
+    accessWorkspace = accessAuth.chatgpt_account_id
+    if (accessWorkspace != null && accessWorkspace !== accountId) return null
   }
+  if (auth.chatgpt_account_id !== accountId && (accessWorkspace !== accountId || !matchedUser)) return null
   return { workspaceId: accountId, userId: user }
 }
 
@@ -202,13 +213,22 @@ function parseGlmPayload(payload) {
 
 const CODEX_WINDOW_IDS = ['primary_window', 'secondary_window']
 
-// Prolite 档位没有 5h 窗口：接口的 primary_window 就是每周配额，直接按每周显示。
-function codexWindowLabel(id, planType) {
-  if (id === 'secondary_window') return '周窗口'
-  return planType === 'prolite' ? '每周' : '5h 窗口'
+function codexWindowLabel(id, planType, periodMs) {
+  if (periodMs === null) return '配额窗口'
+  if (periodMs === WEEKLY_MS) return id === 'primary_window' && planType === 'prolite' ? '每周' : '周窗口'
+  if (periodMs % DAY_MS === 0) return `${periodMs / DAY_MS}天窗口`
+  if (periodMs % HOUR_MS === 0) return `${periodMs / HOUR_MS}h 窗口`
+  if (periodMs % 60000 === 0) return `${periodMs / 60000}分钟窗口`
+  return `${periodMs / 1000}秒窗口`
 }
 
-function codexPeriodMs(id, planType) {
+function codexPeriodMs(window, id, planType) {
+  const seconds = window.limit_window_seconds
+  if (seconds != null) {
+    if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > WEEKLY_MS / 1000) return null
+    return seconds * 1000
+  }
+  // 老响应不含时长时维持现有映射；显式非法值不猜测窗口长度。
   if (id === 'secondary_window') return WEEKLY_MS
   return planType === 'prolite' ? WEEKLY_MS : FIVE_HOUR_MS
 }
@@ -221,12 +241,13 @@ function parseCodexPayload(payload) {
   for (const id of CODEX_WINDOW_IDS) {
     const window = rateLimit[id]
     if (!window || typeof window !== 'object') continue
+    const periodMs = codexPeriodMs(window, id, planType)
     windows.push({
       id,
-      label: codexWindowLabel(id, planType),
+      label: codexWindowLabel(id, planType, periodMs),
       usedPercent: clampPercent(window.used_percent),
       resetAt: toEpochMs(window.reset_at),
-      periodMs: codexPeriodMs(id, planType)
+      periodMs
     })
   }
   const credits = payload?.rate_limit_reset_credits?.available_count

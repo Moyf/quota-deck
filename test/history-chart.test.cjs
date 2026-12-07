@@ -8,6 +8,7 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { samplesFrom, loadSamples, buildSeries, limitSamples, HISTORY_MS,
   SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES } = require('../desktop/quota-history.cjs')
+const { parseCodexPayload, FIVE_HOUR_MS, WEEKLY_MS } = require('../src/quota.cjs')
 const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
 const { predictedRates, smoothChartPath } = require('../desktop/quota-format.js')
 
@@ -264,6 +265,46 @@ test('采样须属于自身窗口，重置前后一秒的容差有明确边界',
   }))
   const current = { id: 'secondary_window', periodMs: period, resetAt: stale.at(-1).t + hour }
   assert.equal(buildSeries(stale, current, true).rateProfile, null)
+})
+
+test('Team 单周窗口保留 28 天采样，旧错误时长不混入新周窗口', async t => {
+  const hour = 3600000, base = Date.UTC(2026, 10, 1)
+  const samples = []
+  let current
+  for (let n = 0; n < 4 * 7 * 48; n++) {
+    const t = base + n * hour / 2
+    const resetAt = base + (Math.floor(n / (7 * 48)) + 1) * 7 * 24 * hour
+    const data = parseCodexPayload({ plan_type: 'team', rate_limit: {
+      primary_window: { used_percent: (n % (7 * 48)) / 10, reset_at: resetAt / 1000,
+        limit_window_seconds: 604800 }, secondary_window: null
+    } })
+    samples.push(...samplesFrom({ provider: 'codex', timestampMs: t, sampleIntervalMs: hour / 2, data }))
+    current = data.windows[0]
+  }
+  assert.equal(current.periodMs, WEEKLY_MS)
+  assert.equal(samples.length, 1344)
+  assert.ok(buildSeries(samples, current, true).rateProfile)
+  const last = samples.at(-1)
+  const legacyWrongPeriod = { ...last, t: last.t - 1000, periodMs: FIVE_HOUR_MS }
+  const expected = buildSeries(samples, current, true)
+  const withLegacy = buildSeries([...samples, legacyWrongPeriod], current, true)
+  assert.deepEqual(withLegacy.balance, expected.balance)
+  assert.deepEqual(withLegacy.rate, expected.rate)
+  assert.deepEqual(withLegacy.rateProfile, expected.rateProfile)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-team-history-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'history.jsonl')
+  const record = (time, win) => ({ provider: 'codex', timestampMs: time, sampleIntervalMs: hour / 2,
+    historyScope: 'fictional-scope', data: { windows: [win] } })
+  const text = [
+    record(legacyWrongPeriod.t, { ...current, periodMs: FIVE_HOUR_MS }),
+    record(last.t, current)
+  ].map(row => JSON.stringify(row)).join('\n') + '\n'
+  await fs.writeFile(file, text)
+  const loaded = await loadSamples(file, legacyWrongPeriod.t, last.t, 'fictional-scope')
+  assert.equal(loaded.length, 2, 'legacy record is retained on disk and can still be read')
+  assert.deepEqual(buildSeries(loaded, current).balance, [[[last.t, last.x]]])
+  assert.equal(await fs.readFile(file, 'utf8'), text, 'reading does not rewrite historical data')
 })
 
 test('巨大字段不会被保留，样本总预算独立于数量上限', async t => {

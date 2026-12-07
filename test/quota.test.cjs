@@ -169,6 +169,41 @@ test('parseCodexPayload prolite 主窗口按每周显示', () => {
   assert.equal(data.windows[0].resetAt, 1795697337000)
 })
 
+test('Codex 优先使用服务返回的有效窗口时长，缺失时保留旧版回退', () => {
+  const team = parseCodexPayload({
+    plan_type: 'team',
+    rate_limit: { primary_window: {
+      used_percent: 1, reset_at: 1800000000, limit_window_seconds: 604800
+    }, secondary_window: null }
+  })
+  assert.deepEqual(team.windows.map(({ id, label, periodMs }) => ({ id, label, periodMs })), [
+    { id: 'primary_window', label: '周窗口', periodMs: WEEKLY_MS }
+  ])
+  const dual = parseCodexPayload({
+    plan_type: 'pro',
+    rate_limit: {
+      primary_window: { used_percent: 28, reset_at: 1800000000, limit_window_seconds: 18000 },
+      secondary_window: { used_percent: 81, reset_at: 1800600000, limit_window_seconds: 604800 }
+    }
+  })
+  assert.deepEqual(dual.windows.map(w => [w.label, w.periodMs]), [
+    ['5h 窗口', FIVE_HOUR_MS], ['周窗口', WEEKLY_MS]
+  ])
+  assert.deepEqual(parseCodexPayload(CODEX_SAMPLE).windows.map(w => w.periodMs), [FIVE_HOUR_MS, WEEKLY_MS])
+  assert.equal(parseCodexPayload({
+    plan_type: 'prolite', rate_limit: { primary_window: { used_percent: 1, reset_at: 1800000000 } }
+  }).windows[0].periodMs, WEEKLY_MS)
+  for (const invalid of [0, -1, 1.5, '604800', 604801, Number.MAX_SAFE_INTEGER]) {
+    const result = parseCodexPayload({
+      plan_type: 'team', rate_limit: { primary_window: {
+        used_percent: 1, reset_at: 1800000000, limit_window_seconds: invalid
+      } }
+    }).windows[0]
+    assert.equal(result.periodMs, null, String(invalid))
+    assert.equal(result.label, '配额窗口', String(invalid))
+  }
+})
+
 test('parseCodexPayload 缺少 rate_limit 时报错', () => {
   assert.throws(() => parseCodexPayload({ plan_type: 'pro' }), /未获取到配额数据/)
 })
@@ -408,11 +443,59 @@ test('成员及工作区缺失、冲突或令牌损坏时不绑定历史，令�
   for (const malformed of [
     '', 'broken.token.signature', jwt({ chatgpt_account_id: workspace }),
     jwt({ chatgpt_user_id: member }), jwt({ ...valid, chatgpt_account_id: 'different-workspace' }),
-    jwt({ ...valid, user_id: 'different-member' }), jwt({ ...valid, chatgpt_user_id: '  ' })
+    jwt({ ...valid, chatgpt_user_id: '  ' })
   ]) assert.equal(await identity(malformed), null)
   assert.equal(await identity(jwt(valid), jwt({ ...valid, chatgpt_user_id: 'different-member' })), null)
   assert.equal(await identity(jwt(valid), jwt({ ...valid, chatgpt_account_id: 'different-workspace' })), null)
   assert.equal(await identity(jwt(valid), 'bad.!payload.signature'), null)
+})
+
+test('工作区切换使用新 access token，按同名成员字段核对而不混淆不同用户字段', async () => {
+  const jwt = auth => 'header.' + Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': auth
+  })).toString('base64url') + '.signature'
+  const old = { chatgpt_account_id: 'fictional-personal', chatgpt_user_id: 'fictional-member' }
+  const current = {
+    chatgpt_account_id: 'fictional-team', chatgpt_user_id: 'fictional-member', user_id: 'fictional-auth-user'
+  }
+  async function identity(idClaims, accessClaims) {
+    let seen
+    await fetchCodexQuota(stubContext({
+      readFile: async () => JSON.stringify({ tokens: {
+        id_token: jwt(idClaims), access_token: accessClaims ? jwt(accessClaims) : 'opaque-fixture',
+        account_id: 'fictional-team'
+      } }),
+      onCodexAccount: async value => { seen = value },
+      fetch: async () => ({ ok: true, json: async () => CODEX_SAMPLE })
+    }))
+    return seen
+  }
+  const expected = { workspaceId: 'fictional-team', userId: 'fictional-member' }
+  assert.deepEqual(await identity(old, current), expected)
+  assert.deepEqual(await identity({ ...old, chatgpt_account_id: 'fictional-team' }, current), expected)
+  assert.deepEqual(await identity({ ...old, user_id: 'fictional-auth-user' }, current), expected)
+  assert.deepEqual(await identity(
+    { chatgpt_account_id: 'fictional-personal', user_id: 'fictional-auth-user' },
+    { chatgpt_account_id: 'fictional-team', user_id: 'fictional-auth-user' }
+  ), { workspaceId: 'fictional-team', userId: 'fictional-auth-user' })
+  assert.deepEqual(await identity(
+    { chatgpt_account_id: 'fictional-personal', user_id: 'fictional-member' },
+    { chatgpt_account_id: 'fictional-team', chatgpt_user_id: 'fictional-member' }
+  ), expected)
+  assert.deepEqual(await identity(old,
+    { chatgpt_account_id: 'fictional-team', user_id: 'fictional-member' }), expected)
+  assert.equal(await identity(old, null), null)
+  assert.equal(await identity(old, { ...current, chatgpt_account_id: 'other' }), null)
+  assert.equal(await identity(old, { ...current, chatgpt_user_id: 'different-member' }), null)
+  assert.equal(await identity(old, { chatgpt_account_id: 'fictional-team', user_id: 'fictional-auth-user' }), null)
+  assert.equal(await identity({ ...old, chatgpt_account_id: 'fictional-team' },
+    { chatgpt_account_id: 'fictional-team', user_id: 'fictional-auth-user' }), null)
+  assert.equal(await identity({ ...old, user_id: 'fictional-auth-user' },
+    { chatgpt_account_id: 'fictional-team', user_id: 'fictional-auth-user' }), null)
+  assert.equal(await identity(
+    { chatgpt_account_id: 'fictional-personal', user_id: 'fictional-auth-user' }, current
+  ), null)
+  assert.equal(await identity({ ...old, user_id: 'id-auth-user' }, current), null)
 })
 
 test('Codex 重置券到期明细独立降级，只在有券时查询', async () => {
