@@ -3,6 +3,7 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { createHmac, randomBytes, randomUUID } = require('node:crypto')
+const { MAX_ENCRYPTED_KEY_BYTES, readEncryptedKeyFile } = require('./bounded-key-file.cjs')
 
 function validIdentityPart(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 &&
@@ -13,32 +14,62 @@ function validIdentityPart(value) {
 function createHistoryScopeStore(file, safeStorage) {
   let pendingKey
 
+  async function readKey() {
+    const encrypted = await readEncryptedKeyFile(file)
+    if (!encrypted.length) throw new Error('历史加密密钥无效')
+    let result
+    try {
+      const decrypted = await safeStorage.decryptStringAsync(encrypted)
+      result = decrypted?.result
+    } catch {
+      throw new Error('历史加密密钥无效')
+    }
+    if (typeof result !== 'string' || !/^[a-f0-9]{64}$/.test(result))
+      throw new Error('历史加密密钥无效')
+    return result
+  }
+
   async function loadKey() {
     // Linux 的同步后端名称不能证明异步 provider 不会退回固定密钥。
     if (process.platform === 'linux' || !(await safeStorage.isAsyncEncryptionAvailable()))
       throw new Error('系统加密不可用')
 
-    let encrypted
     try {
-      encrypted = await fs.readFile(file)
+      return await readKey()
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
-      const key = randomBytes(32).toString('hex')
-      const temp = `${file}.${randomUUID()}.tmp`
+    }
+    const key = randomBytes(32).toString('hex')
+    const temp = `${file}.${randomUUID()}.tmp`
+    let tempCreated = false
+    try {
+      let encrypted
       try {
         encrypted = await safeStorage.encryptStringAsync(key)
-        await fs.mkdir(path.dirname(file), { recursive: true })
-        await fs.writeFile(temp, encrypted, { mode: 0o600, flag: 'wx' })
-        await fs.rename(temp, file)
-        return key
-      } finally {
-        await fs.unlink(temp).catch(() => {})
+      } catch {
+        throw new Error('无法加密历史密钥')
       }
+      if (!Buffer.isBuffer(encrypted) || !encrypted.length || encrypted.length > MAX_ENCRYPTED_KEY_BYTES)
+        throw new Error('历史加密密钥无效')
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      const handle = await fs.open(temp, 'wx', 0o600)
+      tempCreated = true
+      try {
+        await handle.writeFile(encrypted)
+      } finally {
+        await handle.close()
+      }
+      try {
+        // 同目录硬链接原子创建目标，不覆盖其他进程在读取后创建的文件。
+        await fs.link(temp, file)
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+        return await readKey()
+      }
+      return key
+    } finally {
+      if (tempCreated) await fs.unlink(temp).catch(() => {})
     }
-    const { result } = await safeStorage.decryptStringAsync(encrypted)
-    if (typeof result !== 'string' || !/^[a-f0-9]{64}$/.test(result))
-      throw new Error('历史加密密钥无效')
-    return result
   }
 
   return {
