@@ -5,9 +5,8 @@ const path = require('node:path')
 const { randomUUID } = require('node:crypto')
 
 async function usable(safeStorage) {
-  if (!(await safeStorage.isAsyncEncryptionAvailable())) return false
-  if (process.platform !== 'linux') return true
-  return !['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend())
+  // 同步后端标识无法证明 Linux 异步 provider 不会使用公开的固定回退密钥。
+  return process.platform !== 'linux' && await safeStorage.isAsyncEncryptionAvailable()
 }
 
 function createGlmKeyStore(file, safeStorage) {
@@ -16,11 +15,12 @@ function createGlmKeyStore(file, safeStorage) {
       try {
         const encrypted = await fs.readFile(file)
         if (!encrypted.length) return ''
-        if (!(await usable(safeStorage))) throw new Error()
+        if (!(await usable(safeStorage))) throw new Error('系统加密不可用，请通过 GLM_API_KEY 环境变量配置')
         const { result } = await safeStorage.decryptStringAsync(encrypted)
         return result
       } catch (error) {
         if (error.code === 'ENOENT') return ''
+        if (error.message === '系统加密不可用，请通过 GLM_API_KEY 环境变量配置') throw error
         throw new Error('无法读取本机保存的 GLM API Key，请重新配置')
       }
     },

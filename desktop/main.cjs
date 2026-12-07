@@ -9,7 +9,7 @@ const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorag
 const { fetchQuota } = require('../src/quota.cjs')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
-const { loadSamples, samplesFrom, buildSeries, HISTORY_MS } = require('./quota-history.cjs')
+const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
@@ -73,6 +73,7 @@ let historySaving = Promise.resolve()
 let historyError = false
 let historyReadError = false
 let historyScopeError = false
+let historyIdentityError = false
 let samples = []
 let activeCodexAccount = null
 let activeHistoryScope = null
@@ -144,22 +145,25 @@ function publish() {
   if (tray) tray.setToolTip(traySummary())
 }
 
-// 账号变化或认证消失时先清空旧快照，再恢复当前账号的历史。
-async function activateCodexHistory(accountId) {
-  if (accountId !== activeCodexAccount) {
-    activeCodexAccount = accountId
+// 身份变化、缺失或不一致时先清空旧快照，再恢复当前成员的历史。
+async function activateCodexHistory(identity) {
+  const identityKey = identity ? JSON.stringify([identity.workspaceId, identity.userId]) : null
+  if (!identity || identityKey !== activeCodexAccount) {
+    activeCodexAccount = identityKey
     activeHistoryScope = null
     samples = []
     providers.codex = null
     publish()
   }
-  if (!accountId) {
+  if (!identity) {
     historyScopeError = false
+    historyIdentityError = true
     return
   }
+  historyIdentityError = false
   if (activeHistoryScope) return
   try {
-    const scope = await historyScopeStore.forAccount(accountId)
+    const scope = await historyScopeStore.forAccount(identity)
     let restored = []
     try {
       const now = Date.now()
@@ -169,7 +173,7 @@ async function activateCodexHistory(accountId) {
       historyReadError = error.code !== 'ENOENT'
     }
     activeHistoryScope = scope
-    samples = [...restored, ...samples].sort((a, b) => a.t - b.t)
+    samples = limitSamples([...restored, ...samples].sort((a, b) => a.t - b.t))
     historyScopeError = false
   } catch {
     // 没有安全分组时仍可显示本次运行的采样，但不写入无法归属的 Codex 历史。
@@ -276,8 +280,11 @@ async function refresh(context) {
       }
       fetchedAt = now
       if (records.length) {
-        samples = samples.filter((sample) => sample.t >= now - HISTORY_MS)
-        for (const record of records) samples.push(...samplesFrom(record))
+        samples = samples.filter((sample) => sample.t >= now - HISTORY_MS && sample.t <= now)
+        for (const record of records) {
+          if (record.provider !== 'codex' || activeCodexAccount) samples.push(...samplesFrom(record))
+        }
+        samples = limitSamples(samples)
         const persistent = records.filter(record => record.provider !== 'codex' || record.historyScope)
         if (persistent.length) {
           const lines = persistent.map((record) => JSON.stringify(record)).join('\n') + '\n'
@@ -468,6 +475,7 @@ function menu() {
     },
     ...diagnosticsItems(),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
+    ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
     ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
     ...(historyError ? [{ label: '额度历史写入失败，请检查磁盘空间和用户目录权限', enabled: false }] : []),
     ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
@@ -703,14 +711,26 @@ async function runSmoke() {
     })()`)
     await closed
   }
-  await submitAndClose(fixtureKey)
-  assert.equal(await glmKeyStore.read(), fixtureKey)
-  const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'glm-key.enc'))
-  assert.equal(encrypted.includes(fixtureKey), false)
-  await openGlmKeyDialog()
-  assert.equal(await keyDialog.webContents.executeJavaScript('document.querySelector("#key").value'), '')
-  await submitAndClose('')
-  assert.equal(await glmKeyStore.read(), '')
+  if (process.platform === 'linux') {
+    const rejected = await keyDialog.webContents.executeJavaScript(
+      `window.glmKeyDialog.save(${JSON.stringify(fixtureKey)})`
+    )
+    assert.equal(rejected.ok, false)
+    assert.match(rejected.error, /GLM_API_KEY/)
+    const closed = new Promise(resolve => keyDialog.once('closed', resolve))
+    await keyDialog.webContents.executeJavaScript('window.glmKeyDialog.cancel()')
+    await closed
+    assert.equal(await glmKeyStore.read(), '')
+  } else {
+    await submitAndClose(fixtureKey)
+    assert.equal(await glmKeyStore.read(), fixtureKey)
+    const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'glm-key.enc'))
+    assert.equal(encrypted.includes(fixtureKey), false)
+    await openGlmKeyDialog()
+    assert.equal(await keyDialog.webContents.executeJavaScript('document.querySelector("#key").value'), '')
+    await submitAndClose('')
+    assert.equal(await glmKeyStore.read(), '')
+  }
   providers.glm = null
 
   const glmSample = {
@@ -732,7 +752,14 @@ async function runSmoke() {
     },
     rate_limit_reset_credits: { available_count: 2 }
   }
-  let fixtureAccount = 'fictional-account-a'
+  const fixtureAccount = 'fictional-shared-workspace'
+  const fixtureAccessToken = 'fictional-access-token-not-for-display'
+  let fixtureMember = 'fictional-member-a'
+  let fixtureRevision = 0
+  const fixtureIdToken = () => 'header.' + Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': { chatgpt_account_id: fixtureAccount, chatgpt_user_id: fixtureMember },
+    nonce: fixtureRevision
+  })).toString('base64url') + '.signature'
   const stubContext = {
     fetch: async (url) => ({
       ok: true,
@@ -753,7 +780,10 @@ async function runSmoke() {
     }),
     readFile: async (file) => {
       if (path.basename(file) === 'auth.json')
-        return JSON.stringify({ tokens: { access_token: 'stub', account_id: fixtureAccount } })
+        return JSON.stringify({ tokens: {
+          access_token: fixtureAccessToken, account_id: fixtureAccount,
+          id_token: fixtureMember ? fixtureIdToken() : ''
+        } })
       const error = new Error('ENOENT')
       error.code = 'ENOENT'
       throw error
@@ -1031,7 +1061,7 @@ async function runSmoke() {
   const after = await fs.readFile(historyFile, 'utf8')
   assert.ok(after.startsWith(before), 'refresh appends to existing history')
   const added = after.slice(before.length).trim().split('\n').map((line) => JSON.parse(line))
-  assert.deepEqual(added.map((record) => record.provider), PROVIDER_IDS)
+  assert.deepEqual(added.map((record) => record.provider), process.platform === 'linux' ? ['glm'] : PROVIDER_IDS)
   for (const record of added) {
     const provider = providers[record.provider]
     assert.equal(record.timestampMs, provider.dataAt)
@@ -1052,27 +1082,65 @@ async function runSmoke() {
   assert.equal(storageError, false, 'layout can be saved in the user data directory')
   const saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
   assert.deepEqual(saved.preferences, preferences)
-  // 切换账号即使网络失败也不能沿用前一账号，切回后仅恢复其已归属历史。
+  // 同工作区切换成员即使网络失败也不能沿用旧快照。
   const scopeA = activeHistoryScope
-  assert.ok(scopeA, 'synthetic account history is scoped')
-  fixtureAccount = 'fictional-account-b'
+  if (process.platform === 'linux') {
+    assert.equal(scopeA, null)
+    assert.equal(historyScopeError, true)
+  } else {
+    assert.ok(scopeA, 'synthetic account history is scoped')
+    const legacyRecord = { provider: 'codex', timestampMs: Date.now(), sampleIntervalMs: 300000,
+      historyScope: scopeA.slice(3), data: chartData }
+    await fs.appendFile(historyFile, JSON.stringify(legacyRecord) + '\n')
+  }
+  fixtureMember = 'fictional-member-b'
   await refresh(failingContext)
   assert.equal(providers.codex.data, null)
   assert.equal(samples.length, 0)
-  assert.notEqual(activeHistoryScope, scopeA)
-  fixtureAccount = 'fictional-account-a'
+  if (process.platform !== 'linux') assert.notEqual(activeHistoryScope, scopeA)
+  const scopeB = activeHistoryScope
+  codexSample.rate_limit.primary_window.used_percent = 81
+  await refresh(stubContext)
+  assert.equal(activeHistoryScope, scopeB)
+  assert.deepEqual(samples.map(sample => sample.x), [19])
+  codexSample.rate_limit.primary_window.used_percent = 28
+  fixtureMember = 'fictional-member-a'
   await refresh(failingContext)
   assert.equal(activeHistoryScope, scopeA)
-  assert.ok(samples.length >= 2, 'switching back restores only the matching history')
+  if (process.platform === 'linux') assert.equal(samples.length, 0)
+  else assert.ok(samples.length >= 2, 'switching back restores only the matching history')
+  const sameMemberCount = samples.length
+  fixtureRevision++
+  await refresh(failingContext)
+  assert.equal(activeHistoryScope, scopeA, 'token rotation preserves member history')
+  assert.equal(samples.length, sameMemberCount, 'workspace-only legacy scope remains isolated')
   setPreferences({ rateChart: 'low', predictRate: true })
   const visibleState = JSON.stringify(state())
   assert.equal(visibleState.includes(fixtureAccount), false)
-  assert.equal(visibleState.includes(scopeA), false)
+  assert.equal(visibleState.includes(fixtureMember), false)
+  assert.equal(visibleState.includes(fixtureAccessToken), false)
+  assert.equal(visibleState.includes(fixtureIdToken()), false)
+  if (scopeA) assert.equal(visibleState.includes(scopeA), false)
   const historyText = await fs.readFile(historyFile, 'utf8')
-  assert.equal(historyText.includes('fictional-account-'), false)
+  assert.equal(historyText.includes('fictional-shared-workspace'), false)
+  assert.equal(historyText.includes('fictional-member-'), false)
+  assert.equal(historyText.includes(fixtureAccessToken), false)
+  assert.equal(historyText.includes(fixtureIdToken()), false)
+  fixtureMember = null
+  const beforeMissingIdentity = await fs.readFile(historyFile, 'utf8')
+  await refresh(stubContext)
+  assert.equal(historyIdentityError, true)
+  assert.equal(activeHistoryScope, null)
+  assert.equal(samples.length, 0, 'unknown identity cannot retain history')
+  assert.equal(providers.codex.data.windows[0].usedPercent, 28, 'fresh quota remains available')
+  const identityRecords = (await fs.readFile(historyFile, 'utf8'))
+    .slice(beforeMissingIdentity.length).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(identityRecords.map(record => record.provider), ['glm'])
+  await refresh(failingContext)
+  assert.equal(providers.codex.data, null, 'unknown identity cannot reuse a stale snapshot')
   const originalScope = historyScopeStore.forAccount
   historyScopeStore.forAccount = async () => { throw new Error('synthetic encryption failure') }
-  fixtureAccount = 'fictional-account-c'
+  fixtureMember = 'fictional-member-c'
   const beforeUnavailable = await fs.readFile(historyFile, 'utf8')
   await refresh(stubContext)
   assert.equal(historyScopeError, true)
@@ -1082,8 +1150,13 @@ async function runSmoke() {
   assert.deepEqual(unavailableRecords.map(record => record.provider), ['glm'])
   historyScopeStore.forAccount = originalScope
   await refresh(stubContext)
-  assert.equal(historyScopeError, false)
-  assert.ok(activeHistoryScope, 'history storage can recover on a later refresh')
+  if (process.platform === 'linux') {
+    assert.equal(historyScopeError, true)
+    assert.equal(activeHistoryScope, null)
+  } else {
+    assert.equal(historyScopeError, false)
+    assert.ok(activeHistoryScope, 'history storage can recover on a later refresh')
+  }
   const missingAuth = { ...failingContext, readFile: async () => { throw new Error('missing') } }
   await refresh(missingAuth)
   assert.equal(activeCodexAccount, null)

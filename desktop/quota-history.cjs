@@ -7,8 +7,23 @@ const WEEK_MS = 168 * HOUR_MS
 const HISTORY_MS = 4 * WEEK_MS
 const MAX_INTERVAL_MS = HOUR_MS
 const BIN_MS = HOUR_MS / 4
+// 样本只保留两个固定 ID 和五个数值；256 字节为每条对象及数组槽位的保守预算。
+const SAMPLE_BUDGET_BYTES = 256
+const MAX_RETAINED_SAMPLE_BYTES = 32 * 1024 * 1024
 const MAX_SAMPLES = 2 * 28 * 24 * 60 * 4
+const MAX_RETAINED_SAMPLES = Math.min(MAX_SAMPLES, Math.floor(MAX_RETAINED_SAMPLE_BYTES / SAMPLE_BUDGET_BYTES))
 const MAX_LINE_LENGTH = 1024 * 1024
+const WINDOW_TOLERANCE_MS = 1000
+
+function inSampleWindow(t, resetAt, periodMs) {
+  return Number.isSafeInteger(t) && Number.isFinite(resetAt) && Number.isFinite(periodMs) &&
+    periodMs > 0 && periodMs <= WEEK_MS &&
+    t >= resetAt - periodMs - WINDOW_TOLERANCE_MS && t <= resetAt + WINDOW_TOLERANCE_MS
+}
+
+function limitSamples(samples) {
+  return samples.length > MAX_RETAINED_SAMPLES ? samples.slice(-MAX_RETAINED_SAMPLES) : samples
+}
 
 function samplesFrom(record) {
   if (record?.provider !== 'codex' || !Number.isSafeInteger(record.timestampMs)) return []
@@ -19,13 +34,13 @@ function samplesFrom(record) {
   if (!Number.isSafeInteger(interval) || interval <= 0 || interval > MAX_INTERVAL_MS) return []
   const result = []
   for (const w of windows) {
-    if (!w || !['primary_window', 'secondary_window'].includes(w.id) ||
-        result.some(sample => sample.id === w.id) ||
+    const id = w?.id === 'primary_window' ? 'primary_window'
+      : w?.id === 'secondary_window' ? 'secondary_window' : null
+    if (!id || result.some(sample => sample.id === id) ||
         !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100 ||
-        !Number.isFinite(w.resetAt) || !Number.isFinite(w.periodMs) ||
-        w.periodMs <= 0 || w.periodMs > WEEK_MS) continue
+        !inSampleWindow(record.timestampMs, w.resetAt, w.periodMs)) continue
     result.push({
-      id: w.id, resetAt: w.resetAt, periodMs: w.periodMs, label: w.label,
+      id, resetAt: w.resetAt, periodMs: w.periodMs,
       t: record.timestampMs, x: 100 - w.usedPercent, interval
     })
     if (result.length === 2) break
@@ -47,10 +62,10 @@ async function loadSamples(file, since, until = Date.now(), scope) {
     if (record?.timestampMs < cutoff || record?.timestampMs > until ||
         (scope !== undefined && record?.historyScope !== scope)) return
     for (const sample of samplesFrom(record)) {
-      if (samples.length < MAX_SAMPLES) samples.push(sample)
+      if (samples.length < MAX_RETAINED_SAMPLES) samples.push(sample)
       else {
         samples[next] = sample
-        next = (next + 1) % MAX_SAMPLES
+        next = (next + 1) % MAX_RETAINED_SAMPLES
       }
     }
   }
@@ -135,6 +150,10 @@ function consumptionHours(samples, win) {
   let previous
   for (const sample of samples) {
     if (sample.id !== win.id || sample.periodMs !== win.periodMs) continue
+    if (!inSampleWindow(sample.t, sample.resetAt, sample.periodMs)) {
+      previous = undefined
+      continue
+    }
     const prior = previous
     previous = sample
     if (!prior) continue
@@ -249,7 +268,8 @@ function buildSeries(samples, win, predictRate = false) {
   let previous
   const gaps = []
   const resets = []
-  const points = samples.filter(p => p.id === win.id && p.t >= start && p.t <= end)
+  const points = samples.filter(p => p.id === win.id && p.t >= start && p.t <= end &&
+    inSampleWindow(p.t, p.resetAt, p.periodMs))
     .sort((a, b) => a.t - b.t)
   for (const p of points) {
     const dt = previous ? p.t - previous.t : 0
@@ -281,4 +301,5 @@ function buildSeries(samples, win, predictRate = false) {
     rateProfile: predictRate ? consumptionProfile(samples, win) : null }
 }
 
-module.exports = { samplesFrom, loadSamples, buildSeries, WEEK_MS, HISTORY_MS }
+module.exports = { samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,
+  SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES }
