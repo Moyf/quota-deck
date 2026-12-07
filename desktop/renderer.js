@@ -110,9 +110,11 @@ function historyChart(kind, height, series) {
   section.dataset.height = height
   const caption = el('div', 'chart-caption')
   const latestBalance = series.balance.at(-1)?.at(-1)
-  const recommendation = now => latestBalance && now < series.end && now >= series.start
+  const showRecommendation = !balance && prefs().showRecommended !== false && Boolean(latestBalance)
+  const recommendation = now => showRecommendation && now < series.end && now >= series.start
     ? Math.max(0, latestBalance[1]) * 3600000 / (series.end - now) : null
-  const initialRecommendation = recommendation(Date.now())
+  const now = Date.now()
+  const initialRecommendation = recommendation(now)
   const max = balance ? 100 : runs.reduce((top, run) =>
     run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top),
     Math.max(1, Math.ceil(initialRecommendation || 0)))
@@ -128,7 +130,7 @@ function historyChart(kind, height, series) {
   const py = v => 97 - 94 * (logarithmic ? Math.log1p(Math.max(0, v)) / Math.log1p(max) : v / max)
   svg.append(svgEl('path', 'chart-zero', { d: 'M0 ' + py(0) + ' H1000', 'vector-effect': 'non-scaling-stroke' }))
   const guideHit = svgEl('path', 'chart-guide-hit', { 'vector-effect': 'non-scaling-stroke' })
-  if (!balance && prefs().showRecommended !== false && latestBalance) {
+  if (showRecommendation) {
     const guide = svgEl('path', 'chart-recommended', {
       'vector-effect': 'non-scaling-stroke', role: 'img'
     })
@@ -153,7 +155,7 @@ function historyChart(kind, height, series) {
       guide.dataset.tooltip = '推荐速率 ' + format.formatNumber(rate * 24) + ' % / 天'
       guideHit.dataset.tooltip = guide.dataset.tooltip
     }
-    section.updateRecommendation(Date.now())
+    section.updateRecommendation(now)
   }
   if (balance && prefs().showForecast !== false && latestBalance && Number.isFinite(series.forecastRate)) {
     const forecast = svgEl('path', 'chart-forecast', {
@@ -197,7 +199,7 @@ function historyChart(kind, height, series) {
       forecast.setAttribute('aria-label', forecast.dataset.tooltip)
       guideHit.dataset.tooltip = forecast.dataset.tooltip
     }
-    section.updateForecast(Date.now())
+    section.updateForecast(now)
   }
   const latest = runs.at(-1)?.at(-1)
   if (latest) {
@@ -271,7 +273,7 @@ function historyChart(kind, height, series) {
       plot.append(marker)
     }
   }
-  if (guideHit.hasAttribute('d')) svg.append(guideHit)
+  if (section.updateRecommendation || section.updateForecast) svg.append(guideHit)
   section.append(caption, plot)
   return section
 }

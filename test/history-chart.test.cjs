@@ -105,6 +105,8 @@ test('预测跨过余额下降的断档，余额回升后重新计算', () => {
   assert.equal(buildSeries(samples.slice(0, 24), window).forecastRate, null)
   assert.equal(buildSeries(samples.filter(p => p.t !== 20 * 60 * minute), window).forecastRate, 1)
   assert.equal(buildSeries(samples.map((p, i) => i >= 20 ? { ...p, x: p.x + 30 } : p), window).forecastRate, null)
+  const corrected = [...samples, { ...samples[20], x: 95 }]
+  assert.equal(buildSeries(corrected, window).forecastRate, null)
 })
 test('预测线和推荐线开关独立保存，旧配置默认启用', () => {
   const defaults = normalizePreferences({ balanceChart: 'high' })
