@@ -25,7 +25,7 @@ function createGlmKeyStore(file, safeStorage) {
       }
     },
     async write(key) {
-      if (key && !(await usable(safeStorage)))
+      if ((process.platform === 'linux' || key) && !(await usable(safeStorage)))
         throw new Error('系统加密不可用，请通过 GLM_API_KEY 环境变量配置')
       const temp = `${file}.${randomUUID()}.tmp`
       try {

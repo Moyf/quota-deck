@@ -268,7 +268,7 @@ function buildSeries(samples, win, predictRate = false) {
   let previous
   const gaps = []
   const resets = []
-  const points = samples.filter(p => p.id === win.id && p.t >= start && p.t <= end &&
+  const points = samples.filter(p => p.id === win.id && p.periodMs === win.periodMs && p.t >= start && p.t <= end &&
     inSampleWindow(p.t, p.resetAt, p.periodMs))
     .sort((a, b) => a.t - b.t)
   for (const p of points) {

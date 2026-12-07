@@ -1126,6 +1126,39 @@ async function runSmoke() {
   assert.equal(historyText.includes('fictional-member-'), false)
   assert.equal(historyText.includes(fixtureAccessToken), false)
   assert.equal(historyText.includes(fixtureIdToken()), false)
+  // 官方工作区切换保留旧 ID token，并用新 access token 声明当前工作区和同一成员。
+  const switchedAccount = 'fictional-other-workspace'
+  const switchedAccessToken = 'header.' + Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': {
+      chatgpt_account_id: switchedAccount, chatgpt_user_id: fixtureMember, user_id: 'fictional-auth-user'
+    }
+  })).toString('base64url') + '.signature'
+  const switchedContext = {
+    ...stubContext,
+    readFile: async file => path.basename(file) === 'auth.json'
+      ? JSON.stringify({ tokens: {
+        id_token: fixtureIdToken(), access_token: switchedAccessToken, account_id: switchedAccount
+      } })
+      : stubContext.readFile(file)
+  }
+  const failingSwitchedContext = { ...switchedContext, fetch: failingContext.fetch }
+  await refresh(switchedContext)
+  assert.equal(historyIdentityError, false)
+  assert.equal(activeCodexAccount, JSON.stringify([switchedAccount, fixtureMember]))
+  if (process.platform !== 'linux') assert.notEqual(activeHistoryScope, scopeA)
+  assert.deepEqual(samples.map(sample => sample.x), [72], 'new workspace starts with its own sample')
+  await refresh(failingSwitchedContext)
+  assert.equal(providers.codex.data.windows[0].usedPercent, 28, 'same switched workspace retains stale snapshot')
+  assert.equal(samples.length, 1)
+  await refresh(failingContext)
+  assert.equal(activeHistoryScope, scopeA)
+  assert.equal(providers.codex.data, null, 'other workspace snapshot is not reused')
+  if (process.platform === 'linux') assert.equal(samples.length, 0)
+  else assert.ok(samples.length >= 2, 'original workspace history is restored')
+  await refresh(failingSwitchedContext)
+  assert.equal(providers.codex.data, null, 'original workspace snapshot is not reused')
+  if (process.platform === 'linux') assert.equal(samples.length, 0)
+  else assert.deepEqual(samples.map(sample => sample.x), [72], 'switched workspace history is restored')
   fixtureMember = null
   const beforeMissingIdentity = await fs.readFile(historyFile, 'utf8')
   await refresh(stubContext)
