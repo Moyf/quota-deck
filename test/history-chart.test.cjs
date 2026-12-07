@@ -2,7 +2,11 @@
 
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { samplesFrom, buildSeries } = require('../desktop/quota-history.cjs')
+const fs = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const { samplesFrom, loadSamples, buildSeries, HISTORY_MS } = require('../desktop/quota-history.cjs')
 const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
 const { predictedRates, smoothChartPath } = require('../desktop/quota-format.js')
 
@@ -171,4 +175,110 @@ test('留出后段验证跨日分量，短历史与纯日周期不引入长周�
   assert.deepEqual(fit(28, null), [])
   for (const period of [48, 72, 168])
     assert.deepEqual(fit(28, period).map(t => t.period), [period])
+})
+
+test('真实周窗口重置后仍识别周期，验证段缺测不足时不引入周期', () => {
+  const hour = 3600000
+  const base = Date.UTC(2026, 0, 1)
+  function fit(period, sparseValidation = false) {
+    const samples = []
+    let x = 100
+    for (let n = 0; n <= 28 * 48; n++) {
+      const t = base + n * hour / 2
+      const cycle = Math.floor(n / 336)
+      if (n % 336 === 0) x = 100
+      else {
+        const h = n / 2 - 0.25
+        x -= (0.1 + 0.03 * Math.cos(2 * Math.PI * h / 24) +
+          (period ? 0.06 * Math.sin(2 * Math.PI * h / period) : 0)) / 2
+      }
+      if (sparseValidation && n > 18 * 48 && n % 48 > 4) continue
+      samples.push({ id: 'week', t, x, interval: hour / 2,
+        periodMs: 168 * hour, resetAt: base + (cycle + 1) * 168 * hour })
+    }
+    return buildSeries(samples, samples.at(-1), true).rateProfile.terms.filter(term => term.period > 24)
+  }
+  assert.deepEqual(fit(0), [])
+  for (const period of [48, 72, 168])
+    assert.deepEqual(fit(period).map(term => term.period), [period])
+  assert.deepEqual(fit(48, true), [])
+})
+
+test('10 分钟采样恰好覆盖 24 小时可建模，不足一毫秒时回退', () => {
+  const hour = 3600000
+  const win = { id: 'week', periodMs: 168 * hour, resetAt: 168 * hour }
+  const points = Array.from({ length: 145 }, (_, i) => ({
+    ...win, t: i * 10 * minute, x: 100 - i / 100, interval: 10 * minute
+  }))
+  assert.ok(buildSeries(points, win, true).rateProfile)
+  points.at(-1).t--
+  assert.equal(buildSeries(points, win, true).rateProfile, null)
+})
+
+test('异常历史的未来时间、超长间隔、超大行和其他账号均被跳过', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-history-test-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'history.jsonl')
+  const now = Date.UTC(2026, 11, 8)
+  const window = { id: 'primary_window', periodMs: 168 * 3600000, resetAt: now + 3600000, usedPercent: 10 }
+  const record = (timestampMs, historyScope, sampleIntervalMs = 5 * minute) => ({
+    timestampMs, sampleIntervalMs, historyScope, provider: 'codex', data: { windows: [window] }
+  })
+  const lines = [
+    record(now - HISTORY_MS - 1, 'a'),
+    record(now - minute, 'a', 20 * 365 * 24 * 3600000),
+    record(now + 20 * 365 * 24 * 3600000, 'a'),
+    record(now - minute, 'b'),
+    record(now - minute, undefined),
+    record(now - 2 * minute, 'a')
+  ].map(JSON.stringify)
+  lines.push('x'.repeat(1024 * 1024 + 1), JSON.stringify(record(now, 'a')))
+  await fs.writeFile(file, lines.join('\n') + '\n')
+  const loaded = await loadSamples(file, now - HISTORY_MS, now, 'a')
+  assert.deepEqual(loaded.map(s => s.t), [now - 2 * minute, now])
+  assert.equal(samplesFrom(record(now, 'a', 20 * 365 * 24 * 3600000)).length, 0)
+  assert.equal(samplesFrom({ ...record(now, 'a'), data: { windows: [{ ...window, periodMs: HISTORY_MS }] } }).length, 0)
+  const malformed = [
+    { ...window, t: now, x: 100, interval: 20 * 365 * 24 * 3600000 },
+    { ...window, t: now + 20 * 365 * 24 * 3600000, x: 90, interval: 20 * 365 * 24 * 3600000 }
+  ]
+  assert.equal(buildSeries(malformed, window, true).rateProfile, null)
+})
+
+test('夏令时切换与非整点时区按本地日相位预测并保持积分', () => {
+  const script = `
+    process.env.TZ = process.argv[1]
+    const { buildSeries } = require(${JSON.stringify(require.resolve('../desktop/quota-history.cjs'))})
+    const { predictedRates } = require(${JSON.stringify(require.resolve('../desktop/quota-format.js'))})
+    const H = 3600000, base = Date.parse(process.argv[2]), samples = []
+    let x = 100
+    for (let n = 0; n <= 28 * 48; n++) {
+      const t = base + n * H / 2, cycle = Math.floor(n / 336)
+      if (n % 336 === 0) x = 100
+      else if (new Date(t - H / 4).getHours() === 9) x -= 0.5
+      samples.push({ id: 'week', t, x, interval: H / 2, periodMs: 168 * H,
+        resetAt: base + (cycle + 1) * 168 * H })
+    }
+    const win = samples.at(-1), now = win.t
+    const profile = buildSeries(samples, win, true).rateProfile
+    const points = predictedRates(profile, now, win.resetAt, 100)
+    const firstDay = points.filter(p => p[0] < now + 24 * H)
+    const peak = new Date(firstDay.reduce((a, b) => a[1] > b[1] ? a : b)[0])
+    let area = 0
+    for (let i = 1; i < points.length; i++)
+      area += (points[i-1][1] + points[i][1]) / 2 * (points[i][0] - points[i-1][0]) / H
+    console.log(JSON.stringify({ hour: peak.getHours(), minute: peak.getMinutes(), area }))
+  `
+  for (const [zone, start] of [
+    ['America/New_York', '2026-10-05T12:00:00Z'],
+    ['America/New_York', '2026-02-09T12:00:00Z'],
+    ['Asia/Kathmandu', '2026-10-05T00:00:00Z']
+  ]) {
+    const child = spawnSync(process.execPath, ['-e', script, zone, start], { encoding: 'utf8' })
+    assert.equal(child.status, 0, child.stderr)
+    const result = JSON.parse(child.stdout)
+    assert.equal(result.hour, 9, `${zone} ${start}`)
+    assert.ok(Math.abs(result.minute - 30) <= 15, `${zone} ${start}`)
+    assert.ok(Math.abs(result.area - 100) < 1e-9)
+  }
 })

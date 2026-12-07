@@ -1,0 +1,18 @@
+'use strict'
+
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+
+test('桌面构建包含历史账号隔离模块', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-package-test-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const script = path.join(__dirname, '..', 'scripts', 'build-desktop.mjs')
+  const result = spawnSync(process.execPath, [script, `--output=${dir}`], { encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  const staged = path.join(dir, 'app', 'desktop', 'history-scope.cjs')
+  assert.equal(typeof require(staged).createHistoryScopeStore, 'function')
+})

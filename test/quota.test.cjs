@@ -353,6 +353,28 @@ test('fetchQuota Codex 请求带完整浏览器头', async () => {
   assert.equal(headers.Referer, 'https://chatgpt.com/')
 })
 
+test('账号回调仅在主进程使用，不进入额度结果；认证缺失时通知清空', async () => {
+  const observed = []
+  const identity = 'fictional-account-for-history'
+  const token = 'fictional-token-for-test'
+  const ctx = stubContext({
+    readFile: async () => JSON.stringify({ tokens: { access_token: token, account_id: identity } }),
+    onCodexAccount: async account => observed.push(account),
+    fetch: async () => ({ ok: true, json: async () => CODEX_SAMPLE })
+  })
+  const result = await fetchCodexQuota(ctx)
+  assert.deepEqual(observed, [identity])
+  assert.equal(JSON.stringify(result).includes(identity), false)
+  assert.equal(JSON.stringify(result).includes(token), false)
+  await assert.rejects(fetchCodexQuota({ ...ctx, readFile: async () => { throw new Error('missing') } }))
+  assert.deepEqual(observed, [identity, null])
+  const failed = await fetchQuota({
+    ...ctx, onCodexAccount: async () => { throw new Error(identity) }
+  })
+  assert.equal(failed.codex.error, '无法安全隔离 Codex 历史')
+  assert.equal(JSON.stringify(failed).includes(identity), false)
+})
+
 test('Codex 重置券到期明细独立降级，只在有券时查询', async () => {
   const urls = []
   let count = 2
