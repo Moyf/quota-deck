@@ -8,7 +8,7 @@ const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
-const { loadSamples, samplesFrom, buildSeries, WEEK_MS } = require('./quota-history.cjs')
+const { loadSamples, samplesFrom, buildSeries, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
@@ -93,7 +93,7 @@ function state() {
   if (preferences.balanceChart !== 'off' || preferences.rateChart !== 'off') {
     const lastTime = samples.at(-1)?.t
     const windows = providers.codex?.data?.windows || samples.filter((sample) => sample.t === lastTime)
-    charts = windows.map((win) => buildSeries(samples, win))
+    charts = windows.map((win) => buildSeries(samples, win, preferences.predictRate && preferences.showRecommended && preferences.rateChart !== 'off'))
   }
   return {
     charts,
@@ -185,8 +185,12 @@ function setPreferences(update) {
 
 // skipTaskbar 只删除一次任务栏按钮；explorer 重启后任务栏会重新登记可见窗口，
 // 定期重申，让托盘成为唯一入口。
-function keepOffTaskbar() {
-  if (win && !win.isDestroyed()) win.setSkipTaskbar(true)
+function maintainWindowFlags() {
+  if (!win || win.isDestroyed()) return
+  win.setSkipTaskbar(true)
+  // Windows 可能在菜单设置仍开启时清除窗口的原生置顶标志。
+  if (process.platform === 'win32' && alwaysOnTop && win.isVisible() && !win.isAlwaysOnTop())
+    win.setAlwaysOnTop(true)
 }
 
 function show() {
@@ -233,7 +237,7 @@ async function refresh(context) {
       }
       fetchedAt = now
       if (records.length) {
-        samples = samples.filter((sample) => sample.t >= now - WEEK_MS)
+        samples = samples.filter((sample) => sample.t >= now - HISTORY_MS)
         for (const record of records) samples.push(...samplesFrom(record))
         const lines = records.map((record) => JSON.stringify(record)).join('\n') + '\n'
         historySaving = fs.appendFile(historyFile, lines, { mode: 0o600, flush: true })
@@ -362,6 +366,12 @@ function menu() {
           click: () => setPreferences({ [lineKey]: !preferences[lineKey] })
         },
         ...(key === 'rateChart' ? [{
+          label: '预测速率线',
+          type: 'checkbox',
+          enabled: preferences.showRecommended,
+          checked: preferences.predictRate,
+          click: () => setPreferences({ predictRate: !preferences.predictRate })
+        }, {
           label: '对数坐标',
           type: 'checkbox',
           checked: preferences.rateLogScale,
@@ -1016,7 +1026,7 @@ async function start() {
   }
   if (!demo) {
     try {
-      samples = await loadSamples(historyFile, Date.now() - WEEK_MS)
+      samples = await loadSamples(historyFile, Date.now() - HISTORY_MS)
     } catch (error) {
       historyReadError = error.code !== 'ENOENT'
     }
@@ -1058,8 +1068,8 @@ async function start() {
   // skipTaskbar 只把任务栏按钮删除一次，不是窗口的持久属性。explorer 重启后，
   // 新任务栏会重新登记所有可见窗口（托盘图标由 Chromium 自行恢复），所以定期重申，
   // 让托盘始终是唯一入口。
-  win.on('show', keepOffTaskbar)
-  setInterval(keepOffTaskbar, TASKBAR_REASSERT_MS).unref()
+  win.on('show', maintainWindowFlags)
+  setInterval(maintainWindowFlags, TASKBAR_REASSERT_MS).unref()
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event) => event.preventDefault())
   // 渲染进程的警告／错误与崩溃原因进主进程日志，便于真实模式排障。

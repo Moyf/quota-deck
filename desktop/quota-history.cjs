@@ -2,6 +2,7 @@
 
 const fs = require('node:fs')
 const { createInterface } = require('node:readline')
+const { rateAtHour } = require('./quota-format.js')
 const HOUR_MS = 3600000
 const WEEK_MS = 168 * HOUR_MS
 
@@ -93,7 +94,117 @@ function forecastRate(run) {
   const beginning = x0 + (x1 - x0) * (from - t0) / (t1 - t0)
   return Math.max(0, (beginning - lastBalance) / 24)
 }
-function buildSeries(samples, win) {
+// 保留绝对小时，先拟合日内变化，再从残差中寻找跨日周期。
+function consumptionHours(samples, win) {
+  const bins = new Map()
+  let previous
+  for (const sample of samples) {
+    if (sample.id !== win.id || sample.periodMs !== win.periodMs) continue
+    const prior = previous
+    previous = sample
+    if (!prior) continue
+    const dt = sample.t - prior.t
+    if (dt <= 0 || dt > sample.interval * 1.5 || sample.x > prior.x ||
+        Math.abs(sample.resetAt - prior.resetAt) > 1000) continue
+    for (let t = prior.t; t < sample.t;) {
+      const h = Math.floor(t / HOUR_MS)
+      const end = Math.min(sample.t, (h + 1) * HOUR_MS)
+      const bin = bins.get(h) || { h: h + 0.5, hours: 0, used: 0 }
+      bin.hours += (end - t) / HOUR_MS
+      bin.used += (prior.x - sample.x) * (end - t) / dt
+      bins.set(h, bin)
+      t = end
+    }
+  }
+  return [...bins.values()]
+}
+
+function dailyFit(bins) {
+  const hours = Array(24).fill(0)
+  const used = Array(24).fill(0)
+  for (const bin of bins) {
+    const slot = Math.floor(bin.h) % 24
+    hours[slot] += bin.hours
+    used[slot] += bin.used
+  }
+  const coverage = hours.reduce((a, b) => a + b, 0)
+  if (coverage < 24) return null
+  const mean = used.reduce((a, b) => a + b, 0) / coverage
+  if (!mean) return null
+  const rates = used.map((v, h) => hours[h] ? v / hours[h] : mean)
+  const terms = []
+  for (let k = 1; k <= 3; k++) {
+    let cos = 0
+    let sin = 0
+    for (let h = 0; h < 24; h++) {
+      const phase = 2 * Math.PI * k * (h + 0.5) / 24
+      cos += rates[h] * Math.cos(phase)
+      sin += rates[h] * Math.sin(phase)
+    }
+    const weight = (1 - k / 4) / 12
+    terms.push({ period: 24 / k, cos: cos * weight, sin: sin * weight })
+  }
+  return { base: rates.reduce((a, b) => a + b, 0) / 24, terms }
+}
+
+function residuals(bins, profile) {
+  return bins.map(({ h, hours, used }) => ({
+    h, hours, residual: used / hours - rateAtHour(profile, h)
+  }))
+}
+
+// 对不等覆盖率的小时做加权正弦、余弦最小二乘。
+function fitPeriod(rows, period) {
+  let cc = 0, ss = 0, cs = 0, yc = 0, ys = 0
+  for (const { h, hours, residual } of rows) {
+    const angle = 2 * Math.PI * (h % period) / period
+    const c = Math.cos(angle), s = Math.sin(angle)
+    cc += hours * c * c
+    ss += hours * s * s
+    cs += hours * c * s
+    yc += hours * residual * c
+    ys += hours * residual * s
+  }
+  const det = cc * ss - cs * cs
+  if (det <= 1e-9) return null
+  return { period, cos: (ss * yc - cs * ys) / det, sin: (cc * ys - cs * yc) / det }
+}
+
+function consumptionProfile(samples, win) {
+  const bins = consumptionHours(samples, win)
+  const profile = dailyFit(bins)
+  if (!profile) return null
+  const start = bins[0].h
+  const split = start + (bins.at(-1).h + 1 - start) * 2 / 3
+  const training = bins.filter(b => b.h < split)
+  const baseline = dailyFit(training)
+  if (!baseline) return profile
+  const train = residuals(training, baseline)
+  const valid = residuals(bins.filter(b => b.h >= split), baseline)
+  const trainHours = train.reduce((sum, b) => sum + b.hours, 0)
+  const validHours = valid.reduce((sum, b) => sum + b.hours, 0)
+  const baselineError = valid.reduce((sum, b) => sum + b.hours * b.residual ** 2, 0)
+  let bestError = baselineError * 0.9
+  let bestPeriod
+  for (let period = 30; period <= 168 && period * 2 <= trainHours && period <= validHours; period += 6) {
+    const term = fitPeriod(train, period)
+    if (!term) continue
+    const candidate = { base: 0, terms: [term] }
+    const error = valid.reduce((sum, b) =>
+      sum + b.hours * (b.residual - rateAtHour(candidate, b.h)) ** 2, 0)
+    if (error < bestError) {
+      bestError = error
+      bestPeriod = period
+    }
+  }
+  if (bestPeriod) {
+    const term = fitPeriod(residuals(bins, profile), bestPeriod)
+    if (term) profile.terms.push(term)
+  }
+  return profile
+}
+
+function buildSeries(samples, win, predictRate = false) {
   const end = win.resetAt
   const start = end - win.periodMs
   const balance = []
@@ -128,7 +239,8 @@ function buildSeries(samples, win) {
     if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
   }
-  return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun) }
+  return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
+    rateProfile: predictRate ? consumptionProfile(samples, win) : null }
 }
 
-module.exports = { samplesFrom, loadSamples, buildSeries, WEEK_MS }
+module.exports = { samplesFrom, loadSamples, buildSeries, WEEK_MS, HISTORY_MS: 4 * WEEK_MS }

@@ -52,6 +52,7 @@ function normalizePreferences(value) {
     showForecast: true,
     showRecommended: true,
     rateLogScale: false,
+    predictRate: false,
     cardOpacity: 'medium',
     visible: [...PROVIDER_IDS],
     collapsed: { glm: false, codex: false },
@@ -65,7 +66,7 @@ function normalizePreferences(value) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate']) {
     if (typeof value[key] === 'boolean') preferences[key] = value[key]
   }
   if (typeof value.showMcp === 'boolean') preferences.showMcp = value.showMcp
@@ -94,7 +95,7 @@ function applyPreferencesPatch(preferences, update) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate']) {
     if (typeof update[key] === 'boolean') next[key] = update[key]
   }
   if (typeof update.showMcp === 'boolean') next.showMcp = update.showMcp

@@ -100,7 +100,7 @@ function providerSummary(provider) {
 
 // 所有 API 派生文本（level、planType、error）都经 textContent 写入，
 // 不使用 innerHTML，来源数据无法注入标记。
-function historyChart(kind, height, series) {
+function historyChart(kind, height, series, renderTime = Date.now()) {
   const balance = kind === 'balance'
   const label = balance ? '余额' : '消耗'
   const unit = balance ? '%' : ' % / h'
@@ -113,11 +113,17 @@ function historyChart(kind, height, series) {
   const showRecommendation = !balance && prefs().showRecommended !== false && Boolean(latestBalance)
   const recommendation = now => showRecommendation && now < series.end && now >= series.start
     ? Math.max(0, latestBalance[1]) * 3600000 / (series.end - now) : null
-  const now = Date.now()
-  const initialRecommendation = recommendation(now)
+  const predict = showRecommendation && prefs().predictRate
+  const guidePoints = now => {
+    const rate = recommendation(now)
+    if (rate == null) return []
+    return predict ? format.predictedRates(series.rateProfile, now, series.end, latestBalance[1])
+      : [[now, rate], [series.end, rate]]
+  }
+  const initialGuide = guidePoints(renderTime)
   const max = balance ? 100 : runs.reduce((top, run) =>
     run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top),
-    Math.max(1, Math.ceil(initialRecommendation || 0)))
+    initialGuide.reduce((top, point) => Math.max(top, Math.ceil(point[1])), 1))
   const scale = `0–${max}${unit}`
   const value = el('span', 'chart-value', scale)
   caption.append(el('span', '', label), value)
@@ -135,27 +141,43 @@ function historyChart(kind, height, series) {
       'vector-effect': 'non-scaling-stroke', role: 'img'
     })
     svg.append(guide)
+    let displayedPoints = initialGuide
+    if (predict) guideHit.addEventListener('pointermove', event => {
+      if (displayedPoints.length < 2) return
+      const box = svg.getBoundingClientRect()
+      const t = series.start + (event.clientX - box.left) / box.width * (series.end - series.start)
+      const first = displayedPoints[0][0]
+      const last = displayedPoints.at(-1)[0]
+      const index = Math.max(0, Math.min(1, (t - first) / (last - first))) * (displayedPoints.length - 1)
+      const i = Math.min(Math.floor(index), displayedPoints.length - 2)
+      const rate = displayedPoints[i][1] + (displayedPoints[i + 1][1] - displayedPoints[i][1]) * (index - i)
+      guideHit.dataset.tooltip = '预测速率 ' + format.formatNumber(rate * 24) + ' % / 天' +
+        (series.rateProfile ? '' : '（均摊）')
+      if (tooltipTarget === guideHit) tooltip.textContent = guideHit.dataset.tooltip
+    })
     section.updateRecommendation = now => {
-      const rate = recommendation(now)
-      if (rate === null) {
+      const points = now === renderTime ? initialGuide : guidePoints(now)
+      displayedPoints = points
+      if (!points.length) {
         guide.setAttribute('display', 'none')
         guideHit.setAttribute('display', 'none')
         return
       }
-      if (rate > max) {
-        section.replaceWith(historyChart(kind, height, series))
+      if (points.some(point => point[1] > max)) {
+        section.replaceWith(historyChart(kind, height, series, now))
         return
       }
-      const y = py(rate)
       guide.removeAttribute('display')
-      guide.setAttribute('d', 'M' + px(now) + ' ' + y + ' H1000')
+      guide.setAttribute('d', points.map(([t, v], i) => (i ? 'L' : 'M') + px(t) + ' ' + py(v)).join(' '))
       guideHit.removeAttribute('display')
       guideHit.setAttribute('d', guide.getAttribute('d'))
-      guide.setAttribute('aria-label', '推荐速率 ' + format.formatNumber(rate * 24) + ' % / 天')
-      guide.dataset.tooltip = '推荐速率 ' + format.formatNumber(rate * 24) + ' % / 天'
+      guide.dataset.tooltip = predict
+        ? (series.rateProfile ? '预测速率线 · 按历史消耗周期分配剩余额度' : '预测速率线 · 有效历史不足或无消耗，按剩余时间均摊')
+        : '推荐速率 ' + format.formatNumber(points[0][1] * 24) + ' % / 天'
+      guide.setAttribute('aria-label', guide.dataset.tooltip)
       guideHit.dataset.tooltip = guide.dataset.tooltip
     }
-    section.updateRecommendation(now)
+    section.updateRecommendation(renderTime)
   }
   if (balance && prefs().showForecast !== false && latestBalance && Number.isFinite(series.forecastRate)) {
     const forecast = svgEl('path', 'chart-forecast', {
@@ -176,20 +198,19 @@ function historyChart(kind, height, series) {
         return
       }
       const rate = series.forecastRate
-      const endTime = rate > 0
-        ? Math.min(series.end, now + latestBalance[1] / rate * 3600000)
-        : series.end
-      const endBalance = Math.max(0, latestBalance[1] - rate * (endTime - now) / 3600000)
+      const depletionTime = rate > 0 ? now + latestBalance[1] / rate * 3600000 : null
+      const reachesZero = depletionTime !== null && depletionTime <= series.end
+      const endTime = reachesZero ? depletionTime : series.end
+      const endBalance = reachesZero ? 0 : Math.max(0, latestBalance[1] - rate * (endTime - now) / 3600000)
       forecast.removeAttribute('display')
       forecast.setAttribute('d', 'M' + px(now) + ' ' + py(latestBalance[1]) +
         ' L' + px(endTime) + ' ' + py(endBalance))
       guideHit.removeAttribute('display')
       guideHit.setAttribute('d', forecast.getAttribute('d'))
-      const depletionTime = rate > 0 ? now + latestBalance[1] / rate * 3600000 : null
-      forecast.dataset.tooltip = depletionTime !== null && depletionTime <= series.end
+      forecast.dataset.tooltip = reachesZero
         ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽（根据 24 小时用量估计）'
         : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%（根据 24 小时用量估计）'
-      diamond.hidden = !(rate > 0 && endBalance <= 0)
+      diamond.hidden = !reachesZero
       if (!diamond.hidden) {
         diamond.style.left = (px(endTime) / 10) + '%'
         diamond.style.top = py(0) + '%'
@@ -199,7 +220,7 @@ function historyChart(kind, height, series) {
       forecast.setAttribute('aria-label', forecast.dataset.tooltip)
       guideHit.dataset.tooltip = forecast.dataset.tooltip
     }
-    section.updateForecast(now)
+    section.updateForecast(renderTime)
   }
   const latest = runs.at(-1)?.at(-1)
   if (latest) {

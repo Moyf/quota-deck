@@ -159,11 +159,39 @@
     return commands.join(' ')
   }
 
+  function rateAtHour(profile, hour) {
+    let value = profile.base
+    for (const { period, cos, sin } of profile.terms) {
+      const angle = 2 * Math.PI * (hour % period) / period
+      value += cos * Math.cos(angle) + sin * Math.sin(angle)
+    }
+    return value
+  }
+  // 曲线按折线绘制，用同一组端点的梯形积分精确分配剩余额度。
+  function predictedRates(profile, now, end, remaining) {
+    if (!(end > now) || !Number.isFinite(remaining) || remaining < 0) return []
+    const flat = remaining * 3600000 / (end - now)
+    if (!profile || !remaining) return [[now, flat], [end, flat]]
+    const segments = Math.ceil((end - now) / 900000)
+    const points = []
+    let integral = 0
+    for (let i = 0; i <= segments; i++) {
+      const t = now + (end - now) * i / segments
+      const v = Math.max(0, rateAtHour(profile, t / HOUR_MS))
+      if (i) integral += (points[i - 1][1] + v) / 2 * (t - points[i - 1][0]) / 3600000
+      points.push([t, v])
+    }
+    if (!integral) return [[now, flat], [end, flat]]
+    return points.map(([t, v]) => [t, v * remaining / integral])
+  }
+
   function isGlmKeyError(error) {
     return /请在右键菜单配置 API Key|GLM API Key|认证失败/.test(error || '')
   }
 
   return {
+    rateAtHour,
+    predictedRates,
     smoothChartPath,
     isGlmKeyError,
     levelForUsed,
