@@ -355,24 +355,64 @@ test('fetchQuota Codex 请求带完整浏览器头', async () => {
 
 test('账号回调仅在主进程使用，不进入额度结果；认证缺失时通知清空', async () => {
   const observed = []
-  const identity = 'fictional-account-for-history'
+  const workspace = 'fictional-workspace-for-history'
+  const member = 'fictional-member-for-history'
+  const identity = { workspaceId: workspace, userId: member }
   const token = 'fictional-token-for-test'
+  const idToken = 'header.' + Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': { chatgpt_account_id: workspace, chatgpt_user_id: member }
+  })).toString('base64url') + '.signature'
   const ctx = stubContext({
-    readFile: async () => JSON.stringify({ tokens: { access_token: token, account_id: identity } }),
+    readFile: async () => JSON.stringify({ tokens: { access_token: token, account_id: workspace, id_token: idToken } }),
     onCodexAccount: async account => observed.push(account),
     fetch: async () => ({ ok: true, json: async () => CODEX_SAMPLE })
   })
   const result = await fetchCodexQuota(ctx)
   assert.deepEqual(observed, [identity])
-  assert.equal(JSON.stringify(result).includes(identity), false)
+  assert.equal(JSON.stringify(result).includes(workspace), false)
+  assert.equal(JSON.stringify(result).includes(member), false)
   assert.equal(JSON.stringify(result).includes(token), false)
   await assert.rejects(fetchCodexQuota({ ...ctx, readFile: async () => { throw new Error('missing') } }))
   assert.deepEqual(observed, [identity, null])
   const failed = await fetchQuota({
-    ...ctx, onCodexAccount: async () => { throw new Error(identity) }
+    ...ctx, onCodexAccount: async () => { throw new Error(member) }
   })
   assert.equal(failed.codex.error, '无法安全隔离 Codex 历史')
-  assert.equal(JSON.stringify(failed).includes(identity), false)
+  assert.equal(JSON.stringify(failed).includes(member), false)
+})
+
+test('成员及工作区缺失、冲突或令牌损坏时不绑定历史，令牌轮换不更换成员', async () => {
+  const workspace = 'fictional-shared-workspace'
+  const member = 'fictional-member-a'
+  const jwt = (auth, nonce = 0) => 'header.' + Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': auth, nonce
+  })).toString('base64url') + '.signature'
+  const valid = { chatgpt_account_id: workspace, chatgpt_user_id: member }
+  async function identity(idToken, accessToken = 'opaque-fixture') {
+    let seen = 'not-called'
+    await fetchCodexQuota(stubContext({
+      readFile: async () => JSON.stringify({
+        tokens: { id_token: idToken, access_token: accessToken, account_id: workspace }
+      }),
+      onCodexAccount: async value => { seen = value },
+      fetch: async () => ({ ok: true, json: async () => CODEX_SAMPLE })
+    }))
+    return seen
+  }
+  const expected = { workspaceId: workspace, userId: member }
+  assert.deepEqual(await identity(jwt(valid, 1)), expected)
+  assert.deepEqual(await identity(jwt(valid, 2)), expected)
+  assert.deepEqual(await identity(jwt(valid, 1), jwt(valid, 11)), expected)
+  assert.deepEqual(await identity(jwt(valid, 2), jwt(valid, 12)), expected)
+  assert.deepEqual(await identity(jwt({ chatgpt_account_id: workspace, user_id: member })), expected)
+  for (const malformed of [
+    '', 'broken.token.signature', jwt({ chatgpt_account_id: workspace }),
+    jwt({ chatgpt_user_id: member }), jwt({ ...valid, chatgpt_account_id: 'different-workspace' }),
+    jwt({ ...valid, user_id: 'different-member' }), jwt({ ...valid, chatgpt_user_id: '  ' })
+  ]) assert.equal(await identity(malformed), null)
+  assert.equal(await identity(jwt(valid), jwt({ ...valid, chatgpt_user_id: 'different-member' })), null)
+  assert.equal(await identity(jwt(valid), jwt({ ...valid, chatgpt_account_id: 'different-workspace' })), null)
+  assert.equal(await identity(jwt(valid), 'bad.!payload.signature'), null)
 })
 
 test('Codex 重置券到期明细独立降级，只在有券时查询', async () => {

@@ -6,7 +6,8 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
-const { samplesFrom, loadSamples, buildSeries, HISTORY_MS } = require('../desktop/quota-history.cjs')
+const { samplesFrom, loadSamples, buildSeries, limitSamples, HISTORY_MS,
+  SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES } = require('../desktop/quota-history.cjs')
 const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
 const { predictedRates, smoothChartPath } = require('../desktop/quota-format.js')
 
@@ -160,16 +161,17 @@ test('傅里叶曲线学习每日高峰，按非整日剩余时间分配额度',
 
 test('留出后段验证跨日分量，短历史与纯日周期不引入长周期', () => {
   const hour = 3600000
-  const win = { id: 'week', periodMs: 168 * hour, resetAt: 672 * hour }
   function fit(days, period) {
     let x = 100
     const samples = Array.from({ length: days * 24 + 1 }, (_, h) => {
       const daily = 0.03 * Math.cos(2 * Math.PI * (h - 0.5) / 24)
       const slow = period ? 0.06 * Math.sin(2 * Math.PI * (h - 0.5) / period) : 0
-      if (h) x -= 0.1 + daily + slow
-      return { ...win, t: h * hour, x, interval: hour }
+      if (h % 168 === 0) x = 100
+      else x -= 0.1 + daily + slow
+      return { id: 'week', periodMs: 168 * hour, resetAt: (Math.floor(h / 168) + 1) * 168 * hour,
+        t: h * hour, x, interval: hour }
     })
-    return buildSeries(samples, win, true).rateProfile.terms.filter(t => t.period > 24)
+    return buildSeries(samples, samples.at(-1), true).rateProfile.terms.filter(t => t.period > 24)
   }
   assert.deepEqual(fit(2, 48), [])
   assert.deepEqual(fit(28, null), [])
@@ -243,6 +245,111 @@ test('异常历史的未来时间、超长间隔、超大行和其他账号均�
     { ...window, t: now + 20 * 365 * 24 * 3600000, x: 90, interval: 20 * 365 * 24 * 3600000 }
   ]
   assert.equal(buildSeries(malformed, window, true).rateProfile, null)
+})
+
+test('采样须属于自身窗口，重置前后一秒的容差有明确边界', () => {
+  const hour = 3600000, end = 8 * 24 * hour, period = 168 * hour
+  const record = t => ({
+    provider: 'codex', timestampMs: t,
+    data: { windows: [{ id: 'secondary_window', usedPercent: 10, resetAt: end, periodMs: period }] }
+  })
+  for (const t of [end - period - 1000, end - period, end, end + 1000])
+    assert.equal(samplesFrom(record(t)).length, 1)
+  for (const t of [end - period - 1001, end + 1001])
+    assert.equal(samplesFrom(record(t)).length, 0)
+
+  const stale = Array.from({ length: 145 }, (_, i) => ({
+    id: 'secondary_window', resetAt: end, periodMs: period,
+    t: end + 8 * 24 * hour + i * 10 * minute, x: 100 - i / 100, interval: 10 * minute
+  }))
+  const current = { id: 'secondary_window', periodMs: period, resetAt: stale.at(-1).t + hour }
+  assert.equal(buildSeries(stale, current, true).rateProfile, null)
+})
+
+test('巨大字段不会被保留，样本总预算独立于数量上限', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-history-budget-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'history.jsonl')
+  const now = Date.now(), hour = 3600000
+  const label = 'L'.repeat(256 * 1024)
+  const record = i => ({
+    timestampMs: now - (127 - i) * minute, provider: 'codex', historyScope: 'v2:fixture',
+    data: { windows: [{ id: 'primary_window', label: label + i, usedPercent: 20,
+      resetAt: now + hour, periodMs: 168 * hour }] }
+  })
+  const handle = await fs.open(file, 'w')
+  try {
+    for (let i = 0; i < 128; i++) await handle.writeFile(JSON.stringify(record(i)) + '\n')
+  } finally {
+    await handle.close()
+  }
+  const script = `
+    const { loadSamples, HISTORY_MS } = require(${JSON.stringify(require.resolve('../desktop/quota-history.cjs'))})
+    ;(async () => {
+      global.gc()
+      const before = process.memoryUsage().heapUsed
+      const samples = await loadSamples(process.argv[1], Number(process.argv[2]) - HISTORY_MS, Number(process.argv[2]), 'v2:fixture')
+      global.gc()
+      console.log(JSON.stringify({ count: samples.length, heap: process.memoryUsage().heapUsed - before,
+        fields: Object.keys(samples[0]), sample: JSON.stringify(samples[0]) }))
+    })().catch(error => { console.error(error); process.exitCode = 1 })
+  `
+  const child = spawnSync(process.execPath, ['--expose-gc', '-e', script, file, String(now)], { encoding: 'utf8' })
+  assert.equal(child.status, 0, child.stderr)
+  const result = JSON.parse(child.stdout)
+  assert.equal(result.count, 128)
+  assert.deepEqual(result.fields, ['id', 'resetAt', 'periodMs', 't', 'x', 'interval'])
+  assert.ok(result.sample.length < 256)
+  assert.ok(result.heap < 8 * 1024 * 1024, `retained heap ${result.heap}`)
+  assert.ok(MAX_RETAINED_SAMPLES < MAX_SAMPLES)
+  assert.ok(MAX_RETAINED_SAMPLES * SAMPLE_BUDGET_BYTES <= MAX_RETAINED_SAMPLE_BYTES)
+  const items = Array.from({ length: MAX_RETAINED_SAMPLES + 2 }, (_, i) => i)
+  const limited = limitSamples(items)
+  assert.equal(limited.length, MAX_RETAINED_SAMPLES)
+  assert.equal(limited[0], 2)
+})
+
+test('读取历史按总字节预算逐出最早采样', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-history-cap-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'history.jsonl')
+  const now = Date.now(), count = MAX_RETAINED_SAMPLES / 2 + 1, hour = 3600000
+  const handle = await fs.open(file, 'w')
+  try {
+    let lines = []
+    for (let i = 0; i < count; i++) {
+      lines.push(JSON.stringify({ timestampMs: now - count + i, provider: 'codex', historyScope: 'v2:fixture',
+        data: { windows: ['primary_window', 'secondary_window'].map(id => ({
+          id, usedPercent: 20, resetAt: now + hour, periodMs: 168 * hour
+        })) } }))
+      if (lines.length === 1000) {
+        await handle.writeFile(lines.join('\n') + '\n')
+        lines = []
+      }
+    }
+    if (lines.length) await handle.writeFile(lines.join('\n') + '\n')
+  } finally {
+    await handle.close()
+  }
+  const loaded = await loadSamples(file, now - HISTORY_MS, now, 'v2:fixture')
+  assert.equal(loaded.length, MAX_RETAINED_SAMPLES)
+  assert.equal(loaded[0].t, now - count + 1)
+  assert.equal(loaded.at(-1).t, now - 1)
+  const script = `
+    const { loadSamples, HISTORY_MS } = require(${JSON.stringify(require.resolve('../desktop/quota-history.cjs'))})
+    ;(async () => {
+      global.gc()
+      const before = process.memoryUsage().heapUsed
+      const samples = await loadSamples(process.argv[1], Number(process.argv[2]) - HISTORY_MS, Number(process.argv[2]), 'v2:fixture')
+      global.gc()
+      console.log(JSON.stringify({ count: samples.length, heap: process.memoryUsage().heapUsed - before }))
+    })().catch(error => { console.error(error); process.exitCode = 1 })
+  `
+  const child = spawnSync(process.execPath, ['--expose-gc', '-e', script, file, String(now)], { encoding: 'utf8' })
+  assert.equal(child.status, 0, child.stderr)
+  const measured = JSON.parse(child.stdout)
+  assert.equal(measured.count, MAX_RETAINED_SAMPLES)
+  assert.ok(measured.heap < MAX_RETAINED_SAMPLE_BYTES, `retained heap ${measured.heap}`)
 })
 
 test('夏令时切换与非整点时区按本地日相位预测并保持积分', () => {

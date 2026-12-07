@@ -76,6 +76,53 @@ async function loadGlmKey(ctx) {
   throw new Error('请在右键菜单配置 API Key')
 }
 
+const CODEX_AUTH_CLAIM = 'https://api.openai.com/auth'
+
+// 与 Codex 本地认证记录使用的身份声明一致；这些声明仅用于本机数据隔离，
+// 并非 JWT 签名验证或访问控制。
+function jwtClaims(token) {
+  if (typeof token !== 'string' || token.length > 65536) return null
+  const parts = token.split('.')
+  if (parts.length !== 3 || parts.some(part => !/^[A-Za-z0-9_-]+$/.test(part))) return null
+  try {
+    const payload = Buffer.from(parts[1], 'base64url')
+    if (payload.toString('base64url') !== parts[1]) return null
+    const claims = JSON.parse(payload.toString('utf8'))
+    return claims && typeof claims === 'object' && !Array.isArray(claims) ? claims : null
+  } catch {
+    return null
+  }
+}
+
+function validIdentityPart(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 &&
+    value.trim() === value && !/[\s\u0000-\u001f\u007f]/u.test(value)
+}
+
+function codexHistoryIdentity(tokens, accountId) {
+  const claims = jwtClaims(tokens?.id_token)
+  const auth = claims?.[CODEX_AUTH_CLAIM]
+  if (!auth || typeof auth !== 'object' || Array.isArray(auth)) return null
+  const user = auth.chatgpt_user_id ?? auth.user_id
+  if (!validIdentityPart(accountId) || !validIdentityPart(user) ||
+      auth.chatgpt_account_id !== accountId ||
+      (auth.chatgpt_user_id != null && auth.user_id != null && auth.chatgpt_user_id !== auth.user_id))
+    return null
+  // 若 access token 也有身份声明，冲突时不得把它与 ID token 归为同一成员。
+  const accessClaims = jwtClaims(tokens?.access_token)
+  if (typeof tokens?.access_token === 'string' && tokens.access_token.split('.').length === 3 && !accessClaims)
+    return null
+  if (accessClaims && Object.hasOwn(accessClaims, CODEX_AUTH_CLAIM)) {
+    const accessAuth = accessClaims[CODEX_AUTH_CLAIM]
+    if (!accessAuth || typeof accessAuth !== 'object' || Array.isArray(accessAuth)) return null
+    for (const value of [accessAuth.chatgpt_user_id, accessAuth.user_id]) {
+      if (value != null && value !== user) return null
+    }
+    if (accessAuth.chatgpt_account_id != null && accessAuth.chatgpt_account_id !== accountId) return null
+  }
+  return { workspaceId: accountId, userId: user }
+}
+
 async function loadCodexAuth(ctx) {
   let tokens
   try {
@@ -86,7 +133,7 @@ async function loadCodexAuth(ctx) {
   const accessToken = typeof tokens?.access_token === 'string' ? tokens.access_token.trim() : ''
   const accountId = typeof tokens?.account_id === 'string' ? tokens.account_id.trim() : ''
   if (!accessToken || !accountId) throw new Error('Codex 认证信息不完整，请重新登录')
-  return { accessToken, accountId }
+  return { accessToken, accountId, historyIdentity: codexHistoryIdentity(tokens, accountId) }
 }
 
 // --- 抓取与解析 -------------------------------------------------------------
@@ -216,8 +263,8 @@ async function fetchCodexQuota(ctx) {
     await notifyCodexAccount(ctx, null)
     throw error
   }
-  const { accessToken, accountId } = auth
-  await notifyCodexAccount(ctx, accountId)
+  const { accessToken, accountId, historyIdentity } = auth
+  await notifyCodexAccount(ctx, historyIdentity)
   const headers = {
     Authorization: `Bearer ${accessToken}`,
     'ChatGPT-Account-Id': accountId,
