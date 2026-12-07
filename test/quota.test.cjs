@@ -528,6 +528,7 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     showForecast: true,
     showRecommended: true,
     rateLogScale: false,
+    predictRate: false,
     cardOpacity: 'medium',
     visible: ['glm', 'codex'],
     collapsed: { glm: false, codex: false },

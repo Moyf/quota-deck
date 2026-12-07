@@ -4,7 +4,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { samplesFrom, buildSeries } = require('../desktop/quota-history.cjs')
 const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
-const { smoothChartPath } = require('../desktop/quota-format.js')
+const { predictedRates, smoothChartPath } = require('../desktop/quota-format.js')
 
 test('不等距曲线经过采样点，峰谷不越界，平台保持水平', () => {
   assert.equal(smoothChartPath([]), '')
@@ -123,4 +123,52 @@ test('消耗图对数坐标偏好默认关闭并可保存', () => {
   const enabled = applyPreferencesPatch(defaults, { rateLogScale: true })
   assert.equal(normalizePreferences(enabled).rateLogScale, true)
   assert.equal(applyPreferencesPatch(enabled, { rateLogScale: 'invalid' }).rateLogScale, true)
+})
+test('傅里叶曲线学习每日高峰，按非整日剩余时间分配额度', () => {
+  const hour = 3600000
+  const win = { id: 'week', periodMs: 168 * hour, resetAt: 168 * hour }
+  let x = 100
+  const samples = Array.from({ length: 73 }, (_, h) => {
+    if (h) x -= (h - 1) % 24 < 12 ? 0.8 : 0.1
+    return { ...win, t: h * hour, x, interval: hour }
+  })
+  const profile = buildSeries(samples, win, true).rateProfile
+  assert.ok(profile)
+  const now = 72.25 * hour
+  const end = now + 30.5 * hour
+  const points = predictedRates(profile, now, end, 17)
+  assert.equal(points[0][0], now)
+  assert.equal(points.at(-1)[0], end)
+  assert.ok(points[24][1] > points[72][1])
+  let area = 0
+  for (let i = 1; i < points.length; i++) {
+    const [t, rate] = points[i]
+    const [prevT, prevRate] = points[i - 1]
+    assert.ok(rate >= 0)
+    area += (rate + prevRate) / 2 * (t - prevT) / hour
+  }
+  assert.ok(Math.abs(area - 17) < 1e-9)
+  assert.deepEqual(predictedRates(profile, end, end, 17), [])
+  assert.deepEqual(predictedRates(profile, now, end, 0), [[now,0],[end,0]])
+  assert.equal(buildSeries(samples.slice(0, 20), win, true).rateProfile, null)
+  assert.deepEqual(predictedRates(null, now, now + 2 * hour, 17), [[now,8.5],[now + 2 * hour,8.5]])
+})
+
+test('留出后段验证跨日分量，短历史与纯日周期不引入长周期', () => {
+  const hour = 3600000
+  const win = { id: 'week', periodMs: 168 * hour, resetAt: 672 * hour }
+  function fit(days, period) {
+    let x = 100
+    const samples = Array.from({ length: days * 24 + 1 }, (_, h) => {
+      const daily = 0.03 * Math.cos(2 * Math.PI * (h - 0.5) / 24)
+      const slow = period ? 0.06 * Math.sin(2 * Math.PI * (h - 0.5) / period) : 0
+      if (h) x -= 0.1 + daily + slow
+      return { ...win, t: h * hour, x, interval: hour }
+    })
+    return buildSeries(samples, win, true).rateProfile.terms.filter(t => t.period > 24)
+  }
+  assert.deepEqual(fit(2, 48), [])
+  assert.deepEqual(fit(28, null), [])
+  for (const period of [48, 72, 168])
+    assert.deepEqual(fit(28, period).map(t => t.period), [period])
 })
