@@ -117,10 +117,11 @@ async function same(file, original) {
   return now.digest === original.digest && now.ino === original.ino && now.dev === original.dev && now.mtime === original.mtime
 }
 async function save(file, data) { await fs.writeFile(file, data, { flag: 'wx', mode: 0o600, flush: true }) }
-async function prepareBundle({ source, target, bundle, scope }) {
+async function prepareBundle({ source, target, bundle, scope, secureBundle }) {
   const { left, right } = await readPair(source, target)
   const result = merge(left.data, right.data, scope)
   await fs.mkdir(bundle, { mode: 0o700 })
+  if (secureBundle) await secureBundle(bundle)
   const names = ['source.backup', 'target.backup', 'merged.candidate']
   for (const [i, data] of [left.data, right.data, result.data].entries()) {
     const file = path.join(bundle, names[i])
@@ -145,4 +146,4 @@ async function prepareRollback({ target, bundle }) {
   if (!(await same(target, current))) throw new Error('目标已变化，回滚候选不可应用')
   return { current: describe(current.data), restored: describe(backup) }
 }
-module.exports = { merge, describe, preview, snapshot, readPair, prepareBundle, prepareRollback }
+module.exports = { merge, describe, preview, snapshot, readPair, same, prepareBundle, prepareRollback }
