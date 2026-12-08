@@ -273,3 +273,53 @@ test('解密失败且无法持久隔离时拒绝继续加载', async t => {
   await store.reconcile([example])
   assert.equal(await store.read(example), '')
 })
+
+test('绑定标记不可读时只阻止该来源，恢复后先撤销旧绑定', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-marker-read-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const healthy = { ...example, id: 'healthy' }
+  const other = { ...example, name: 'B' }
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'old-a')
+  await store.write(healthy, 'good')
+  const open = fs.open
+  fs.open = async (file, ...args) => {
+    if (String(file).endsWith('extra-key-binding-sample.json')) throw Object.assign(new Error('synthetic read denial'), { code: 'EACCES' })
+    return open(file, ...args)
+  }
+  try {
+    let blocked = await store.reconcile([other, healthy])
+    assert.deepEqual([...blocked], ['sample'])
+    assert.equal(await store.read(healthy), 'good')
+    await assert.rejects(store.read(example))
+    await assert.rejects(store.write(example, 'new-a'), /撤销尚未保存/)
+    blocked = await store.reconcile([example, healthy])
+    assert.ok(blocked.has('sample'), 'changing back cannot clear unverified state')
+    const restarted = createExtraKeyStore(dir, null, makeStore)
+    blocked = await restarted.reconcile([other, healthy])
+    assert.ok(blocked.has('sample'), 'startup with B also rejects unverified identity')
+  } finally { fs.open = open }
+  assert.equal((await store.reconcile([example, healthy])).size, 0)
+  assert.equal(await store.read(example), '')
+  store = createExtraKeyStore(dir, null, makeStore)
+  await store.reconcile([example, healthy])
+  assert.equal(await store.read(example), '')
+  assert.equal(await store.read(healthy), 'good')
+})
+
+test('复核过程中标记变为不可读也拒绝该身份', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-marker-race-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'old-a')
+  const open = fs.open
+  let reads = 0
+  fs.open = async (file, ...args) => {
+    if (String(file).endsWith('extra-key-binding-sample.json') && ++reads === 2) throw Object.assign(new Error('synthetic read race'), { code: 'EACCES' })
+    return open(file, ...args)
+  }
+  try { assert.ok((await store.reconcile([{ ...example, name: 'B' }])).has('sample')) }
+  finally { fs.open = open }
+  await store.reconcile([example])
+  assert.equal(await store.read(example), '')
+})

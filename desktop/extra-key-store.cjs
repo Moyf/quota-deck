@@ -13,6 +13,7 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
   const queues = new Map()
   const quarantined = new Set()
   const pendingInvalidations = new Set()
+  const unverified = new Set()
   const markerPath = id => path.join(dir, `extra-key-binding-${id}.json`)
   function schedule(id, fn) {
     if (!ID.test(id) || ['glm', 'codex', 'constructor'].includes(id)) return Promise.reject(new Error('无效的供应商 ID'))
@@ -22,7 +23,7 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
     void tail.then(() => { if (queues.get(id) === tail) queues.delete(id) })
     return result
   }
-  async function marker(id) {
+  async function readMarker(id) {
     let handle
     let text
     try {
@@ -41,6 +42,14 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
     const validV2 = data?.version === 2 && validToken(data.token) && ['staging', 'cleanup', 'blocked'].includes(data.phase) && validToken(data.candidate) && (data.phase !== 'staging' || data.candidate !== null) && (data.phase === 'staging' || data.candidate === null) && (data.phase !== 'staging' || data.candidate !== data.token) && (data.blockedBefore === undefined || (data.phase === 'staging' && data.blockedBefore === true)) && (data.invalidated === undefined || (data.phase !== 'blocked' && data.invalidated === true)) && Object.keys(data).every(key => ['version', 'token', 'phase', 'candidate', 'blockedBefore', 'invalidated'].includes(key))
     if (!validV1 && !validV2) throw new Error('密钥绑定无效')
     return data
+  }
+  async function marker(id) {
+    try { return await readMarker(id) }
+    catch {
+      const error = new Error('无法读取供应商密钥绑定')
+      error.code = 'EXTRA_KEY_MARKER_UNREADABLE'
+      throw error
+    }
   }
   async function setMarker(id, token, phase, candidate = null, blockedBefore = false, invalidated = false) {
     await fs.mkdir(dir, { recursive: true })
@@ -141,23 +150,15 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
         try {
           await schedule(id, async () => {
             try {
-              let old
-              try { old = await marker(id) }
-              catch (error) {
-                if (pendingInvalidations.has(id)) {
-                  const failure = new Error('无法保存来源身份变更，配置未生效，请检查用户数据目录权限')
-                  failure.code = 'EXTRA_KEY_INVALIDATION_FAILED'
-                  throw failure
-                }
-                throw error
-              }
+              let old = await marker(id)
               if (pendingInvalidations.has(id)) { await invalidate(id, old); old = await marker(id) }
-              if (old?.phase === 'blocked') { quarantined.add(id); return }
+              if (old?.phase === 'blocked') { quarantined.add(id); unverified.delete(id); return }
               // Persist an observed change before recovery: cleanup may fail or be interrupted.
               if (old?.token && !old.invalidated) {
                 let matches = false
                 try { matches = active.has(id) && Boolean(await readBound(active.get(id))) }
                 catch (error) {
+                  if (error.code === 'EXTRA_KEY_MARKER_UNREADABLE') throw error
                   if (old.phase) await invalidate(id, old)
                   throw error
                 }
@@ -168,14 +169,17 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
               }
               await recover(id, old)
               quarantined.delete(id)
+              unverified.delete(id)
             } catch (error) {
               quarantined.add(id)
               if (error.code === 'EXTRA_KEY_INVALIDATION_FAILED') throw error
+              if (error.code === 'EXTRA_KEY_MARKER_UNREADABLE') { pendingInvalidations.add(id); unverified.add(id); return }
               try {
                 const old = await marker(id)
                 if (old?.token && !old.phase) await invalidate(id, old, true)
               } catch (failure) {
                 if (failure.code === 'EXTRA_KEY_INVALIDATION_FAILED') throw failure
+                if (failure.code === 'EXTRA_KEY_MARKER_UNREADABLE') { pendingInvalidations.add(id); unverified.add(id) }
               }
             }
           })
@@ -184,6 +188,7 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
           if (error.code === 'EXTRA_KEY_INVALIDATION_FAILED') throw error
         }
       }
+      return new Set(unverified)
     })() }
   }
 }
