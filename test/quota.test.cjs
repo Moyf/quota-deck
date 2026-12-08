@@ -697,6 +697,13 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
 })
 
 test('theme persists on restore and survives unrelated preference updates', () => {
+  assert.equal(normalizePreferences({}).theme, 'dark')
+  assert.equal(normalizePreferences({ fontSize: 'large' }).theme, 'dark')
+  for (const theme of ['dark', 'light', 'system']) {
+    const saved = normalizePreferences(JSON.parse(JSON.stringify({ theme })))
+    assert.equal(saved.theme, theme)
+    assert.equal(applyPreferencesPatch(saved, { cardOpacity: 'solid' }).theme, theme)
+  }
   const light = applyPreferencesPatch(normalizePreferences(null), { theme: 'light' })
   assert.equal(normalizePreferences(JSON.parse(JSON.stringify(light))).theme, 'light')
   assert.equal(applyPreferencesPatch(light, { cardOpacity: 'solid' }).theme, 'light')

@@ -3,7 +3,7 @@
 const PROVIDER_IDS = ['glm', 'codex']
 const CHART_HEIGHTS = { high: '高', medium: '中', low: '低', off: '关闭' }
 const CHART_KEYS = ['balanceChart', 'rateChart']
-const THEMES = { dark: '深色', light: '浅色' }
+const THEMES = { dark: '深色', light: '浅色', system: '跟随系统' }
 // 至少显示一家：全关时回退为全部显示。
 const MIN_VISIBLE_PROVIDERS = 1
 

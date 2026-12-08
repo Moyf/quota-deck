@@ -86,7 +86,7 @@ test('只连接解析后的公网 IPv4，TLS 使用原始域名，凭据只进�
   assert.doesNotMatch(JSON.stringify(mapResponse(config, payload)), /synthetic-secret/)
   for (const ip of ['127.0.0.1', '10.0.0.1', '100.64.0.1', '169.254.169.254', '192.168.1.1', '198.18.0.1', '203.0.113.1', '::1']) assert.equal(publicV4(ip), false)
   await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => ['8.8.8.8', '127.0.0.1'], request: fakeRequest({ onRequest: () => assert.fail('must not request') }) }), /非公网/)
-  await assert.rejects(requestJson(config, 'bad\nsecret', { resolve4, request: fakeRequest() }), /凭据/)
+  await assert.rejects(requestJson(config, 'bad\nsecret', { resolve4, request: fakeRequest() }), /API Key/)
 })
 
 test('重定向、错误响应、压缩、过大和无效 JSON 均安全失败', async () => {
@@ -123,12 +123,12 @@ test('模拟完整连接流程：确认之前不联网，成功后只返回展�
   }
   const denied = await connectExtra(config, 'synthetic-secret', async info => {
     events.push('confirm')
-    assert.deepEqual(info, { domain: 'quota.example.com', header: 'Authorization' })
+    assert.deepEqual(info, { domain: 'quota.example.com', header: 'Authorization', addresses: ['8.8.8.8'] })
     return false
-  }, transport)
+  }, transport, { resolve4 })
   assert.equal(denied, null)
   assert.deepEqual(events, ['confirm'])
-  const result = await connectExtra(config, 'synthetic-secret', async () => { events.push('confirm'); return true }, transport)
+  const result = await connectExtra(config, 'synthetic-secret', async () => { events.push('confirm'); return true }, transport, { resolve4 })
   assert.deepEqual(events, ['confirm', 'confirm', 'network'])
   assert.equal(result.windows[0].usedPercent, 20)
   assert.doesNotMatch(JSON.stringify(result), /synthetic-secret/)
@@ -171,7 +171,7 @@ test('撤销会传递给 HTTPS 请求，连接测试不会在确认后使用已�
   assert.equal(passedSignal.aborted, true)
   await assert.rejects(pending, /授权已撤销/)
   const duringConfirm = new AbortController()
-  await assert.rejects(connectExtra(simple(), 'synthetic-secret', async () => { duringConfirm.abort(); return true }, () => assert.fail('must not request'), { signal: duringConfirm.signal }), /授权已撤销/)
+  await assert.rejects(connectExtra(simple(), 'synthetic-secret', async () => { duringConfirm.abort(); return true }, () => assert.fail('must not request'), { signal: duringConfirm.signal, resolve4 }), /授权已撤销/)
 })
 
 test('隐藏唯一可见来源时临时显示内置卡片，恢复后不改变原偏好', () => {
@@ -180,4 +180,28 @@ test('隐藏唯一可见来源时临时显示内置卡片，恢复后不改变�
   assert.deepEqual(selected, ['example'])
   assert.deepEqual(effectiveVisible(selected, [{ id: 'example', visible: true }]), ['example'])
   assert.deepEqual(effectiveVisible(['codex', 'example'], [{ id: 'example', visible: false }]), ['codex'])
+})
+
+
+test('私网需要显式配置并确认实际地址，DNS 变化后拒绝发送密钥', async () => {
+  const config = simple()
+  const noRequest = fakeRequest({ onRequest: () => assert.fail('must not request') })
+  const privateDns = async () => ['192.168.44.9']
+  await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: privateDns, request: noRequest }), /非公网/)
+  config.request.allowPrivate = true
+  await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: privateDns, request: noRequest }), /先授权/)
+  for (const ip of ['127.0.0.1', '169.254.169.254', '100.64.0.1', '203.0.113.1', '::1']) {
+    await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => [ip], approvedAddresses: [ip], request: noRequest }), /不支持/)
+  }
+  let requests = 0
+  let approved
+  const transport = async (provider, secret, options) => requestJson(provider, secret, { ...options, resolve4: privateDns, request: fakeRequest({ onRequest: (_url, opts) => {
+    requests++
+    opts.lookup('quota.example.com', {}, (_error, ip) => assert.equal(ip, '192.168.44.9'))
+  } }) })
+  assert.equal(await connectExtra(config, 'synthetic-secret', async info => { assert.deepEqual(info.addresses, ['192.168.44.9']); return false }, transport, { resolve4: privateDns }), null)
+  assert.equal(requests, 0)
+  await connectExtra(config, 'synthetic-secret', async info => { approved = info.addresses; return true }, transport, { resolve4: privateDns })
+  assert.equal(requests, 1)
+  await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => ['192.168.44.10'], approvedAddresses: approved, request: noRequest }), /已变化/)
 })

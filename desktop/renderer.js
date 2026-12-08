@@ -424,6 +424,7 @@ function updateWindowMeta(node, now) {
 
 function providerNote(provider) {
   if (!provider) return { kind: 'pending', text: '等待数据…' }
+  if (provider.needsAuthorization) return { kind: 'error', text: '请先在右键-额外供应商中配置 API 并授权连接！' }
   if (provider.error && !provider.data)
     return { kind: 'error', text: provider.error === '请在右键菜单配置 API Key'
       ? provider.error
@@ -645,7 +646,7 @@ function render(next) {
   state = next
   const now = Date.now()
   document.body.classList.toggle('locked', state.locked)
-  document.body.dataset.theme = prefs().theme ?? 'dark'
+  document.body.dataset.theme = state.resolvedTheme ?? (prefs().theme === 'light' ? 'light' : 'dark')
   lockButton.setAttribute('aria-pressed', String(state.locked))
   lockButton.dataset.tooltip = state.locked ? '解锁位置和大小' : '锁定位置和大小'
   if (tooltipTarget === lockButton) tooltip.textContent = lockButton.dataset.tooltip

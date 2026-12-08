@@ -52,7 +52,8 @@ function validateConfig(config) {
   if (typeof config.auth.env !== 'string' || !ENV.test(config.auth.env)) fail('auth.env', '需要大写环境变量名')
   if (config.auth.header !== 'Authorization' && config.auth.header !== 'X-API-Key') fail('auth.header', '只支持 Authorization 或 X-API-Key')
   if (config.auth.prefix !== undefined && !['', 'Bearer '].includes(config.auth.prefix)) fail('auth.prefix', '只支持空文本或 Bearer 空格')
-  object(config.request, 'request', ['url'], ['url'])
+  object(config.request, 'request', ['url', 'allowPrivate'], ['url'])
+  if (config.request.allowPrivate !== undefined && typeof config.request.allowPrivate !== 'boolean') fail('request.allowPrivate', '需要布尔值')
   safeUrl(config.request.url, 'request.url')
   if (config.success !== undefined) {
     object(config.success, 'success', ['path', 'equals'], ['path', 'equals'])
@@ -131,9 +132,13 @@ function publicV4(address) {
   const [a, b, c] = address.split('.').map(Number)
   return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99) || (b === 2 && c === 0))) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) || (a === 203 && b === 0 && c === 113))
 }
-async function requestJson(config, credential, options = {}) {
-  validateConfig(config)
-  if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('凭据缺失或含有非法字符')
+// Only RFC 1918 unicast is opt-in; loopback, link-local, CGNAT and other reserved ranges remain blocked.
+function privateV4(address) {
+  if (net.isIP(address) !== 4) return false
+  const [a, b] = address.split('.').map(Number)
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+async function resolveAddresses(config, options = {}) {
   const url = safeUrl(config.request.url, 'request.url')
   const signal = options.signal
   if (signal?.aborted) throw new Error('授权已撤销')
@@ -158,7 +163,17 @@ async function requestJson(config, credential, options = {}) {
     if (onAbort) signal.removeEventListener('abort', onAbort)
   }
   if (signal?.aborted) throw new Error('授权已撤销')
-  if (!Array.isArray(addresses) || !addresses.length || addresses.some(address => !publicV4(address))) throw new Error('域名解析结果包含非公网地址')
+  if (!Array.isArray(addresses) || !addresses.length || addresses.some(address => !publicV4(address) && !(config.request.allowPrivate === true && privateV4(address)))) throw new Error('域名解析结果包含不支持或未允许的非公网地址')
+  return [...new Set(addresses)].sort()
+}
+async function requestJson(config, credential, options = {}) {
+  validateConfig(config)
+  if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
+  const url = safeUrl(config.request.url, 'request.url')
+  const signal = options.signal
+  const addresses = await resolveAddresses(config, options)
+  if (options.approvedAddresses && (addresses.length !== options.approvedAddresses.length || addresses.some((address, i) => address !== options.approvedAddresses[i]))) throw new Error('域名解析地址已变化，请重新授权连接')
+  if (config.request.allowPrivate === true && !options.approvedAddresses) throw new Error('内网地址需要先授权连接')
   const request = options.request || https.request
   return await new Promise((resolve, reject) => {
     let done = false
@@ -182,13 +197,14 @@ async function requestJson(config, credential, options = {}) {
 
 async function connectExtra(config, credential, confirm, transport = requestJson, options = {}) {
   validateConfig(config)
-  if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('凭据缺失或含有非法字符')
+  if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
   if (options.signal?.aborted) throw new Error('授权已撤销')
-  if (!(await confirm({ domain: new URL(config.request.url).hostname, header: config.auth.header }))) return null
+  const addresses = await resolveAddresses(config, options)
+  if (!(await confirm({ domain: new URL(config.request.url).hostname, header: config.auth.header, addresses }))) return null
   if (options.signal?.aborted) throw new Error('授权已撤销')
-  const payload = await transport(config, credential, options)
+  const payload = await transport(config, credential, { ...options, approvedAddresses: addresses })
   if (options.signal?.aborted) throw new Error('授权已撤销')
   return mapResponse(config, payload)
 }
 
-module.exports = { MAX_CONFIG, MAX_RESPONSE, validateConfig, mapResponse, requestJson, connectExtra, publicV4 }
+module.exports = { MAX_CONFIG, MAX_RESPONSE, validateConfig, mapResponse, requestJson, connectExtra, publicV4, privateV4, resolveAddresses }
