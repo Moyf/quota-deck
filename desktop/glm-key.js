@@ -5,6 +5,7 @@ document.body.dataset.theme = query.get('theme') === 'light' ? 'light' : 'dark'
 if (query.get('extra') === '1') {
   document.title = '配置额外供应商 API'
   document.querySelector('label[for="key"]').textContent = '供应商 API Key'
+  document.querySelector('#key-hint').textContent = '本机加密保存，不会回填；留空清除当前绑定的 Key。旧版未绑定的密钥文件保留但不会使用。'
 }
 const form = document.querySelector('#key-form')
 const field = document.querySelector('#key')
