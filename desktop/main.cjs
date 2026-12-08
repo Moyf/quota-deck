@@ -32,18 +32,9 @@ app.setName(demo ? 'Quota Deck Demo' : 'Quota Deck')
 const smokeUserData =
   process.env.QUOTA_DECK_SMOKE_DIR ||
   path.join(os.tmpdir(), `quota-deck-community-smoke-${process.pid}`)
-// Allow an isolated local test profile without changing Windows USERPROFILE,
-// which Electron uses to resolve the system appData known folder.
-const isolatedUserData = process.env.QUOTA_DECK_USER_DATA_DIR
-const isolatedHome = process.env.QUOTA_DECK_HOME_DIR
-if (isolatedUserData && !path.isAbsolute(isolatedUserData)) throw new Error('QUOTA_DECK_USER_DATA_DIR must be absolute')
-if (isolatedHome && !path.isAbsolute(isolatedHome)) throw new Error('QUOTA_DECK_HOME_DIR must be absolute')
-app.setPath(
-  'userData',
-  smoke
-    ? smokeUserData
-    : isolatedUserData || path.join(app.getPath('appData'), demo ? 'quota-deck-community-demo' : 'quota-deck-community')
-)
+// Smoke and demo never read the real Codex home.
+const { configurePaths } = require('./startup-paths.cjs')
+const isolatedHome = configurePaths(app, { smoke, demo, env: process.env, smokeUserData })
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json')
@@ -76,6 +67,7 @@ const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
 let extraImportTail = Promise.resolve()
+let extraConfigError = null
 const extraIds = () => extraProviders.map(config => config.id)
 function revokeExtra(id) {
   extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
@@ -311,6 +303,7 @@ async function refresh(context) {
       providers = demoQuota()
       fetchedAt = Date.now()
     } else {
+      if (!smoke || context?.reloadExtra) await reloadExtraProviders()
       for (const config of extraProviders) refreshExtra(config, context?.extraRequest)
       const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory })
       const now = Date.now()
@@ -394,6 +387,57 @@ function diagnosticsItems() {
   return items
 }
 
+// Serialize reload with legacy imports and never rewrite an existing user file.
+function reloadExtraProviders() {
+  const transaction = extraImportTail.then(loadExtraProviders)
+  extraImportTail = transaction.then(() => {}, () => {})
+  return transaction
+}
+
+async function loadExtraProviders() {
+  try {
+    const example = require('./extra-example.cjs')
+    try {
+      await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [], examples: { glm: example } }, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    } catch (error) { if (error.code !== 'EEXIST') throw error }
+    const handle = await fs.open(extraConfigFile, 'r')
+    let bytes
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.size > MAX_CONFIG * 20) throw new Error('配置文件过大或不是普通文件')
+      bytes = Buffer.alloc(MAX_CONFIG * 20 + 1)
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+      if (bytesRead > MAX_CONFIG * 20) throw new Error('配置文件过大')
+      bytes = bytes.subarray(0, bytesRead)
+    } finally { await handle.close() }
+    const parsed = JSON.parse(bytes.toString('utf8'))
+    const list = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.providers) ? parsed.providers : null
+    if (!list || list.length > 20) throw new Error('配置列表无效')
+    const next = list.map(validateConfig)
+    if (new Set(next.map(item => item.id)).size !== next.length) throw new Error('供应商 ID 重复')
+    const previous = new Map(extraProviders.map(item => [item.id, item]))
+    const result = next.map(config => {
+      const old = previous.get(config.id)
+      previous.delete(config.id)
+      if (old && JSON.stringify(old) === JSON.stringify(config)) return old
+      revokeExtra(config.id)
+      providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+      return config
+    })
+    for (const id of previous.keys()) { revokeExtra(id); delete providers[id] }
+    extraProviders = result
+    preferences = normalizePreferences(preferences, extraIds())
+    extraConfigError = null
+    publish()
+  } catch (error) {
+    // Invalid or unreadable edits revoke every existing authorization. Keep the
+    // previous configuration visible so the user can correct the file.
+    for (const id of extraIds()) revokeExtra(id)
+    extraConfigError = error instanceof SyntaxError ? 'JSON 格式无效' : '读取或校验失败，请检查配置文件'
+    publish()
+  }
+}
+
 async function importExtraProvider(testHooks = {}) {
   const selected = testHooks.selected || await dialog.showOpenDialog(win, { title: '选择供应商 JSON', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
   if (shutdownStarted || selected.canceled || !selected.filePaths[0]) return
@@ -424,11 +468,17 @@ async function commitExtraImport(file) {
     bytes = bytes.subarray(0, bytesRead)
   } finally { await handle.close() }
   const config = validateConfig(JSON.parse(bytes.toString('utf8')))
+  await loadExtraProviders()
+  if (extraConfigError) throw new Error('请先修复额外供应商配置文件')
+  const original = await fs.readFile(extraConfigFile, 'utf8')
+  const originalData = JSON.parse(original)
   const next = [...extraProviders.filter(item => item.id !== config.id), config]
   if (next.length > 20) throw new Error('最多支持 20 个额外来源')
   revokeExtra(config.id)
   await fs.mkdir(path.dirname(extraConfigFile), { recursive: true })
-  await fs.writeFile(`${extraConfigFile}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+  const updated = Array.isArray(originalData) ? next : { ...originalData, providers: next }
+  await fs.writeFile(`${extraConfigFile}.next`, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 })
+  if (await fs.readFile(extraConfigFile, 'utf8') !== original) throw new Error('配置文件已被修改，请重试导入')
   await fs.rename(`${extraConfigFile}.next`, extraConfigFile)
   // A user may have reauthorized the previous configuration during disk I/O.
   revokeExtra(config.id)
@@ -442,7 +492,7 @@ async function commitExtraImport(file) {
 
 async function confirmExtraProvider(config, testHooks = {}) {
   const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
-  if (shutdownStarted || !extraProviders.includes(config)) return
+  if (shutdownStarted || extraConfigError || !extraProviders.includes(config)) return
   revokeExtra(config.id)
   const revision = extraRevisions.get(config.id)
   let credential = process.env[config.auth.env]
@@ -494,10 +544,10 @@ function menu() {
   return Menu.buildFromTemplate([
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
-    ...(!demo ? [{ label: '导入额外供应商 JSON', click: () => void importExtraProvider() }, ...extraProviders.map(config => ({ label: config.name, submenu: [
+    ...(!demo ? [{ label: '额外供应商', submenu: [{ label: '导入额外供应商 JSON', click: () => void importExtraProvider() }, { label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...extraProviders.map(config => ({ label: config.name, submenu: [
       { label: '配置加密凭据', click: () => void openGlmKeyDialog(config) },
       { label: '授权并测试连接', click: () => void confirmExtraProvider(config) }
-    ] }))] : []),
+    ] }))] }] : []),
     ...(!demo || smoke ? [{ label: '配置 GLM API Key', click: () => openGlmKeyDialog() }] : []),
     {
       label: '刷新间隔',
@@ -509,6 +559,7 @@ function menu() {
       }))
     },
     { type: 'separator' },
+    { label: '外观和显示', submenu: [
     {
       label: '主题',
       submenu: Object.entries(THEMES).map(([id, label]) => ({
@@ -548,6 +599,7 @@ function menu() {
       checked: preferences.codexDaily,
       click: () => setPreferences({ codexDaily: !preferences.codexDaily })
     },
+    ] },
     { type: 'separator' },
     ...[
       ['balanceChart', '余额趋势图', 'showForecast', '显示预测线'],
@@ -598,6 +650,7 @@ function menu() {
         }
       }))
     },
+    { label: '窗口', submenu: [
     {
       label: '锁定位置和大小',
       type: 'checkbox',
@@ -627,6 +680,8 @@ function menu() {
         scheduleSave()
       }
     },
+    ] },
+    ...(extraConfigError ? [{ label: `额外供应商配置：${extraConfigError}`, enabled: false }] : []),
     ...diagnosticsItems(),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
     ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
@@ -846,6 +901,11 @@ async function runDragSmoke() {
 
 async function runSmoke() {
   const fixtureKey = 'fictional-glm-key.fixture'
+  await reloadExtraProviders()
+  const initialConfig = JSON.parse(await fs.readFile(extraConfigFile, 'utf8'))
+  assert.deepEqual(initialConfig.providers, [])
+  assert.equal(initialConfig.examples.glm.id, 'glm-json')
+  assert.deepEqual(extraProviders, [], 'example must remain inactive')
   providers.glm = { data: null, error: '请在右键菜单配置 API Key' }
   const items = menu().items
   assert.equal(items.some((item) => item.label.startsWith('GLM：')), false)
@@ -1025,7 +1085,7 @@ async function runSmoke() {
   chartMenu('消耗速率图')[3].click()
   await probeWhen(`p => !document.querySelector('.history-chart')`)
   const selectTheme = (index) => {
-    const item = menu().items.find(({ label }) => label === '主题').submenu.items[index]
+    const item = menu().items.find(({ label }) => label === '外观和显示').submenu.items.find(({ label }) => label === '主题').submenu.items[index]
     item.click()
   }
   selectTheme(1)
@@ -1368,6 +1428,7 @@ async function runSmoke() {
     ]
   }
   extraProviders = [validateConfig(extraFixture)]
+  await fs.writeFile(extraConfigFile, JSON.stringify(extraProviders))
   preferences = normalizePreferences(preferences, extraIds())
   preferences = applyPreferencesPatch(preferences, { visible: [...PROVIDER_IDS, ...extraIds()] }, extraIds())
   if (process.platform !== 'linux') {
@@ -1669,6 +1730,34 @@ async function runSmoke() {
       assert.deepEqual(await persisted(), extraProviders)
     } finally { fs.rename = savedRename }
   }
+  // Exercise edits to the actual configuration file without any network traffic.
+  {
+    await fs.writeFile(extraConfigFile, JSON.stringify([extraFixture]))
+    await reloadExtraProviders()
+    const loaded = extraProviders[0]
+    const approval = { config: loaded, credential: fixtureKey, controller: new AbortController() }
+    approvedExtras.set(loaded.id, approval)
+    await reloadExtraProviders()
+    assert.equal(approvedExtras.get(loaded.id), approval, 'unchanged file keeps authorization')
+    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, name: '文件修改后的来源' }, { ...extraFixture, id: 'new-fixture', name: '新增来源' }], examples: {} }))
+    await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { throw new Error('unexpected extra request') } })
+    assert.equal(approval.controller.signal.aborted, true, 'editing revokes prior authorization')
+    assert.equal(extraProviders.length, 2)
+    assert.equal(extraProviders[0].name, '文件修改后的来源')
+    const pending = { config: extraProviders[0], credential: fixtureKey, controller: new AbortController() }
+    pendingExtras.set(extraProviders[0].id, pending)
+    await fs.writeFile(extraConfigFile, '{ invalid')
+    await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { throw new Error('unexpected extra request') } })
+    assert.equal(pending.controller.signal.aborted, true, 'invalid file revokes pending authorization')
+    assert.ok(extraConfigError)
+    let confirmations = 0
+    await confirmExtraProvider(extraProviders[0], { messageBox: async () => { confirmations++; return { response: 1 } } })
+    assert.equal(confirmations, 0, 'invalid config cannot be authorized')
+    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [] }))
+    await reloadExtraProviders()
+    assert.equal(extraConfigError, null)
+    assert.deepEqual(extraProviders, [])
+  }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
     console.error(`Quota Deck smoke failed:\n  ${failures.join('\n  ')}`)
@@ -1679,23 +1768,7 @@ async function runSmoke() {
 async function start() {
   let saved = null
   if (!demo) {
-    try {
-      const handle = await fs.open(extraConfigFile, 'r')
-      let bytes
-      try {
-        const stat = await handle.stat()
-        if (!stat.isFile() || stat.size > MAX_CONFIG * 20) throw new Error('配置文件过大')
-        bytes = Buffer.alloc(MAX_CONFIG * 20 + 1)
-        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
-        if (bytesRead > MAX_CONFIG * 20) throw new Error('配置文件过大')
-        bytes = bytes.subarray(0, bytesRead)
-      } finally { await handle.close() }
-      const parsed = JSON.parse(bytes.toString('utf8'))
-      if (!Array.isArray(parsed) || parsed.length > 20) throw new Error('配置列表无效')
-      extraProviders = parsed.map(validateConfig)
-      if (new Set(extraIds()).size !== extraProviders.length) throw new Error('供应商 ID 重复')
-      for (const config of extraProviders) providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
-    } catch (error) { if (error.code !== 'ENOENT') storageError = true; extraProviders = [] }
+    await reloadExtraProviders()
     try {
       saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
     } catch (error) {
