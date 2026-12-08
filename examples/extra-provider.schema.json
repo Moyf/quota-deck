@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Moyf/quota-deck/examples/extra-provider.schema.json",
+  "title": "Quota Deck extra provider",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "auth", "request", "slots"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$", "not": { "enum": ["glm", "codex", "constructor"] } },
+    "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "website": { "type": "string", "format": "uri", "pattern": "^https://" },
+    "auth": {
+      "type": "object", "additionalProperties": false, "required": ["env", "header"],
+      "properties": {
+        "env": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,127}$" },
+        "header": { "enum": ["Authorization", "X-API-Key"] },
+        "prefix": { "enum": ["", "Bearer "] }
+      }
+    },
+    "request": {
+      "type": "object", "additionalProperties": false, "required": ["url"],
+      "properties": { "url": { "type": "string", "format": "uri", "pattern": "^https://" } }
+    },
+    "success": {
+      "type": "object", "additionalProperties": false, "required": ["path", "equals"],
+      "properties": { "path": { "$ref": "#/$defs/path" }, "equals": { "type": ["string", "number", "boolean"] } }
+    },
+    "slots": {
+      "type": "array", "minItems": 1, "maxItems": 3,
+      "prefixItems": [{ "allOf": [{ "$ref": "#/$defs/slot" }, { "properties": { "id": { "const": "primary" } } }] }],
+      "items": { "allOf": [{ "$ref": "#/$defs/slot" }, { "properties": { "id": { "enum": ["weekly", "monthly"] } } }] }
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "array", "minItems": 1, "maxItems": 16,
+      "items": { "oneOf": [
+        { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,79}$", "not": { "enum": ["__proto__", "constructor", "prototype"] } },
+        { "type": "integer", "minimum": 0, "maximum": 1000 },
+        { "type": "object", "additionalProperties": false, "required": ["field", "equals"], "properties": {
+          "field": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,79}$", "not": { "enum": ["__proto__", "constructor", "prototype"] } },
+          "equals": { "type": "string", "minLength": 1, "maxLength": 80 }
+        } }
+      ] }
+    },
+    "usage": {
+      "type": "object", "additionalProperties": false, "required": ["path", "unit"],
+      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["percent", "count", "bytes", "kilobytes", "megabytes", "gigabytes"] } }
+    },
+    "limit": {
+      "type": "object", "additionalProperties": false, "required": ["path", "unit"],
+      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["count", "bytes", "kilobytes", "megabytes", "gigabytes"] } }
+    },
+    "reset": {
+      "type": "object", "additionalProperties": false, "required": ["path", "unit"],
+      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["unix-seconds", "unix-ms", "iso", "in-seconds", "in-ms"] } }
+    },
+    "slot": {
+      "type": "object", "additionalProperties": false, "required": ["id", "label", "used"],
+      "properties": {
+        "id": { "enum": ["primary", "weekly", "monthly"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "used": { "$ref": "#/$defs/usage" }, "limit": { "$ref": "#/$defs/limit" }, "reset": { "$ref": "#/$defs/reset" },
+        "period": { "type": "object", "additionalProperties": false, "required": ["value", "unit"], "properties": {
+          "value": { "type": "number", "exclusiveMinimum": 0 }, "unit": { "enum": ["ms", "seconds", "minutes", "hours", "days"] }
+        } }
+      },
+      "allOf": [
+        { "if": { "properties": { "used": { "properties": { "unit": { "const": "percent" } }, "required": ["unit"] } } }, "then": { "not": { "required": ["limit"] } }, "else": { "required": ["limit"] } }
+      ]
+    }
+  }
+}

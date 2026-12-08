@@ -5,8 +5,10 @@ const assert = require('node:assert/strict')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session } = require('electron')
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
+const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra } = require('../src/extra-providers.cjs')
+const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
@@ -38,6 +40,7 @@ app.setPath(
 )
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
+const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json')
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
 const historyScopeStore = createHistoryScopeStore(path.join(app.getPath('userData'), 'history-scope.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
@@ -52,6 +55,7 @@ const TASKBAR_REASSERT_MS = 2000
 let win
 let keyDialog
 let keyDialogUrl
+let keyDialogProvider = null
 let keySaving = false
 let glmKeyRevision = 0
 let tray
@@ -60,6 +64,10 @@ let locked = false
 let alwaysOnTop = true
 let preferences = normalizePreferences(null)
 let providers = { glm: null, codex: null }
+let extraProviders = []
+const approvedExtras = new Map()
+const pendingExtras = new Map()
+const extraIds = () => extraProviders.map(config => config.id)
 let refreshing = false
 let refreshAfterCurrent = false
 let fetchedAt = null
@@ -110,6 +118,7 @@ function state() {
     refreshing,
     preferences,
     providers,
+    extraProviders: extraProviders.map(({ id, name, website }) => ({ id, name, hasWebsite: Boolean(website) })),
     fetchedAt,
     nextRefreshAt
   }
@@ -220,7 +229,7 @@ function setLocked(value) {
 }
 
 function setPreferences(update) {
-  preferences = applyPreferencesPatch(preferences, update)
+  preferences = applyPreferencesPatch(preferences, update, extraIds())
   scheduleSave()
   publish()
 }
@@ -259,6 +268,16 @@ async function refresh(context) {
       fetchedAt = Date.now()
     } else {
       const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory })
+      await Promise.all(extraProviders.map(async config => {
+        const approval = approvedExtras.get(config.id)
+        if (!approval || approval.config !== config) return
+        try {
+          const data = mapResponse(config, await requestJson(config, approval.credential))
+          if (approvedExtras.get(config.id) === approval) providers[config.id] = { data, dataAt: Date.now(), error: null }
+        } catch (error) {
+          if (approvedExtras.get(config.id) === approval) providers[config.id] = { data: providers[config.id]?.data || null, dataAt: providers[config.id]?.dataAt || null, error: error.message }
+        }
+      }))
       const now = Date.now()
       const records = []
       for (const name of PROVIDER_IDS) {
@@ -340,11 +359,94 @@ function diagnosticsItems() {
   return items
 }
 
+async function importExtraProvider() {
+  const selected = await dialog.showOpenDialog(win, { title: '选择供应商 JSON', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
+  if (selected.canceled || !selected.filePaths[0]) return
+  try {
+    const handle = await fs.open(selected.filePaths[0], 'r')
+    let bytes
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.size > MAX_CONFIG) throw new Error('配置文件必须是小于 128 KiB 的普通文件')
+      bytes = Buffer.alloc(MAX_CONFIG + 1)
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+      if (bytesRead > MAX_CONFIG) throw new Error('配置文件超过 128 KiB')
+      bytes = bytes.subarray(0, bytesRead)
+    } finally { await handle.close() }
+    const config = validateConfig(JSON.parse(bytes.toString('utf8')))
+    const next = [...extraProviders.filter(item => item.id !== config.id), config]
+    if (next.length > 20) throw new Error('最多支持 20 个额外来源')
+    await fs.mkdir(path.dirname(extraConfigFile), { recursive: true })
+    await fs.writeFile(`${extraConfigFile}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+    await fs.rename(`${extraConfigFile}.next`, extraConfigFile)
+    approvedExtras.delete(config.id)
+    pendingExtras.delete(config.id)
+    providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+    extraProviders = next
+    preferences = normalizePreferences(preferences, extraIds())
+    scheduleSave()
+    publish()
+    await confirmExtraProvider(config)
+  } catch (error) {
+    await dialog.showMessageBox(win, { type: 'error', message: '无法导入供应商', detail: error instanceof SyntaxError ? 'JSON 格式无效' : error.message })
+  }
+}
+
+async function confirmExtraProvider(config, testHooks = {}) {
+  const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
+  let credential = process.env[config.auth.env]
+  let source = `环境变量 ${config.auth.env}`
+  if (!credential) {
+    try {
+      credential = await createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${config.id}.enc`), safeStorage).read()
+      source = '本机加密凭据'
+    } catch {
+      await messageBox({ type: 'error', message: '无法读取本机加密凭据', detail: `请重新配置凭据，或设置环境变量 ${config.auth.env}。` })
+      return
+    }
+  }
+  if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
+    await messageBox({ type: 'error', message: '未找到有效凭据', detail: `请在菜单中配置凭据，或在启动应用前设置环境变量 ${config.auth.env}。` })
+    return
+  }
+  const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
+  const approval = { config, credential }
+  pendingExtras.set(config.id, approval)
+  try {
+    const data = await connectExtra(config, credential, async ({ domain, header }) => {
+      const answer = await messageBox({
+        type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
+        message: `允许 ${config.name} 查询额度？`,
+        detail: `请求域名：${domain}\n凭据：${source}（SHA-256 指纹 ${fingerprint}）\n凭据将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
+      })
+      return answer.response === 1 && pendingExtras.get(config.id) === approval && extraProviders.includes(config)
+    }, testHooks.transport)
+    if (pendingExtras.get(config.id) !== approval) return
+    if (!data) { pendingExtras.delete(config.id); return }
+    pendingExtras.delete(config.id)
+    approvedExtras.set(config.id, approval)
+    providers[config.id] = { data, dataAt: Date.now(), error: null }
+    publish()
+    await messageBox({ type: 'info', message: '连接和映射测试成功' })
+  } catch (error) {
+    if (pendingExtras.get(config.id) !== approval) return
+    pendingExtras.delete(config.id)
+    approvedExtras.delete(config.id)
+    providers[config.id] = { data: null, error: error.message }
+    publish()
+    await messageBox({ type: 'error', message: '连接或映射测试失败', detail: error.message })
+  }
+}
+
 function menu() {
   return Menu.buildFromTemplate([
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
-    ...(!demo || smoke ? [{ label: '配置 GLM API Key', click: openGlmKeyDialog }] : []),
+    ...(!demo ? [{ label: '导入额外供应商 JSON', click: () => void importExtraProvider() }, ...extraProviders.map(config => ({ label: config.name, submenu: [
+      { label: '配置加密凭据', click: () => void openGlmKeyDialog(config) },
+      { label: '授权并测试连接', click: () => void confirmExtraProvider(config) }
+    ] }))] : []),
+    ...(!demo || smoke ? [{ label: '配置 GLM API Key', click: () => openGlmKeyDialog() }] : []),
     {
       label: '刷新间隔',
       submenu: INTERVAL_CHOICES.map((minutes) => ({
@@ -430,8 +532,8 @@ function menu() {
     })),
     {
       label: '显示供应商',
-      submenu: PROVIDER_IDS.map((id) => ({
-        label: PROVIDER_LABELS[id],
+      submenu: [...PROVIDER_IDS, ...extraIds()].map((id) => ({
+        label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
         type: 'checkbox',
         checked: preferences.visible.includes(id),
         click: () => {
@@ -506,7 +608,7 @@ function fromKeyDialog(event) {
     event.senderFrame?.url === keyDialogUrl
 }
 
-async function openGlmKeyDialog() {
+async function openGlmKeyDialog(extraConfig = null) {
   if ((demo && !smoke) || !win || win.isDestroyed()) return
   if (keyDialog && !keyDialog.isDestroyed()) {
     if (!smoke) keyDialog.focus()
@@ -535,15 +637,17 @@ async function openGlmKeyDialog() {
     }
   })
   keyDialog = dialog
-  const query = { theme: preferences.theme }
+  keyDialogProvider = extraConfig
+  const query = { theme: preferences.theme, ...(extraConfig ? { extra: '1' } : {}) }
   const url = pathToFileURL(keyDialogFile)
   url.searchParams.set('theme', query.theme)
+  if (extraConfig) url.searchParams.set('extra', '1')
   keyDialogUrl = url.href
   dialog.setMenu(null)
   dialog.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   dialog.webContents.on('will-navigate', (event) => event.preventDefault())
   dialog.webContents.session.setPermissionRequestHandler((_contents, _permission, decide) => decide(false))
-  dialog.on('closed', () => { keyDialog = null })
+  dialog.on('closed', () => { keyDialog = null; keyDialogProvider = null })
   try {
     await dialog.loadFile(keyDialogFile, { query })
     if (!smoke && !dialog.isDestroyed()) dialog.show()
@@ -709,7 +813,15 @@ async function runSmoke() {
       document.querySelector('#key').value = ${JSON.stringify(value)}
       document.querySelector('#key-form').requestSubmit()
     })()`)
-    await closed
+    let timer
+    try {
+      await Promise.race([closed, new Promise((_, reject) => {
+        timer = setTimeout(async () => {
+          const message = dialog.isDestroyed() ? '' : await dialog.webContents.executeJavaScript('document.querySelector("#key-error").textContent').catch(() => '')
+          reject(new Error(`Key dialog did not close: ${message || 'timeout'}`))
+        }, 6000)
+      })])
+    } finally { clearTimeout(timer) }
   }
   if (process.platform === 'linux') {
     const rejected = await keyDialog.webContents.executeJavaScript(
@@ -1195,6 +1307,64 @@ async function runSmoke() {
   assert.equal(activeCodexAccount, null)
   assert.equal(samples.length, 0)
   assert.equal(providers.codex.data, null)
+  const extraFixture = {
+    id: 'fixture', name: '虚构来源', website: 'https://example.com/',
+    auth: { env: 'FIXTURE_KEY', header: 'Authorization' }, request: { url: 'https://example.com/usage' },
+    slots: [
+      { id: 'primary', label: '当日', used: { path: ['day'], unit: 'percent' } },
+      { id: 'weekly', label: '每周', used: { path: ['week'], unit: 'percent' } }
+    ]
+  }
+  extraProviders = [validateConfig(extraFixture)]
+  preferences = normalizePreferences(preferences, extraIds())
+  preferences = applyPreferencesPatch(preferences, { visible: [...PROVIDER_IDS, ...extraIds()] }, extraIds())
+  if (process.platform !== 'linux') {
+    delete process.env.FIXTURE_KEY
+    await openGlmKeyDialog(extraFixture)
+    await submitAndClose(fixtureKey)
+    const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'extra-key-fixture.enc'))
+    assert.equal(encrypted.includes(fixtureKey), false, 'extra credential is encrypted separately')
+    let requests = 0
+    const transport = async (_config, credential) => {
+      requests++
+      assert.equal(credential, fixtureKey)
+      return { day: 14, week: 22 }
+    }
+    await confirmExtraProvider(extraFixture, { messageBox: async () => ({ response: 0 }), transport })
+    assert.equal(requests, 0, 'denied confirmation cannot start a request')
+    await confirmExtraProvider(extraFixture, { messageBox: async options => {
+      if (options.type === 'warning') {
+        assert.match(options.detail, /example\.com/)
+        assert.match(options.detail, /本机加密凭据/)
+        assert.doesNotMatch(options.detail, /fictional-glm-key/)
+      }
+      return { response: 1 }
+    }, transport })
+    assert.equal(requests, 1)
+    assert.equal(JSON.stringify(state()).includes(fixtureKey), false, 'credential is absent from renderer state')
+  } else {
+    providers.fixture = { data: mapResponse(extraFixture, { day: 14, week: 22 }), dataAt: Date.now(), error: null }
+  }
+  publish()
+  await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+    const start = Date.now()
+    const check = () => {
+      const card = document.querySelector('[data-provider="fixture"]')
+      if (card && card.querySelector('.extra-action')) return resolve()
+      if (Date.now() - start > 5000) return reject(new Error('extra card not rendered'))
+      setTimeout(check, 50)
+    }
+    check()
+  })`)
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window').length`), 1)
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-action').textContent`), '展开额外用量')
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-website').textContent`), '打开网站')
+  await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-action').click()`)
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window').length`), 2)
+  delete extraFixture.website
+  publish()
+  await win.webContents.executeJavaScript(`new Promise(resolve => setTimeout(resolve, 50))`)
+  assert.equal(await win.webContents.executeJavaScript(`!!document.querySelector('[data-provider="fixture"] .extra-website')`), false)
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
     console.error(`Quota Deck smoke failed:\n  ${failures.join('\n  ')}`)
@@ -1206,6 +1376,23 @@ async function start() {
   let saved = null
   if (!demo) {
     try {
+      const handle = await fs.open(extraConfigFile, 'r')
+      let bytes
+      try {
+        const stat = await handle.stat()
+        if (!stat.isFile() || stat.size > MAX_CONFIG * 20) throw new Error('配置文件过大')
+        bytes = Buffer.alloc(MAX_CONFIG * 20 + 1)
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+        if (bytesRead > MAX_CONFIG * 20) throw new Error('配置文件过大')
+        bytes = bytes.subarray(0, bytesRead)
+      } finally { await handle.close() }
+      const parsed = JSON.parse(bytes.toString('utf8'))
+      if (!Array.isArray(parsed) || parsed.length > 20) throw new Error('配置列表无效')
+      extraProviders = parsed.map(validateConfig)
+      if (new Set(extraIds()).size !== extraProviders.length) throw new Error('供应商 ID 重复')
+      for (const config of extraProviders) providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+    } catch (error) { if (error.code !== 'ENOENT') storageError = true; extraProviders = [] }
+    try {
       saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
     } catch (error) {
       if (error.code !== 'ENOENT') storageError = true
@@ -1213,7 +1400,7 @@ async function start() {
   }
   alwaysOnTop = saved?.alwaysOnTop !== false
   locked = saved?.locked === true
-  preferences = normalizePreferences(saved?.preferences)
+  preferences = normalizePreferences(saved?.preferences, extraIds())
   intervalMinutes = INTERVAL_CHOICES.includes(saved?.intervalMinutes)
     ? saved.intervalMinutes
     : DEFAULT_INTERVAL
@@ -1300,6 +1487,11 @@ async function start() {
   ipcMain.on('quota:glm-key', (event) => {
     if (fromWindow(event) && !demo) void openGlmKeyDialog()
   })
+  ipcMain.on('quota:extra-website', (event, id) => {
+    if (!fromWindow(event) || typeof id !== 'string') return
+    const config = extraProviders.find(item => item.id === id)
+    if (config?.website) void shell.openExternal(config.website)
+  })
   ipcMain.handle('glm-key:save', async (event, value) => {
     if (!fromKeyDialog(event) || keySaving || typeof value !== 'string' || value.length > 512)
       return { ok: false, error: '无法保存 GLM API Key' }
@@ -1308,8 +1500,17 @@ async function start() {
       return { ok: false, error: 'Key 不能包含空格、换行或非 ASCII 字符' }
     keySaving = true
     try {
-      await glmKeyStore.write(key)
-      if (!demo) {
+      const extraConfig = keyDialogProvider
+      if (extraConfig && !extraProviders.includes(extraConfig)) throw new Error('供应商配置已变更，请重新打开凭据窗口')
+      if (extraConfig) { approvedExtras.delete(extraConfig.id); pendingExtras.delete(extraConfig.id) }
+      const store = extraConfig ? createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${extraConfig.id}.enc`), safeStorage) : glmKeyStore
+      await store.write(key)
+      if (extraConfig) {
+        approvedExtras.delete(extraConfig.id)
+        pendingExtras.delete(extraConfig.id)
+        providers[extraConfig.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+        publish()
+      } else if (!demo) {
         glmKeyRevision++
         providers.glm = null
         publish()

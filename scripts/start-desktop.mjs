@@ -76,6 +76,10 @@ if (syntaxError) {
   })
   async function removeSmokeData() {
     if (!smokeDir) return
+    if (env.QUOTA_DECK_KEEP_SMOKE_DATA === '1') {
+      console.log(`Smoke data retained: ${smokeDir}`)
+      return
+    }
     try {
       // 进程刚退出时个别文件可能仍被占用，带重试。
       await fs.rm(smokeDir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 })

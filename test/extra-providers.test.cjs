@@ -1,0 +1,133 @@
+'use strict'
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
+const { PassThrough } = require('node:stream')
+const { validateConfig, mapResponse, requestJson, connectExtra, MAX_RESPONSE, publicV4 } = require('../src/extra-providers.cjs')
+const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
+const glm = require('../examples/glm-json.json')
+const response = require('../examples/glm-response.fixture.json')
+
+const copy = value => structuredClone(value)
+const simple = () => ({
+  id: 'example', name: 'Example', auth: { env: 'EXAMPLE_KEY', header: 'Authorization', prefix: 'Bearer ' },
+  request: { url: 'https://quota.example.com/usage' },
+  slots: [{ id: 'primary', label: '今日', used: { path: ['used'], unit: 'count' }, limit: { path: ['limit'], unit: 'count' }, reset: { path: ['reset'], unit: 'in-seconds' } }]
+})
+function fakeRequest({ status = 200, body = '{"used":2,"limit":10,"reset":60}', headers = {}, onRequest = () => {} } = {}) {
+  return (url, options, callback) => {
+    onRequest(url, options)
+    const req = new EventEmitter()
+    req.end = () => queueMicrotask(() => {
+      const res = new PassThrough()
+      res.statusCode = status
+      res.headers = headers
+      callback(res)
+      if (!res.destroyed) res.end(body)
+    })
+    req.destroy = () => {}
+    return req
+  }
+}
+const resolve4 = async () => ['8.8.8.8']
+
+test('配置校验拒绝额外字段、内嵌凭据和非法映射', () => {
+  assert.equal(validateConfig(glm), glm)
+  for (const change of [
+    c => { c.auth.secret = 'secret' }, c => { c.request.url = 'http://example.com/' },
+    c => { c.request.url = 'https://name:pass@example.com/' }, c => { c.request.url = 'https://example.com/?key=secret' },
+    c => { c.request.url = 'https://127.0.0.1/' }, c => { c.request.url = 'https://example.com:443/' },
+    c => { c.request.url = 'https://example.com/?' }, c => { c.id = 'constructor' },
+    c => { c.slots[0].used.path = ['__proto__'] }, c => { c.slots[0].reset = null },
+    c => { c.slots[0].used.unit = 'script' }, c => { c.success = null }
+  ]) {
+    const config = copy(glm); change(config)
+    assert.throws(() => validateConfig(config))
+  }
+  const secretKey = copy(glm); secretKey.auth['synthetic-secret'] = true
+  assert.throws(() => validateConfig(secretKey), error => !error.message.includes('synthetic-secret'))
+})
+
+test('GLM 合成响应映射、错误响应及数组筛选', () => {
+  assert.deepEqual(mapResponse(glm, response).windows[0], { id: 'primary', label: '5h 窗口', usedPercent: 42, resetAt: 1900000000000, periodMs: 18000000 })
+  assert.throws(() => mapResponse(glm, { success: false, data: response.data }), /接口报告查询失败/)
+  assert.throws(() => mapResponse(glm, { success: true, data: { limits: [] } }), /筛选/)
+  assert.throws(() => mapResponse(glm, { success: true, data: { limits: [response.data.limits[0], response.data.limits[0]] } }), /筛选/)
+})
+
+test('单位、时间与额外窗口换算，不猜测缺失值', () => {
+  const config = simple()
+  config.slots[0].used.unit = 'megabytes'; config.slots[0].limit.unit = 'gigabytes'
+  config.slots.push({ id: 'weekly', label: '每周', used: { path: ['weekly'], unit: 'percent' }, reset: { path: ['date'], unit: 'iso' }, period: { value: 7, unit: 'days' } })
+  config.slots.push({ id: 'monthly', label: '每月', used: { path: ['monthly'], unit: 'percent' }, reset: { path: ['epoch'], unit: 'unix-seconds' } })
+  const windows = mapResponse(config, { used: 500, limit: 1, reset: 60, weekly: 30, date: '2030-01-01T00:00:00Z', monthly: 50, epoch: 1900000000 }, 100000).windows
+  assert.equal(windows[0].usedPercent, 50); assert.equal(windows[0].resetAt, 160000)
+  assert.equal(windows[1].periodMs, 604800000); assert.equal(windows[1].resetAt, Date.parse('2030-01-01T00:00:00Z'))
+  assert.equal(windows[2].resetAt, 1900000000000)
+  assert.throws(() => mapResponse(config, { used: 1, limit: 0, reset: 1 }), /上限/)
+  assert.throws(() => mapResponse(simple(), { used: '1', limit: 3, reset: 1 }), /非负数字/)
+})
+
+test('只连接解析后的公网 IPv4，TLS 使用原始域名，凭据只进入指定请求头', async () => {
+  const config = simple(); let calls = 0
+  const payload = await requestJson(config, 'synthetic-secret', { resolve4, request: fakeRequest({ onRequest(url, options) {
+    calls++
+    assert.equal(url.hostname, 'quota.example.com')
+    assert.equal(options.headers.Authorization, 'Bearer synthetic-secret')
+    assert.equal(options.family, 4)
+    options.lookup('quota.example.com', {}, (error, ip, family) => { assert.equal(error, null); assert.equal(ip, '8.8.8.8'); assert.equal(family, 4) })
+    assert.equal(options.agent, false)
+  } }) })
+  assert.equal(calls, 1)
+  assert.equal(mapResponse(config, payload, 100000).windows[0].usedPercent, 20)
+  assert.doesNotMatch(JSON.stringify(mapResponse(config, payload)), /synthetic-secret/)
+  for (const ip of ['127.0.0.1', '10.0.0.1', '100.64.0.1', '169.254.169.254', '192.168.1.1', '198.18.0.1', '203.0.113.1', '::1']) assert.equal(publicV4(ip), false)
+  await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => ['8.8.8.8', '127.0.0.1'], request: fakeRequest({ onRequest: () => assert.fail('must not request') }) }), /非公网/)
+  await assert.rejects(requestJson(config, 'bad\nsecret', { resolve4, request: fakeRequest() }), /凭据/)
+})
+
+test('重定向、错误响应、压缩、过大和无效 JSON 均安全失败', async () => {
+  for (const fixture of [
+    { status: 302, headers: { location: 'https://evil.example/secret' } },
+    { status: 401, body: 'synthetic-secret' }, { headers: { 'content-encoding': 'gzip' } },
+    { headers: { 'content-length': String(MAX_RESPONSE + 1) } },
+    { body: 'x'.repeat(MAX_RESPONSE + 1) }, { body: 'synthetic-secret' }
+  ]) {
+    let calls = 0
+    await assert.rejects(requestJson(simple(), 'synthetic-secret', { resolve4, request: fakeRequest({ ...fixture, onRequest: () => { calls++ } }) }), error => {
+      assert.doesNotMatch(error.message, /synthetic-secret|evil\.example/)
+      return true
+    })
+    assert.equal(calls, 1)
+  }
+})
+
+test('额外来源与原有卡片偏好共存', () => {
+  const restored = normalizePreferences({ order: ['codex', 'glm'], visible: ['codex'] }, ['example'])
+  assert.deepEqual(restored.order, ['codex', 'glm', 'example'])
+  assert.deepEqual(restored.visible, ['codex', 'example'])
+  const updated = applyPreferencesPatch(restored, { collapsed: { example: true }, order: ['example', 'codex', 'glm'] }, ['example'])
+  assert.equal(updated.collapsed.example, true)
+  assert.deepEqual(updated.order, ['example', 'codex', 'glm'])
+})
+
+test('模拟完整连接流程：确认之前不联网，成功后只返回展示数据', async () => {
+  const config = simple()
+  const events = []
+  const transport = (provider, secret) => {
+    events.push('network')
+    return requestJson(provider, secret, { resolve4, request: fakeRequest() })
+  }
+  const denied = await connectExtra(config, 'synthetic-secret', async info => {
+    events.push('confirm')
+    assert.deepEqual(info, { domain: 'quota.example.com', header: 'Authorization' })
+    return false
+  }, transport)
+  assert.equal(denied, null)
+  assert.deepEqual(events, ['confirm'])
+  const result = await connectExtra(config, 'synthetic-secret', async () => { events.push('confirm'); return true }, transport)
+  assert.deepEqual(events, ['confirm', 'confirm', 'network'])
+  assert.equal(result.windows[0].usedPercent, 20)
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-secret/)
+})

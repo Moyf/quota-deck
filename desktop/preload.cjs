@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('quotaDeck', {
   lock: (enabled) => ipcRenderer.send('quota:lock', enabled),
   refresh: () => ipcRenderer.send('quota:refresh'),
   configureGlmKey: () => ipcRenderer.send('quota:glm-key'),
+  openExtraWebsite: (id) => ipcRenderer.send('quota:extra-website', id),
   setIntervalMinutes: (minutes) => ipcRenderer.send('quota:interval', minutes),
   preferences: (update) => ipcRenderer.send('quota:preferences', update),
   moveStart: () => ipcRenderer.send('quota:move-start'),
