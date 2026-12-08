@@ -146,3 +146,61 @@ test('系统加密服务失败时保留先前已保存的密钥', { skip: proces
   await store.reconcile([example])
   assert.equal(await store.read(example), 'old-key')
 })
+
+test('清理持续失败时观察到 B，重启恢复 A 不得重新启用凭据', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-change-cleanup-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'old-a')
+  const other = { ...example, request: { url: 'https://other.example/usage' } }
+  const rename = fs.rename
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith('.enc') && String(from).endsWith('.tmp')) throw new Error('synthetic cleanup failure')
+    return rename(from, to)
+  }
+  try {
+    await assert.rejects(store.write(example, 'new-a'), /清理失败/)
+    await store.reconcile([other])
+    const record = JSON.parse(await fs.readFile(path.join(dir, 'extra-key-binding-sample.json'), 'utf8'))
+    assert.equal(record.phase, 'cleanup')
+    assert.equal(record.invalidated, true, 'identity change persisted before failed cleanup')
+    store = createExtraKeyStore(dir, null, makeStore)
+    await store.reconcile([other])
+    await assert.rejects(store.read(example), /不可用/)
+  } finally { fs.rename = rename }
+  store = createExtraKeyStore(dir, null, makeStore)
+  await store.reconcile([example])
+  assert.equal(await store.read(example), '', 'recovery cannot revive A')
+  const record = JSON.parse(await fs.readFile(path.join(dir, 'extra-key-binding-sample.json'), 'utf8'))
+  assert.equal(record.token, null)
+  const files = (await fs.readdir(dir)).filter(name => /^extra-key-v2-.*\.enc$/.test(name))
+  const contents = await Promise.all(files.map(name => fs.readFile(path.join(dir, name), 'utf8')))
+  assert.ok(contents.some(value => value.includes('new-a')), 'invalidated committed ciphertext is retained for recovery')
+  await store.write(example, 'fresh-a')
+  assert.equal(await store.read(example), 'fresh-a')
+})
+
+test('暂存失败恢复受阻时观察到身份变更仍持久撤销旧绑定', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-change-staging-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'old-a')
+  const other = { ...example, name: 'B' }
+  const rename = fs.rename
+  let markerWrites = 0
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith('extra-key-binding-sample.json') && ++markerWrites === 2) throw new Error('synthetic commit failure')
+    if (String(to).endsWith('.enc') && String(from).endsWith('.tmp')) throw new Error('synthetic cleanup failure')
+    return rename(from, to)
+  }
+  try {
+    await assert.rejects(store.write(example, 'candidate-a'))
+    await store.reconcile([other])
+    const record = JSON.parse(await fs.readFile(path.join(dir, 'extra-key-binding-sample.json'), 'utf8'))
+    assert.equal(record.phase, 'staging')
+    assert.equal(record.invalidated, true)
+  } finally { fs.rename = rename }
+  store = createExtraKeyStore(dir, null, makeStore)
+  await store.reconcile([example])
+  assert.equal(await store.read(example), '')
+})

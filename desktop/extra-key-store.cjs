@@ -37,15 +37,15 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
     const data = JSON.parse(text)
     const validToken = value => value === null || (typeof value === 'string' && UUID.test(value))
     const validV1 = data?.version === 1 && validToken(data.token) && Object.keys(data).every(key => ['version', 'token'].includes(key))
-    const validV2 = data?.version === 2 && validToken(data.token) && ['staging', 'cleanup', 'blocked'].includes(data.phase) && validToken(data.candidate) && (data.phase !== 'staging' || data.candidate !== null) && (data.phase === 'staging' || data.candidate === null) && (data.phase !== 'staging' || data.candidate !== data.token) && (data.blockedBefore === undefined || (data.phase === 'staging' && data.blockedBefore === true)) && Object.keys(data).every(key => ['version', 'token', 'phase', 'candidate', 'blockedBefore'].includes(key))
+    const validV2 = data?.version === 2 && validToken(data.token) && ['staging', 'cleanup', 'blocked'].includes(data.phase) && validToken(data.candidate) && (data.phase !== 'staging' || data.candidate !== null) && (data.phase === 'staging' || data.candidate === null) && (data.phase !== 'staging' || data.candidate !== data.token) && (data.blockedBefore === undefined || (data.phase === 'staging' && data.blockedBefore === true)) && (data.invalidated === undefined || (data.phase !== 'blocked' && data.invalidated === true)) && Object.keys(data).every(key => ['version', 'token', 'phase', 'candidate', 'blockedBefore', 'invalidated'].includes(key))
     if (!validV1 && !validV2) throw new Error('密钥绑定无效')
     return data
   }
-  async function setMarker(id, token, phase, candidate = null, blockedBefore = false) {
+  async function setMarker(id, token, phase, candidate = null, blockedBefore = false, invalidated = false) {
     await fs.mkdir(dir, { recursive: true })
     const file = markerPath(id)
     const temp = `${file}.${randomUUID()}.tmp`
-    await fs.writeFile(temp, JSON.stringify(phase ? { version: 2, token, phase, candidate, ...(blockedBefore ? { blockedBefore: true } : {}) } : { version: 1, token }) + '\n', { flag: 'wx', mode: 0o600, flush: true })
+    await fs.writeFile(temp, JSON.stringify(phase ? { version: 2, token, phase, candidate, ...(blockedBefore ? { blockedBefore: true } : {}), ...(invalidated ? { invalidated: true } : {}) } : { version: 1, token }) + '\n', { flag: 'wx', mode: 0o600, flush: true })
     await fs.rename(temp, file)
   }
   const encryptedPath = (id, token) => path.join(dir, `extra-key-v2-${id}-${token}.enc`)
@@ -77,15 +77,16 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
   async function recover(id, current) {
     if (current?.phase === 'staging') {
       await eraseBoundFiles(id, current.token, current.candidate)
-      await setMarker(id, current.token, current.blockedBefore ? 'blocked' : undefined)
+      await setMarker(id, current.invalidated ? null : current.token, !current.invalidated && current.blockedBefore ? 'blocked' : undefined)
     } else if (current?.phase === 'cleanup') {
       await eraseBoundFiles(id, current.token)
-      await setMarker(id, current.token)
+      await setMarker(id, current.invalidated ? null : current.token)
     }
   }
   return {
     read(config) { return schedule(config.id, async () => {
-      if (quarantined.has(config.id) || (await marker(config.id))?.phase === 'blocked') throw new Error('此供应商的密钥绑定不可用，请重新配置')
+      const state = await marker(config.id)
+      if (quarantined.has(config.id) || state?.phase === 'blocked' || state?.invalidated) throw new Error('此供应商的密钥绑定不可用，请重新配置')
       return readBound(config)
     }) },
     write(config, key) { return schedule(config.id, async () => {
@@ -125,9 +126,25 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
             try {
               let old = await marker(id)
               if (old?.phase === 'blocked') { quarantined.add(id); return }
+              // Persist an observed change before recovery: cleanup may fail or be interrupted.
+              if (old?.token && !old.invalidated) {
+                let matches = false
+                try { matches = active.has(id) && Boolean(await readBound(active.get(id))) }
+                catch (error) {
+                  if (old.phase) await setMarker(id, old.token, old.phase, old.candidate, old.blockedBefore, true)
+                  throw error
+                }
+                if (!matches) {
+                  if (old.phase) {
+                    await setMarker(id, old.token, old.phase, old.candidate, old.blockedBefore, true)
+                    old = await marker(id)
+                  } else {
+                    await setMarker(id, null)
+                    old = await marker(id)
+                  }
+                }
+              }
               await recover(id, old)
-              old = await marker(id)
-              if (old?.token && (!active.has(id) || !(await readBound(active.get(id))))) await setMarker(id, null)
               quarantined.delete(id)
             } catch {
               quarantined.add(id)
