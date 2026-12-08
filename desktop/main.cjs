@@ -67,6 +67,7 @@ let providers = { glm: null, codex: null }
 let extraProviders = []
 const approvedExtras = new Map()
 const pendingExtras = new Map()
+const extraRefreshes = new Map()
 const extraIds = () => extraProviders.map(config => config.id)
 let refreshing = false
 let refreshAfterCurrent = false
@@ -256,6 +257,30 @@ function scheduleNextRefresh() {
   publish()
 }
 
+// Extra providers never hold up built-in results or the next scheduled refresh.
+// Repeated refreshes share an in-flight request for the same approval; a new
+// approval may start immediately, but an older completion cannot replace it.
+function refreshExtra(config, transport = requestJson) {
+  const approval = approvedExtras.get(config.id)
+  if (!approval || approval.config !== config || extraRefreshes.get(config.id)?.approval === approval) return
+  const job = { approval }
+  extraRefreshes.set(config.id, job)
+  void (async () => {
+    try {
+      const data = mapResponse(config, await transport(config, approval.credential))
+      if (shutdownStarted || approvedExtras.get(config.id) !== approval) return
+      providers[config.id] = { data, dataAt: Date.now(), error: null }
+      publish()
+    } catch (error) {
+      if (shutdownStarted || approvedExtras.get(config.id) !== approval) return
+      providers[config.id] = { data: providers[config.id]?.data || null, dataAt: providers[config.id]?.dataAt || null, error: error.message }
+      publish()
+    } finally {
+      if (extraRefreshes.get(config.id) === job) extraRefreshes.delete(config.id)
+    }
+  })().catch(() => {})
+}
+
 async function refresh(context) {
   if (refreshing) return
   refreshing = true
@@ -267,17 +292,8 @@ async function refresh(context) {
       providers = demoQuota()
       fetchedAt = Date.now()
     } else {
+      for (const config of extraProviders) refreshExtra(config, context?.extraRequest)
       const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory })
-      await Promise.all(extraProviders.map(async config => {
-        const approval = approvedExtras.get(config.id)
-        if (!approval || approval.config !== config) return
-        try {
-          const data = mapResponse(config, await requestJson(config, approval.credential))
-          if (approvedExtras.get(config.id) === approval) providers[config.id] = { data, dataAt: Date.now(), error: null }
-        } catch (error) {
-          if (approvedExtras.get(config.id) === approval) providers[config.id] = { data: providers[config.id]?.data || null, dataAt: providers[config.id]?.dataAt || null, error: error.message }
-        }
-      }))
       const now = Date.now()
       const records = []
       for (const name of PROVIDER_IDS) {
@@ -1365,6 +1381,38 @@ async function runSmoke() {
   publish()
   await win.webContents.executeJavaScript(`new Promise(resolve => setTimeout(resolve, 50))`)
   assert.equal(await win.webContents.executeJavaScript(`!!document.querySelector('[data-provider="fixture"] .extra-website')`), false)
+  if (process.platform !== 'linux') {
+    const deferred = []
+    let extraCalls = 0
+    const extraRequest = async () => {
+      extraCalls++
+      return await new Promise(resolve => deferred.push(resolve))
+    }
+    const before = (await fs.readFile(historyFile, 'utf8')).length
+    const builtInRefresh = refresh({ ...stubContext, extraRequest })
+    let deadline
+    const completed = await Promise.race([
+      builtInRefresh.then(() => true),
+      new Promise(resolve => { deadline = setTimeout(() => resolve(false), 5000) })
+    ])
+    clearTimeout(deadline)
+    assert.equal(completed, true, 'a stalled extra provider must not block built-in refresh')
+    assert.equal(providers.glm.data.tokenWindow.usedPercent, 47)
+    assert.equal(providers.codex.data.windows[0].usedPercent, 28)
+    assert.ok((await fs.readFile(historyFile, 'utf8')).length > before, 'built-in history is written while the extra request is pending')
+    assert.equal(extraCalls, 1)
+    await refresh({ ...stubContext, extraRequest })
+    assert.equal(extraCalls, 1, 'do not overlap requests for the same approval')
+    approvedExtras.set('fixture', { config: extraFixture, credential: fixtureKey })
+    await refresh({ ...stubContext, extraRequest })
+    assert.equal(extraCalls, 2, 'a new approval can start without waiting for the old request')
+    deferred[1]({ day: 31, week: 22 })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 31)
+    deferred[0]({ day: 99, week: 22 })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 31, 'stale approval cannot overwrite newer data')
+  }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
     console.error(`Quota Deck smoke failed:\n  ${failures.join('\n  ')}`)
