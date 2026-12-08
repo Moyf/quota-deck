@@ -68,12 +68,18 @@ let extraProviders = []
 const approvedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
+const extraRevisions = new Map()
 const extraIds = () => extraProviders.map(config => config.id)
 function revokeExtra(id) {
+  extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
   approvedExtras.get(id)?.controller.abort()
   pendingExtras.get(id)?.controller.abort()
   approvedExtras.delete(id)
   pendingExtras.delete(id)
+  if (!shutdownStarted && extraProviders.some(config => config.id === id)) {
+    providers[id] = { data: null, error: '请在右键菜单授权并测试连接' }
+    publish()
+  }
 }
 let refreshing = false
 let refreshAfterCurrent = false
@@ -411,12 +417,16 @@ async function importExtraProvider(testHooks = {}) {
     publish()
     if (!testHooks.skipConfirm) await confirmExtraProvider(config)
   } catch (error) {
-    await dialog.showMessageBox(win, { type: 'error', message: '无法导入供应商', detail: error instanceof SyntaxError ? 'JSON 格式无效' : error.message })
+    const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
+    await messageBox({ type: 'error', message: '无法导入供应商', detail: error instanceof SyntaxError ? 'JSON 格式无效' : error.message })
   }
 }
 
 async function confirmExtraProvider(config, testHooks = {}) {
   const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
+  if (shutdownStarted || !extraProviders.includes(config)) return
+  revokeExtra(config.id)
+  const revision = extraRevisions.get(config.id)
   let credential = process.env[config.auth.env]
   let source = `环境变量 ${config.auth.env}`
   if (!credential) {
@@ -424,16 +434,17 @@ async function confirmExtraProvider(config, testHooks = {}) {
       credential = await createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${config.id}.enc`), safeStorage).read()
       source = '本机加密凭据'
     } catch {
-      await messageBox({ type: 'error', message: '无法读取本机加密凭据', detail: `请重新配置凭据，或设置环境变量 ${config.auth.env}。` })
+      if (extraRevisions.get(config.id) === revision)
+        await messageBox({ type: 'error', message: '无法读取本机加密凭据', detail: `请重新配置凭据，或设置环境变量 ${config.auth.env}。` })
       return
     }
   }
+  if (shutdownStarted || extraRevisions.get(config.id) !== revision || !extraProviders.includes(config)) return
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
     await messageBox({ type: 'error', message: '未找到有效凭据', detail: `请在菜单中配置凭据，或在启动应用前设置环境变量 ${config.auth.env}。` })
     return
   }
   const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
-  revokeExtra(config.id)
   const approval = { config, credential, controller: new AbortController() }
   pendingExtras.set(config.id, approval)
   try {
@@ -1365,6 +1376,22 @@ async function runSmoke() {
     }, transport })
     assert.equal(requests, 1)
     assert.equal(JSON.stringify(state()).includes(fixtureKey), false, 'credential is absent from renderer state')
+    await confirmExtraProvider(extraFixture, { messageBox: async () => ({ response: 0 }), transport })
+    assert.equal(approvedExtras.has('fixture'), false, 'cancelling confirmation revokes the previous approval')
+    assert.equal(providers.fixture.data, null, 'cancelled confirmation clears the old snapshot')
+    assert.equal(providers.fixture.error, '请在右键菜单授权并测试连接')
+    await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+      const start = Date.now()
+      const check = () => {
+        const note = document.querySelector('[data-provider="fixture"] .note')
+        if (note && note.textContent.includes('请在右键菜单授权并测试连接')) return resolve()
+        if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
+        setTimeout(check, 50)
+      }
+      check()
+    })`)
+    await confirmExtraProvider(extraFixture, { messageBox: async () => ({ response: 1 }), transport })
+    assert.equal(requests, 2, 'reauthorization restores a fresh snapshot')
   } else {
     providers.fixture = { data: mapResponse(extraFixture, { day: 14, week: 22 }), dataAt: Date.now(), error: null }
   }
@@ -1470,6 +1497,76 @@ async function runSmoke() {
     await connection
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(attemptedRequests, 0, 'credential change must prevent an HTTPS request after DNS')
+
+    const successHooks = {
+      messageBox: async () => ({ response: 1 }),
+      transport: async () => ({ day: 14, week: 22 })
+    }
+    const assertUnauthorized = async () => {
+      assert.equal(approvedExtras.has('fixture'), false)
+      assert.equal(providers.fixture.data, null)
+      assert.equal(providers.fixture.error, '请在右键菜单授权并测试连接')
+      await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+        const start = Date.now()
+        const check = () => {
+          const note = document.querySelector('[data-provider="fixture"] .note')
+          if (note && note.textContent.includes('请在右键菜单授权并测试连接')) return resolve()
+          if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
+          setTimeout(check, 50)
+        }
+        check()
+      })`)
+    }
+    await confirmExtraProvider(replacement, successHooks)
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 14)
+    const savedRename = fs.rename
+    fs.rename = async () => { throw new Error('synthetic write failure') }
+    try {
+      await importExtraProvider({ selected: { canceled: false, filePaths: [importFile] }, skipConfirm: true, messageBox: async () => ({ response: 0 }) })
+    } finally { fs.rename = savedRename }
+    await assertUnauthorized()
+
+    await confirmExtraProvider(replacement, successHooks)
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 14)
+    await openGlmKeyDialog(replacement)
+    const savedUnlink = fs.unlink
+    fs.rename = async () => { throw new Error('synthetic write failure') }
+    fs.unlink = async () => {}
+    let failedSave
+    try {
+      failedSave = await keyDialog.webContents.executeJavaScript('window.glmKeyDialog.save("fictional-failed-key")')
+    } finally { fs.rename = savedRename; fs.unlink = savedUnlink }
+    assert.equal(failedSave.ok, false)
+    await assertUnauthorized()
+    const dialogClosed = new Promise(resolve => keyDialog.once('closed', resolve))
+    await keyDialog.webContents.executeJavaScript('window.glmKeyDialog.cancel()')
+    await dialogClosed
+
+    // A revoked or replaced credential read must not resurrect authorization.
+    let finishOpen
+    let consentPrompts = 0
+    let requestsAfterRevoke = 0
+    const savedOpen = fs.open
+    fs.open = async (file, ...args) => {
+      if (file === path.join(app.getPath('userData'), 'extra-key-fixture.enc'))
+        await new Promise(resolve => { finishOpen = resolve })
+      return await savedOpen(file, ...args)
+    }
+    try {
+      const waitingCredential = confirmExtraProvider(replacement, {
+        messageBox: async () => { consentPrompts++; return { response: 1 } },
+        transport: async () => { requestsAfterRevoke++; return { day: 14, week: 22 } }
+      })
+      const started = Date.now()
+      while (!finishOpen && Date.now() - started < 5000) await new Promise(resolve => setImmediate(resolve))
+      assert.equal(typeof finishOpen, 'function')
+      revokeExtra('fixture')
+      finishOpen()
+      await waitingCredential
+    } finally { fs.open = savedOpen }
+    assert.equal(consentPrompts, 0)
+    assert.equal(requestsAfterRevoke, 0)
+    await assertUnauthorized()
   }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
