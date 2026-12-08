@@ -21,7 +21,8 @@ const {
   CARD_OPACITIES,
   PROVIDER_IDS,
   normalizePreferences,
-  applyPreferencesPatch
+  applyPreferencesPatch,
+  effectiveVisible
 } = require('./preferences.cjs')
 const { demoQuota } = require('./demo.cjs')
 
@@ -128,7 +129,7 @@ function state() {
     alwaysOnTop,
     intervalMinutes,
     refreshing,
-    preferences: { ...preferences, visible: preferences.visible.filter(id => !extraProviders.some(config => config.id === id && config.visible === false)) },
+    preferences: { ...preferences, visible: effectiveVisible(preferences.visible, extraProviders) },
     providers,
     extraProviders: extraProviders.filter(config => config.visible !== false).map(({ id, name, website }) => ({ id, name, hasWebsite: Boolean(website) })),
     fetchedAt,
@@ -587,14 +588,18 @@ function menu() {
       submenu: [...PROVIDER_IDS, ...extraIds()].map((id) => ({
         label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
         type: 'checkbox',
-        checked: preferences.visible.includes(id) && !extraProviders.some(config => config.id === id && config.visible === false),
+        checked: effectiveVisible(preferences.visible, extraProviders).includes(id),
         enabled: !extraProviders.some(config => config.id === id && config.visible === false),
         click: () => {
           const current = preferences.visible
+          const shown = effectiveVisible(current, extraProviders)
+          // A temporary fallback is checked but is not part of the saved choice.
+          if (shown.includes(id) && !current.includes(id)) return
           const next = current.includes(id)
             ? current.filter((item) => item !== id)
             : [...current, id]
-          // 至少保留一家：取消最后一家时菜单勾选由回推状态恢复。
+          // Hidden configurations cannot count as a visible card.
+          if (!next.some(item => !extraProviders.some(config => config.id === item && config.visible === false))) return
           setPreferences({ visible: next })
         }
       }))
@@ -1608,22 +1613,40 @@ async function runSmoke() {
     assert.equal(approval.controller.signal.aborted, true, 'editing revokes prior authorization')
     assert.equal(extraProviders.length, 2)
     assert.equal(extraProviders[0].name, '文件修改后的来源')
+    setPreferences({ visible: ['fixture'] })
     const visibleApproval = { config: extraProviders[0], credential: fixtureKey, controller: new AbortController() }
     approvedExtras.set('fixture', visibleApproval)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     let hiddenRequests = 0
     await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
     assert.equal(visibleApproval.controller.signal.aborted, true)
-    assert.equal(state().preferences.visible.includes('fixture'), false)
+    assert.deepEqual(state().preferences.visible, ['glm'], 'a built-in card is temporarily visible')
+    await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'glm'`)
+    assert.deepEqual(preferences.visible, ['fixture'], 'the saved selection remains intact')
+    const visibilityMenu = () => menu().items.find(item => item.label === '显示供应商').submenu.items
+    assert.equal(visibilityMenu().find(item => item.label === 'GLM Coding Plan').checked, true)
+    visibilityMenu().find(item => item.label === 'GLM Coding Plan').click()
+    assert.deepEqual(preferences.visible, ['fixture'], 'fallback cannot be unchecked as the last visible card')
     assert.equal(state().extraProviders.some(item => item.id === 'fixture'), false)
     await confirmExtraProvider(extraProviders[0], { messageBox: async () => { throw new Error('hidden provider cannot request consent') } })
     refreshExtra(extraProviders[0], async () => { hiddenRequests++; return {} })
     assert.equal(hiddenRequests, 0)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: true }] }))
     await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
-    assert.equal(state().preferences.visible.includes('fixture'), true)
+    assert.deepEqual(state().preferences.visible, ['fixture'], 'unhide restores the saved choice')
+    await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'fixture'`)
+    assert.deepEqual(preferences.visible, ['fixture'])
     assert.equal(approvedExtras.has('fixture'), false)
     assert.equal(hiddenRequests, 0)
+    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
+    await reloadExtraProviders()
+    visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
+    assert.deepEqual(state().preferences.visible, ['codex'])
+    visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
+    assert.deepEqual(state().preferences.visible, ['codex'], 'hidden selections cannot satisfy the minimum')
+    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: true }] }))
+    await reloadExtraProviders()
+    assert.deepEqual(state().preferences.visible, ['codex', 'fixture'])
     const pending = { config: extraProviders[0], credential: fixtureKey, controller: new AbortController() }
     pendingExtras.set(extraProviders[0].id, pending)
     await fs.writeFile(extraConfigFile, '{ invalid')

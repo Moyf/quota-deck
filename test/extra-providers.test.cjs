@@ -5,7 +5,7 @@ const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 const { validateConfig, mapResponse, requestJson, connectExtra, MAX_RESPONSE, publicV4 } = require('../src/extra-providers.cjs')
-const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
+const { normalizePreferences, applyPreferencesPatch, effectiveVisible } = require('../desktop/preferences.cjs')
 const glm = require('../examples/glm-json.json')
 const response = require('../examples/glm-response.fixture.json')
 
@@ -172,4 +172,12 @@ test('撤销会传递给 HTTPS 请求，连接测试不会在确认后使用已�
   await assert.rejects(pending, /授权已撤销/)
   const duringConfirm = new AbortController()
   await assert.rejects(connectExtra(simple(), 'synthetic-secret', async () => { duringConfirm.abort(); return true }, () => assert.fail('must not request'), { signal: duringConfirm.signal }), /授权已撤销/)
+})
+
+test('隐藏唯一可见来源时临时显示内置卡片，恢复后不改变原偏好', () => {
+  const selected = ['example']
+  assert.deepEqual(effectiveVisible(selected, [{ id: 'example', visible: false }]), ['glm'])
+  assert.deepEqual(selected, ['example'])
+  assert.deepEqual(effectiveVisible(selected, [{ id: 'example', visible: true }]), ['example'])
+  assert.deepEqual(effectiveVisible(['codex', 'example'], [{ id: 'example', visible: false }]), ['codex'])
 })
