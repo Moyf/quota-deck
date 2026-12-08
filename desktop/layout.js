@@ -4,7 +4,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const MIN_WIDTH = 260
   const MIN_HEIGHT = 180
-  const DEFAULT_WIDTH = 320
+  const DEFAULT_WIDTH = 400
   const DEFAULT_HEIGHT = 360
 
   function resizeBounds(start, edge, dx, dy, workArea) {

@@ -4,6 +4,7 @@
 module.exports = {
   "id": "glm-json",
   "name": "GLM JSON 示例",
+  "visible": true,
   "website": "https://www.bigmodel.cn/",
   "auth": {
     "env": "GLM_API_KEY",

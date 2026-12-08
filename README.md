@@ -29,7 +29,7 @@ pnpm desktop:demo
 
 ## 数据与隐私
 
-认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。隐藏卡片只改变显示，不停止对应服务的查询。
+认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。菜单中隐藏内置来源卡片只改变显示，不停止查询；额外来源可在配置文件中设置 `visible: false` 来隐藏并停止请求。
 
 布局和主题存放在 Electron 的用户数据目录 `quota-deck-community` 中。通过弹窗保存的 GLM Key 由系统加密，单独存放在同一用户数据目录，既不写入布局，也不回填到弹窗。系统加密不可用时不会降级为明文，请改用环境变量。`.env` 和构建产物不纳入 Git 或分发包；便携版也支持弹窗配置，或将 `.env` 放在 `resources/app/` 下。
 

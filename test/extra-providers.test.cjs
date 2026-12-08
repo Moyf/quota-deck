@@ -34,6 +34,8 @@ const resolve4 = async () => ['8.8.8.8']
 
 test('配置校验拒绝额外字段、内嵌凭据和非法映射', () => {
   assert.equal(validateConfig(glm), glm)
+  assert.equal(validateConfig({ ...glm, visible: false }).visible, false)
+  assert.throws(() => validateConfig({ ...glm, visible: 'false' }), /visible/)
   for (const change of [
     c => { c.auth.secret = 'secret' }, c => { c.request.url = 'http://example.com/' },
     c => { c.request.url = 'https://name:pass@example.com/' }, c => { c.request.url = 'https://example.com/?key=secret' },

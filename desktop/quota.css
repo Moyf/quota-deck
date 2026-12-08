@@ -96,10 +96,10 @@ body.gesture-active #surface {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
   justify-content: safe center;
   min-height: 0;
-  padding-right: 2px;
+  padding: 12px 12px 16px;
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -112,7 +112,7 @@ body.gesture-active #surface {
   padding: 12px 14px;
   border-radius: 12px;
   background: rgb(var(--panel-rgb) / var(--card-alpha));
-  box-shadow: 0 6px 18px var(--shadow);
+  box-shadow: 0 4px 10px var(--shadow);
   outline: 1px solid var(--card-border);
   outline-offset: -1px;
 }
