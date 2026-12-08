@@ -11,6 +11,7 @@ function identity(config) {
 }
 function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
   const queues = new Map()
+  const quarantined = new Set()
   const markerPath = id => path.join(dir, `extra-key-binding-${id}.json`)
   function schedule(id, fn) {
     if (!ID.test(id) || ['glm', 'codex', 'constructor'].includes(id)) return Promise.reject(new Error('无效的供应商 ID'))
@@ -34,23 +35,28 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
     } catch (error) { if (error.code === 'ENOENT') return null; throw error }
     finally { await handle?.close() }
     const data = JSON.parse(text)
-    if (!data || data.version !== 1 || (data.token !== null && (typeof data.token !== 'string' || !UUID.test(data.token))) || Object.keys(data).some(key => !['version', 'token'].includes(key))) throw new Error('密钥绑定无效')
+    const validToken = value => value === null || (typeof value === 'string' && UUID.test(value))
+    const validV1 = data?.version === 1 && validToken(data.token) && Object.keys(data).every(key => ['version', 'token'].includes(key))
+    const validV2 = data?.version === 2 && validToken(data.token) && ['staging', 'cleanup', 'blocked'].includes(data.phase) && validToken(data.candidate) && (data.phase !== 'staging' || data.candidate !== null) && (data.phase === 'staging' || data.candidate === null) && (data.phase !== 'staging' || data.candidate !== data.token) && (data.blockedBefore === undefined || (data.phase === 'staging' && data.blockedBefore === true)) && Object.keys(data).every(key => ['version', 'token', 'phase', 'candidate', 'blockedBefore'].includes(key))
+    if (!validV1 && !validV2) throw new Error('密钥绑定无效')
     return data
   }
-  async function setMarker(id, token) {
+  async function setMarker(id, token, phase, candidate = null, blockedBefore = false) {
     await fs.mkdir(dir, { recursive: true })
     const file = markerPath(id)
     const temp = `${file}.${randomUUID()}.tmp`
-    await fs.writeFile(temp, JSON.stringify({ version: 1, token }) + '\n', { flag: 'wx', mode: 0o600, flush: true })
+    await fs.writeFile(temp, JSON.stringify(phase ? { version: 2, token, phase, candidate, ...(blockedBefore ? { blockedBefore: true } : {}) } : { version: 1, token }) + '\n', { flag: 'wx', mode: 0o600, flush: true })
     await fs.rename(temp, file)
   }
   const encryptedPath = (id, token) => path.join(dir, `extra-key-v2-${id}-${token}.enc`)
-  async function eraseBoundFiles(id) {
+  async function eraseBoundFiles(id, preserve = null, only = null) {
     let files
     try { files = await fs.readdir(dir) } catch (error) { if (error.code === 'ENOENT') return; throw error }
     const prefix = `extra-key-v2-${id}-`
     for (const name of files) {
       if (!name.startsWith(prefix) || !name.endsWith('.enc') || !UUID.test(name.slice(prefix.length, -4))) continue
+      const token = name.slice(prefix.length, -4)
+      if (token === preserve || (only && token !== only)) continue
       // Replace the directory entry without following a symlink; preserve unrelated and legacy files.
       const file = path.join(dir, name)
       const temp = `${file}.${randomUUID()}.tmp`
@@ -68,18 +74,41 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
       if (!data || data.version !== 1 || data.token !== current.token || data.identity !== identity(config) || typeof data.key !== 'string') return ''
       return data.key
   }
+  async function recover(id, current) {
+    if (current?.phase === 'staging') {
+      await eraseBoundFiles(id, current.token, current.candidate)
+      await setMarker(id, current.token, current.blockedBefore ? 'blocked' : undefined)
+    } else if (current?.phase === 'cleanup') {
+      await eraseBoundFiles(id, current.token)
+      await setMarker(id, current.token)
+    }
+  }
   return {
-    read(config) { return schedule(config.id, () => readBound(config)) },
+    read(config) { return schedule(config.id, async () => {
+      if (quarantined.has(config.id) || (await marker(config.id))?.phase === 'blocked') throw new Error('此供应商的密钥绑定不可用，请重新配置')
+      return readBound(config)
+    }) },
     write(config, key) { return schedule(config.id, async () => {
-      // Verify an existing marker before replacing it, preserving invalid files for recovery.
-      await marker(config.id)
-      await setMarker(config.id, null)
-      await eraseBoundFiles(config.id)
-      if (!key) return
-      const token = randomUUID()
-      const payload = JSON.stringify({ version: 1, token, identity: identity(config), key })
-      await makeStore(encryptedPath(config.id, token), safeStorage).write(payload)
-      await setMarker(config.id, token)
+      let current = await marker(config.id)
+      await recover(config.id, current)
+      current = await marker(config.id)
+      const oldToken = current?.token ?? null
+      const token = key ? randomUUID() : null
+      if (key) {
+        await setMarker(config.id, oldToken, 'staging', token, current?.phase === 'blocked')
+        try {
+          const payload = JSON.stringify({ version: 1, token, identity: identity(config), key })
+          await makeStore(encryptedPath(config.id, token), safeStorage).write(payload)
+        } catch (error) {
+          try { await recover(config.id, await marker(config.id)) } catch {}
+          throw error
+        }
+      }
+      // The marker switch is the commit point; previous ciphertext is untouched until then.
+      await setMarker(config.id, token, 'cleanup')
+      quarantined.delete(config.id)
+      try { await recover(config.id, await marker(config.id)) }
+      catch { throw new Error('新设置已保存，但旧密钥清理失败；请检查权限后重试') }
     }) },
     reconcile(configs) { return (async () => {
       let entries
@@ -91,10 +120,24 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
         if (match) candidates.add(match[1])
       }
       for (const id of candidates) {
-        await schedule(id, async () => {
-          const old = await marker(id)
-          if (old?.token && (!active.has(id) || !(await readBound(active.get(id))))) await setMarker(id, null)
-        })
+        try {
+          await schedule(id, async () => {
+            try {
+              let old = await marker(id)
+              if (old?.phase === 'blocked') { quarantined.add(id); return }
+              await recover(id, old)
+              old = await marker(id)
+              if (old?.token && (!active.has(id) || !(await readBound(active.get(id))))) await setMarker(id, null)
+              quarantined.delete(id)
+            } catch {
+              quarantined.add(id)
+              try {
+                const old = await marker(id)
+                if (old?.token && !old.phase) await setMarker(id, old.token, 'blocked')
+              } catch {}
+            }
+          })
+        } catch { quarantined.add(id) }
       }
     })() }
   }

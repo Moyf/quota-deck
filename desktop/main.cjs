@@ -1919,6 +1919,28 @@ async function runSmoke() {
     await reloadExtraProviders()
     assert.equal(extraConfigError, null)
     assert.deepEqual(extraProviders, [])
+    if (process.platform !== 'linux') {
+      const broken = { ...extraFixture, id: 'broken', name: '虚构损坏来源', auth: { ...extraFixture.auth, env: 'QUOTA_DECK_SMOKE_ONLY_KEY' } }
+      const healthy = { ...extraFixture, id: 'healthy', name: '虚构正常来源' }
+      await fs.writeFile(path.join(app.getPath('userData'), 'extra-key-binding-broken.json'), '{ invalid')
+      await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [broken, healthy] }))
+      await reloadExtraProviders()
+      assert.equal(extraConfigError, null, 'one invalid binding does not invalidate the providers file')
+      await extraKeyStore.write(extraProviders[1], fixtureKey)
+      await reloadExtraProviders()
+      let requests = 0
+      const previousEnv = process.env.QUOTA_DECK_SMOKE_ONLY_KEY
+      process.env.QUOTA_DECK_SMOKE_ONLY_KEY = fixtureKey
+      try {
+        const hooks = { messageBox: async () => ({ response: 1 }), transport: async () => { requests++; return { day: 14, week: 22 } } }
+        await confirmExtraProvider(extraProviders[0], hooks)
+        await confirmExtraProvider(extraProviders[1], hooks)
+        assert.equal(requests, 2, 'environment and healthy stored credentials remain usable')
+      } finally {
+        if (previousEnv === undefined) delete process.env.QUOTA_DECK_SMOKE_ONLY_KEY
+        else process.env.QUOTA_DECK_SMOKE_ONLY_KEY = previousEnv
+      }
+    }
   }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
