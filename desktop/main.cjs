@@ -5,7 +5,7 @@ const assert = require('node:assert/strict')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell } = require('electron')
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell, nativeTheme } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
 const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra } = require('../src/extra-providers.cjs')
 const { createHash } = require('node:crypto')
@@ -54,6 +54,8 @@ let win
 let keyDialog
 let keyDialogUrl
 let keyDialogProvider = null
+let keyDialogAutoConnect = null
+let smokeAutoConnectHooks = null
 let keySaving = false
 let glmKeyRevision = 0
 let tray
@@ -77,7 +79,7 @@ function revokeExtra(id) {
   approvedExtras.delete(id)
   pendingExtras.delete(id)
   if (!shutdownStarted && extraProviders.some(config => config.id === id)) {
-    providers[id] = { data: null, error: '请在右键菜单授权并测试连接' }
+    providers[id] = { data: null, error: null, needsAuthorization: true }
     publish()
   }
 }
@@ -129,6 +131,7 @@ function state() {
     alwaysOnTop,
     intervalMinutes,
     refreshing,
+    resolvedTheme: preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme,
     preferences: { ...preferences, visible: effectiveVisible(preferences.visible, extraProviders) },
     providers,
     extraProviders: extraProviders.filter(config => config.visible !== false).map(({ id, name, website }) => ({ id, name, hasWebsite: Boolean(website) })),
@@ -279,7 +282,7 @@ function refreshExtra(config, transport = requestJson) {
   extraRefreshes.set(config.id, job)
   void (async () => {
     try {
-      const data = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal }))
+      const data = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
       if (shutdownStarted || approvedExtras.get(config.id) !== approval) return
       providers[config.id] = { data, dataAt: Date.now(), error: null }
       publish()
@@ -422,7 +425,7 @@ async function loadExtraProviders() {
       previous.delete(config.id)
       if (old && JSON.stringify(old) === JSON.stringify(config)) return old
       revokeExtra(config.id)
-      providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+      providers[config.id] = { data: null, error: null, needsAuthorization: true }
       return config
     })
     for (const id of previous.keys()) { revokeExtra(id); delete providers[id] }
@@ -449,30 +452,31 @@ async function confirmExtraProvider(config, testHooks = {}) {
   if (!credential) {
     try {
       credential = await createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${config.id}.enc`), safeStorage).read()
-      source = '本机加密凭据'
+      source = '本机加密保存的 API Key'
     } catch {
       if (extraRevisions.get(config.id) === revision)
-        await messageBox({ type: 'error', message: '无法读取本机加密凭据', detail: `请重新配置凭据，或设置环境变量 ${config.auth.env}。` })
+        await messageBox({ type: 'error', message: '无法读取本机保存的 API Key', detail: `请重新配置 API Key，或设置环境变量 ${config.auth.env}。` })
       return
     }
   }
   if (shutdownStarted || extraRevisions.get(config.id) !== revision || !extraProviders.includes(config)) return
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
-    await messageBox({ type: 'error', message: '未找到有效凭据', detail: `请在菜单中配置凭据，或在启动应用前设置环境变量 ${config.auth.env}。` })
+    await messageBox({ type: 'error', message: '未找到有效的 API Key', detail: `请在右键菜单的额外供应商中配置 API Key，或在启动应用前设置环境变量 ${config.auth.env}。` })
     return
   }
   const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
   const approval = { config, credential, controller: new AbortController() }
   pendingExtras.set(config.id, approval)
   try {
-    const data = await connectExtra(config, credential, async ({ domain, header }) => {
+    const data = await connectExtra(config, credential, async ({ domain, header, addresses }) => {
+      approval.addresses = addresses
       const answer = await messageBox({
         type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
         message: `允许 ${config.name} 查询额度？`,
-        detail: `请求域名：${domain}\n凭据：${source}（SHA-256 指纹 ${fingerprint}）\n凭据将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
+        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
       })
       return answer.response === 1 && pendingExtras.get(config.id) === approval && extraProviders.includes(config)
-    }, testHooks.transport, { signal: approval.controller.signal })
+    }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
     if (pendingExtras.get(config.id) !== approval) return
     if (!data) { revokeExtra(config.id); return }
     pendingExtras.delete(config.id)
@@ -494,7 +498,7 @@ function menu() {
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
     ...(!demo ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...extraProviders.map(config => ({ label: config.name, submenu: [
-      { label: '配置加密凭据', click: () => void openGlmKeyDialog(config) },
+      { label: '配置 API', click: () => void openGlmKeyDialog(config) },
       { label: '授权并测试连接', enabled: config.visible !== false, click: () => void confirmExtraProvider(config) }
     ] }))] }] : []),
     ...(!demo || smoke ? [{ label: '配置 GLM API Key', click: () => openGlmKeyDialog() }] : []),
@@ -676,6 +680,7 @@ async function openGlmKeyDialog(extraConfig = null) {
     return
   }
   if (!smoke && !win.isVisible()) show()
+  const activeTheme = preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme
   const dialog = new BrowserWindow({
     icon: appIconPath,
     parent: win,
@@ -687,7 +692,7 @@ async function openGlmKeyDialog(extraConfig = null) {
     resizable: false,
     autoHideMenuBar: true,
     skipTaskbar: true,
-    backgroundColor: preferences.theme === 'light' ? '#f9fafc' : '#111215',
+    backgroundColor: activeTheme === 'light' ? '#f9fafc' : '#111215',
     webPreferences: {
       preload: path.join(__dirname, 'glm-key-preload.cjs'),
       contextIsolation: true,
@@ -699,7 +704,7 @@ async function openGlmKeyDialog(extraConfig = null) {
   })
   keyDialog = dialog
   keyDialogProvider = extraConfig
-  const query = { theme: preferences.theme, ...(extraConfig ? { extra: '1' } : {}) }
+  const query = { theme: activeTheme, ...(extraConfig ? { extra: '1' } : {}) }
   const url = pathToFileURL(keyDialogFile)
   url.searchParams.set('theme', query.theme)
   if (extraConfig) url.searchParams.set('extra', '1')
@@ -708,7 +713,11 @@ async function openGlmKeyDialog(extraConfig = null) {
   dialog.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   dialog.webContents.on('will-navigate', (event) => event.preventDefault())
   dialog.webContents.session.setPermissionRequestHandler((_contents, _permission, decide) => decide(false))
-  dialog.on('closed', () => { keyDialog = null; keyDialogProvider = null })
+  dialog.on('closed', () => {
+    const config = keyDialogAutoConnect
+    keyDialog = null; keyDialogProvider = null; keyDialogAutoConnect = null
+    if (config && (!smoke || smokeAutoConnectHooks)) void confirmExtraProvider(config, smokeAutoConnectHooks || {})
+  })
   try {
     await dialog.loadFile(keyDialogFile, { query })
     if (!smoke && !dialog.isDestroyed()) dialog.show()
@@ -1066,6 +1075,15 @@ async function runSmoke() {
   assert.ok(scrollGutters.scroll > 0 && scrollGutters.left >= 10 && scrollGutters.right >= 10 && scrollGutters.bottom >= 14, 'scrolling retains room for card shadows')
   await captureSmokeOutput('light-scrolled')
   win.setBounds(savedBounds)
+  const originalThemeSource = nativeTheme.themeSource
+  nativeTheme.themeSource = 'light'
+  selectTheme(2)
+  await probeWhen('p => p.theme === "light"')
+  assert.equal(preferences.theme, 'system')
+  nativeTheme.themeSource = 'dark'
+  await probeWhen('p => p.theme === "dark"')
+  assert.equal(preferences.theme, 'system', 'system changes preserve the saved preference')
+  nativeTheme.themeSource = originalThemeSource
   selectTheme(0)
   await probeWhen('p => p.theme === "dark"')
   expect('dom order', JSON.stringify(probe.dom.cardOrder), JSON.stringify(PROVIDER_IDS))
@@ -1402,8 +1420,29 @@ async function runSmoke() {
   preferences = applyPreferencesPatch(preferences, { visible: [...PROVIDER_IDS, ...extraIds()] }, extraIds())
   if (process.platform !== 'linux') {
     delete process.env.FIXTURE_KEY
+    let autoRequests = 0
+    let autoPrompt
+    let autoPrompted = new Promise(resolve => { autoPrompt = resolve })
+    smokeAutoConnectHooks = {
+      messageBox: async options => { if (options.type === 'warning') { assert.match(options.detail, /8\.8\.8\.8/); autoPrompt(); return { response: 0 } } },
+      transport: async () => { autoRequests++; return { day: 14, week: 22 } }
+    }
     await openGlmKeyDialog(extraFixture)
     await submitAndClose(fixtureKey)
+    await autoPrompted
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(autoRequests, 0, 'denying automatic confirmation never sends credentials')
+    let autoFinished
+    const autoConnected = new Promise(resolve => { autoFinished = resolve })
+    smokeAutoConnectHooks = {
+      messageBox: async options => { if (options.type === 'info') autoFinished(); return { response: 1 } },
+      transport: async () => { autoRequests++; return { day: 14, week: 22 } }
+    }
+    await openGlmKeyDialog(extraFixture)
+    await submitAndClose(fixtureKey)
+    await autoConnected
+    assert.equal(autoRequests, 1, 'saving prompts and tests only after confirmation')
+    smokeAutoConnectHooks = null
     const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'extra-key-fixture.enc'))
     assert.equal(encrypted.includes(fixtureKey), false, 'extra credential is encrypted separately')
     let requests = 0
@@ -1417,7 +1456,7 @@ async function runSmoke() {
     await confirmExtraProvider(extraFixture, { messageBox: async options => {
       if (options.type === 'warning') {
         assert.match(options.detail, /example\.com/)
-        assert.match(options.detail, /本机加密凭据/)
+        assert.match(options.detail, /本机加密保存的 API Key/)
         assert.doesNotMatch(options.detail, /fictional-glm-key/)
       }
       return { response: 1 }
@@ -1427,13 +1466,25 @@ async function runSmoke() {
     await confirmExtraProvider(extraFixture, { messageBox: async () => ({ response: 0 }), transport })
     assert.equal(approvedExtras.has('fixture'), false, 'cancelling confirmation revokes the previous approval')
     assert.equal(providers.fixture.data, null, 'cancelled confirmation clears the old snapshot')
-    assert.equal(providers.fixture.error, '请在右键菜单授权并测试连接')
+    assert.equal(providers.fixture.needsAuthorization, true)
     await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
       const start = Date.now()
       const check = () => {
         const note = document.querySelector('[data-provider="fixture"] .note')
-        if (note && note.textContent.includes('请在右键菜单授权并测试连接')) return resolve()
+        if (note && note.textContent === '请先在右键-额外供应商中配置 API 并授权连接！') return resolve()
         if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
+        setTimeout(check, 50)
+      }
+      check()
+    })`)
+    await confirmExtraProvider(extraFixture, { messageBox: async () => ({ response: 1 }), transport: async () => { throw new Error('模拟连接失败') } })
+    assert.equal(providers.fixture.error, '模拟连接失败')
+    await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+      const start = Date.now()
+      const check = () => {
+        const note = document.querySelector('[data-provider="fixture"] .note')
+        if (note && note.textContent === '查询失败：模拟连接失败') return resolve()
+        if (Date.now() - start > 5000) return reject(new Error('connection failure not rendered'))
         setTimeout(check, 50)
       }
       check()
@@ -1541,12 +1592,12 @@ async function runSmoke() {
     const assertUnauthorized = async () => {
       assert.equal(approvedExtras.has('fixture'), false)
       assert.equal(providers.fixture.data, null)
-      assert.equal(providers.fixture.error, '请在右键菜单授权并测试连接')
+      assert.equal(providers.fixture.needsAuthorization, true)
       await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
         const start = Date.now()
         const check = () => {
           const note = document.querySelector('[data-provider="fixture"] .note')
-          if (note && note.textContent.includes('请在右键菜单授权并测试连接')) return resolve()
+          if (note && note.textContent === '请先在右键-额外供应商中配置 API 并授权连接！') return resolve()
           if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
           setTimeout(check, 50)
         }
@@ -1782,13 +1833,14 @@ async function start() {
     keySaving = true
     try {
       const extraConfig = keyDialogProvider
-      if (extraConfig && !extraProviders.includes(extraConfig)) throw new Error('供应商配置已变更，请重新打开凭据窗口')
+      if (extraConfig && !extraProviders.includes(extraConfig)) throw new Error('供应商配置已变更，请重新打开 API 配置窗口')
       if (extraConfig) revokeExtra(extraConfig.id)
       const store = extraConfig ? createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${extraConfig.id}.enc`), safeStorage) : glmKeyStore
       await store.write(key)
       if (extraConfig) {
         revokeExtra(extraConfig.id)
-        providers[extraConfig.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+        keyDialogAutoConnect = key ? extraConfig : null
+        providers[extraConfig.id] = { data: null, error: null, needsAuthorization: true }
         publish()
       } else if (!demo) {
         glmKeyRevision++
@@ -1895,6 +1947,8 @@ else {
       app.quit()
     })
 }
+
+nativeTheme.on('updated', () => { if (preferences.theme === 'system') publish() })
 
 app.on('before-quit', (event) => {
   if (quitting) return

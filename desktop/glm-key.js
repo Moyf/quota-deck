@@ -3,8 +3,8 @@
 const query = new URLSearchParams(location.search)
 document.body.dataset.theme = query.get('theme') === 'light' ? 'light' : 'dark'
 if (query.get('extra') === '1') {
-  document.title = '配置额外供应商凭据'
-  document.querySelector('label[for="key"]').textContent = '供应商凭据'
+  document.title = '配置额外供应商 API'
+  document.querySelector('label[for="key"]').textContent = '供应商 API Key'
 }
 const form = document.querySelector('#key-form')
 const field = document.querySelector('#key')
@@ -25,7 +25,7 @@ form.addEventListener('submit', async (event) => {
     }
     error.textContent = result.error
   } catch {
-    error.textContent = '无法保存 GLM API Key'
+    error.textContent = query.get('extra') === '1' ? '无法保存供应商 API Key' : '无法保存 GLM API Key'
   }
   error.hidden = false
   save.disabled = false
