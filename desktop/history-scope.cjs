@@ -72,15 +72,26 @@ function createHistoryScopeStore(file, safeStorage) {
     }
   }
 
+  function derive(identity, key) {
+    if (!identity || !validIdentityPart(identity.workspaceId) || !validIdentityPart(identity.userId))
+      throw new Error('无有效成员或工作区')
+    return 'v2:' + createHmac('sha256', Buffer.from(key, 'hex'))
+      .update(JSON.stringify(['quota-deck-history-v2', identity.workspaceId, identity.userId])).digest('hex')
+  }
   return {
     async forAccount(identity) {
       if (!identity || !validIdentityPart(identity.workspaceId) || !validIdentityPart(identity.userId))
         throw new Error('无有效成员或工作区')
       if (!pendingKey) pendingKey = loadKey().catch(error => { pendingKey = null; throw error })
-      const key = await pendingKey
-      // 前缀使旧的仅工作区分组绝不与新版成员分组匹配。
-      return 'v2:' + createHmac('sha256', Buffer.from(key, 'hex'))
-        .update(JSON.stringify(['quota-deck-history-v2', identity.workspaceId, identity.userId])).digest('hex')
+      return derive(identity, await pendingKey)
+    },
+    async forExistingAccount(identity) {
+      if (!identity || !validIdentityPart(identity.workspaceId) || !validIdentityPart(identity.userId))
+        throw new Error('无有效成员或工作区')
+      if (process.platform === 'linux' || !(await safeStorage.isAsyncEncryptionAvailable()))
+        throw new Error('系统加密不可用')
+      // Offline migration must never generate or replace the existing scope key.
+      return derive(identity, await readKey())
     }
   }
 }

@@ -358,5 +358,6 @@ module.exports = {
   parseCodexPayload,
   fetchGlmQuota,
   fetchCodexQuota,
+  codexHistoryIdentity,
   fetchQuota
 }
