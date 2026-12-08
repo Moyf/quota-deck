@@ -204,3 +204,72 @@ test('暂存失败恢复受阻时观察到身份变更仍持久撤销旧绑定',
   await store.reconcile([example])
   assert.equal(await store.read(example), '')
 })
+for (const pendingCleanup of [false, true]) {
+  test(`失效标记写入失败拒绝身份切换并保留待撤销状态 ${pendingCleanup ? '待清理' : '正常'}`, async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-invalidation-fail-'))
+    t.after(() => fs.rm(dir, { recursive: true, force: true }))
+    let store = createExtraKeyStore(dir, null, makeStore)
+    await store.write(example, 'synthetic-old')
+    const other = { ...example, name: 'B' }
+    const rename = fs.rename
+    if (pendingCleanup) {
+      fs.rename = async (from, to) => {
+        if (String(to).endsWith('.enc') && String(from).endsWith('.tmp')) throw new Error('synthetic cleanup failure')
+        return rename(from, to)
+      }
+      try { await assert.rejects(store.write(example, 'synthetic-new'), /清理失败/) }
+      finally { fs.rename = rename }
+    }
+    fs.rename = async (from, to) => {
+      if (String(to).endsWith('extra-key-binding-sample.json')) throw new Error('synthetic marker failure')
+      return rename(from, to)
+    }
+    try {
+      await assert.rejects(store.reconcile([other]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' })
+      await assert.rejects(store.read(example), /不可用/)
+      await assert.rejects(store.reconcile([example]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' })
+      await assert.rejects(store.write(example, 'other-key'), /撤销尚未保存/)
+      const restarted = createExtraKeyStore(dir, null, makeStore)
+      await assert.rejects(restarted.reconcile([other]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' })
+    } finally { fs.rename = rename }
+    await store.reconcile([example])
+    assert.equal(await store.read(example), '')
+    store = createExtraKeyStore(dir, null, makeStore)
+    await store.reconcile([example])
+    assert.equal(await store.read(example), '', 'persisted invalidation survives restart')
+  })
+}
+
+test('完全无法写入且重启后先恢复 A 时无法记住未提交的 B', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-invalidation-boundary-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'synthetic-a')
+  const rename = fs.rename
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith('extra-key-binding-sample.json')) throw new Error('synthetic marker failure')
+    return rename(from, to)
+  }
+  try { await assert.rejects(store.reconcile([{ ...example, name: 'B' }]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' }) }
+  finally { fs.rename = rename }
+  store = createExtraKeyStore(dir, null, makeStore)
+  await store.reconcile([example])
+  assert.equal(await store.read(example), 'synthetic-a', 'no process can recover an observation that was never persisted')
+})
+
+test('解密失败且无法持久隔离时拒绝继续加载', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-quarantine-fail-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  await createExtraKeyStore(dir, null, makeStore).write(example, 'synthetic-a')
+  const failingRead = file => ({ ...makeStore(file), async read() { throw new Error('synthetic decrypt failure') } })
+  const store = createExtraKeyStore(dir, null, failingRead)
+  const rename = fs.rename
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith('extra-key-binding-sample.json')) throw new Error('synthetic marker failure')
+    return rename(from, to)
+  }
+  try { await assert.rejects(store.reconcile([example]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' }) }
+  finally { fs.rename = rename }
+  await store.reconcile([example])
+  assert.equal(await store.read(example), '')
+})

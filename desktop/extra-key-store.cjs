@@ -12,6 +12,7 @@ function identity(config) {
 function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
   const queues = new Map()
   const quarantined = new Set()
+  const pendingInvalidations = new Set()
   const markerPath = id => path.join(dir, `extra-key-binding-${id}.json`)
   function schedule(id, fn) {
     if (!ID.test(id) || ['glm', 'codex', 'constructor'].includes(id)) return Promise.reject(new Error('无效的供应商 ID'))
@@ -83,13 +84,29 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
       await setMarker(id, current.invalidated ? null : current.token)
     }
   }
+  async function invalidate(id, old, block = false) {
+    pendingInvalidations.add(id)
+    try {
+      if (old?.token && old.phase !== 'blocked' && !old.invalidated) {
+        if (old.phase) await setMarker(id, old.token, old.phase, old.candidate, old.blockedBefore, true)
+        else if (block) await setMarker(id, old.token, 'blocked')
+        else await setMarker(id, null)
+      }
+      pendingInvalidations.delete(id)
+    } catch {
+      const error = new Error('无法保存来源身份变更，配置未生效，请检查用户数据目录权限')
+      error.code = 'EXTRA_KEY_INVALIDATION_FAILED'
+      throw error
+    }
+  }
   return {
     read(config) { return schedule(config.id, async () => {
       const state = await marker(config.id)
-      if (quarantined.has(config.id) || state?.phase === 'blocked' || state?.invalidated) throw new Error('此供应商的密钥绑定不可用，请重新配置')
+      if (pendingInvalidations.has(config.id) || quarantined.has(config.id) || state?.phase === 'blocked' || state?.invalidated) throw new Error('此供应商的密钥绑定不可用，请重新配置')
       return readBound(config)
     }) },
     write(config, key) { return schedule(config.id, async () => {
+      if (pendingInvalidations.has(config.id)) throw new Error('密钥绑定撤销尚未保存，请先重试加载配置')
       let current = await marker(config.id)
       await recover(config.id, current)
       current = await marker(config.id)
@@ -113,9 +130,9 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
     }) },
     reconcile(configs) { return (async () => {
       let entries
-      try { entries = await fs.readdir(dir) } catch (error) { if (error.code === 'ENOENT') return; throw error }
+      try { entries = await fs.readdir(dir) } catch (error) { if (error.code === 'ENOENT') entries = []; else throw error }
       const active = new Map(configs.map(config => [config.id, config]))
-      const candidates = new Set(queues.keys())
+      const candidates = new Set([...queues.keys(), ...pendingInvalidations])
       for (const name of entries) {
         const match = /^extra-key-binding-([a-z][a-z0-9-]{0,39})\.json$/.exec(name)
         if (match) candidates.add(match[1])
@@ -124,37 +141,48 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
         try {
           await schedule(id, async () => {
             try {
-              let old = await marker(id)
+              let old
+              try { old = await marker(id) }
+              catch (error) {
+                if (pendingInvalidations.has(id)) {
+                  const failure = new Error('无法保存来源身份变更，配置未生效，请检查用户数据目录权限')
+                  failure.code = 'EXTRA_KEY_INVALIDATION_FAILED'
+                  throw failure
+                }
+                throw error
+              }
+              if (pendingInvalidations.has(id)) { await invalidate(id, old); old = await marker(id) }
               if (old?.phase === 'blocked') { quarantined.add(id); return }
               // Persist an observed change before recovery: cleanup may fail or be interrupted.
               if (old?.token && !old.invalidated) {
                 let matches = false
                 try { matches = active.has(id) && Boolean(await readBound(active.get(id))) }
                 catch (error) {
-                  if (old.phase) await setMarker(id, old.token, old.phase, old.candidate, old.blockedBefore, true)
+                  if (old.phase) await invalidate(id, old)
                   throw error
                 }
                 if (!matches) {
-                  if (old.phase) {
-                    await setMarker(id, old.token, old.phase, old.candidate, old.blockedBefore, true)
-                    old = await marker(id)
-                  } else {
-                    await setMarker(id, null)
-                    old = await marker(id)
-                  }
+                  await invalidate(id, old)
+                  old = await marker(id)
                 }
               }
               await recover(id, old)
               quarantined.delete(id)
-            } catch {
+            } catch (error) {
               quarantined.add(id)
+              if (error.code === 'EXTRA_KEY_INVALIDATION_FAILED') throw error
               try {
                 const old = await marker(id)
-                if (old?.token && !old.phase) await setMarker(id, old.token, 'blocked')
-              } catch {}
+                if (old?.token && !old.phase) await invalidate(id, old, true)
+              } catch (failure) {
+                if (failure.code === 'EXTRA_KEY_INVALIDATION_FAILED') throw failure
+              }
             }
           })
-        } catch { quarantined.add(id) }
+        } catch (error) {
+          quarantined.add(id)
+          if (error.code === 'EXTRA_KEY_INVALIDATION_FAILED') throw error
+        }
       }
     })() }
   }
