@@ -52,5 +52,28 @@ module.exports = {
         "unit": "hours"
       }
     }
-  ]
+  ],
+  "plan": {
+    "path": [
+      "data",
+      "level"
+    ]
+  },
+  "details": {
+    "path": [
+      "data",
+      "limits"
+    ],
+    "typeField": "type",
+    "exclude": [
+      "TOKENS_LIMIT"
+    ],
+    "labels": {
+      "TIME_LIMIT": "MCP 余额",
+      "MCP_LIMIT": "MCP 调用配额"
+    },
+    "currentField": "currentValue",
+    "totalField": "usage",
+    "remainingField": "remaining"
+  }
 }
