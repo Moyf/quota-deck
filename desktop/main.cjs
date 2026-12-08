@@ -69,6 +69,7 @@ const approvedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
+let extraImportTail = Promise.resolve()
 const extraIds = () => extraProviders.map(config => config.id)
 function revokeExtra(id) {
   extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
@@ -389,37 +390,48 @@ function diagnosticsItems() {
 
 async function importExtraProvider(testHooks = {}) {
   const selected = testHooks.selected || await dialog.showOpenDialog(win, { title: '选择供应商 JSON', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
-  if (selected.canceled || !selected.filePaths[0]) return
+  if (shutdownStarted || selected.canceled || !selected.filePaths[0]) return
   try {
-    const handle = await fs.open(selected.filePaths[0], 'r')
-    let bytes
-    try {
-      const stat = await handle.stat()
-      if (!stat.isFile() || stat.size > MAX_CONFIG) throw new Error('配置文件必须是小于 128 KiB 的普通文件')
-      bytes = Buffer.alloc(MAX_CONFIG + 1)
-      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
-      if (bytesRead > MAX_CONFIG) throw new Error('配置文件超过 128 KiB')
-      bytes = bytes.subarray(0, bytesRead)
-    } finally { await handle.close() }
-    const config = validateConfig(JSON.parse(bytes.toString('utf8')))
-    const next = [...extraProviders.filter(item => item.id !== config.id), config]
-    if (next.length > 20) throw new Error('最多支持 20 个额外来源')
-    revokeExtra(config.id)
-    await fs.mkdir(path.dirname(extraConfigFile), { recursive: true })
-    await fs.writeFile(`${extraConfigFile}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-    await fs.rename(`${extraConfigFile}.next`, extraConfigFile)
-    // A user may have reauthorized the previous configuration during disk I/O.
-    revokeExtra(config.id)
-    providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
-    extraProviders = next
-    preferences = normalizePreferences(preferences, extraIds())
-    scheduleSave()
-    publish()
+    // The entire file read, validation, list update, and disk commit are one
+    // transaction. A rejected import must not poison the queue for later ones.
+    const transaction = extraImportTail.then(() => commitExtraImport(selected.filePaths[0]))
+    extraImportTail = transaction.then(() => {}, () => {})
+    const config = await transaction
+    // Confirmation can remain open while the next import commits. The config
+    // identity and authorization revision checks reject superseded prompts.
     if (!testHooks.skipConfirm) await confirmExtraProvider(config)
   } catch (error) {
     const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
     await messageBox({ type: 'error', message: '无法导入供应商', detail: error instanceof SyntaxError ? 'JSON 格式无效' : error.message })
   }
+}
+
+async function commitExtraImport(file) {
+  const handle = await fs.open(file, 'r')
+  let bytes
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.size > MAX_CONFIG) throw new Error('配置文件必须是小于 128 KiB 的普通文件')
+    bytes = Buffer.alloc(MAX_CONFIG + 1)
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+    if (bytesRead > MAX_CONFIG) throw new Error('配置文件超过 128 KiB')
+    bytes = bytes.subarray(0, bytesRead)
+  } finally { await handle.close() }
+  const config = validateConfig(JSON.parse(bytes.toString('utf8')))
+  const next = [...extraProviders.filter(item => item.id !== config.id), config]
+  if (next.length > 20) throw new Error('最多支持 20 个额外来源')
+  revokeExtra(config.id)
+  await fs.mkdir(path.dirname(extraConfigFile), { recursive: true })
+  await fs.writeFile(`${extraConfigFile}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+  await fs.rename(`${extraConfigFile}.next`, extraConfigFile)
+  // A user may have reauthorized the previous configuration during disk I/O.
+  revokeExtra(config.id)
+  providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
+  extraProviders = next
+  preferences = normalizePreferences(preferences, extraIds())
+  scheduleSave()
+  publish()
+  return config
 }
 
 async function confirmExtraProvider(config, testHooks = {}) {
@@ -1567,6 +1579,89 @@ async function runSmoke() {
     assert.equal(consentPrompts, 0)
     assert.equal(requestsAfterRevoke, 0)
     await assertUnauthorized()
+
+    // Concurrent imports commit in order, including when an earlier write fails.
+    const fileA = path.join(app.getPath('userData'), 'fixture-a.json')
+    const fileB = path.join(app.getPath('userData'), 'fixture-b.json')
+    const configA = { ...replacement, id: 'fixture-a', name: '虚构来源 A' }
+    const configB = { ...replacement, id: 'fixture-b', name: '虚构来源 B' }
+    await fs.writeFile(fileA, JSON.stringify(configA))
+    await fs.writeFile(fileB, JSON.stringify(configB))
+    const importFixture = file => importExtraProvider({ selected: { canceled: false, filePaths: [file] }, skipConfirm: true, messageBox: async () => ({ response: 0 }) })
+    const until = async predicate => {
+      const start = Date.now()
+      while (!predicate() && Date.now() - start < 5000) await new Promise(resolve => setImmediate(resolve))
+      assert.ok(predicate(), 'timed out waiting for import checkpoint')
+    }
+    let releaseFirst
+    let renameCount = 0
+    fs.rename = async (...args) => {
+      renameCount++
+      if (renameCount === 1) await new Promise(resolve => { releaseFirst = resolve })
+      return await savedRename(...args)
+    }
+    try {
+      const first = importFixture(fileA)
+      await until(() => releaseFirst)
+      const second = importFixture(fileB)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(renameCount, 1, 'second import must not write while first is in progress')
+      releaseFirst()
+      await Promise.all([first, second])
+    } finally { fs.rename = savedRename }
+    const persisted = async () => JSON.parse(await fs.readFile(extraConfigFile, 'utf8'))
+    assert.deepEqual((await persisted()).map(item => item.id), extraProviders.map(item => item.id))
+    assert.ok(extraIds().includes('fixture-a') && extraIds().includes('fixture-b'), 'neither concurrent import is lost')
+
+    await fs.writeFile(fileA, JSON.stringify({ ...configA, name: '不应保存' }))
+    await fs.writeFile(fileB, JSON.stringify({ ...configB, name: '失败后恢复' }))
+    let failuresInjected = 0
+    fs.rename = async (...args) => {
+      if (failuresInjected++ === 0) throw new Error('synthetic import failure')
+      return await savedRename(...args)
+    }
+    try { await Promise.all([importFixture(fileA), importFixture(fileB)]) } finally { fs.rename = savedRename }
+    const afterFailure = await persisted()
+    assert.deepEqual(afterFailure, extraProviders, 'disk and memory remain consistent after failure')
+    assert.equal(afterFailure.find(item => item.id === 'fixture-a').name, configA.name)
+    assert.equal(afterFailure.find(item => item.id === 'fixture-b').name, '失败后恢复')
+
+    // If the earlier queued config is reauthorized while the replacement is
+    // being written, its pending request is revoked before the latter commits.
+    await fs.writeFile(fileA, JSON.stringify({ ...configA, name: '排队中的旧配置' }))
+    await fs.writeFile(fileB, JSON.stringify({ ...configA, name: '排队中的新配置' }))
+    let releaseOld, releaseNew
+    renameCount = 0
+    fs.rename = async (...args) => {
+      renameCount++
+      if (renameCount === 1) await new Promise(resolve => { releaseOld = resolve })
+      else if (renameCount === 2) await new Promise(resolve => { releaseNew = resolve })
+      return await savedRename(...args)
+    }
+    try {
+      const first = importFixture(fileA)
+      await until(() => releaseOld)
+      const second = importFixture(fileB)
+      releaseOld()
+      await until(() => releaseNew)
+      const queuedOld = extraProviders.find(item => item.id === 'fixture-a')
+      const queuedApproval = { config: queuedOld, credential: fixtureKey, controller: new AbortController() }
+      approvedExtras.set('fixture-a', queuedApproval)
+      resolveDns = null
+      refreshExtra(queuedOld, waitingDns)
+      assert.equal(typeof resolveDns, 'function')
+      releaseNew()
+      await Promise.all([first, second])
+      assert.equal(queuedApproval.controller.signal.aborted, true)
+      resolveDns(['8.8.8.8'])
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(attemptedRequests, 0, 'superseded queued authorization must not send credentials')
+      assert.equal(approvedExtras.has('fixture-a'), false)
+      assert.equal(providers['fixture-a'].data, null)
+      assert.equal(providers['fixture-a'].error, '请在右键菜单授权并测试连接')
+      assert.equal(extraProviders.find(item => item.id === 'fixture-a').name, '排队中的新配置')
+      assert.deepEqual(await persisted(), extraProviders)
+    } finally { fs.rename = savedRename }
   }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
@@ -1828,7 +1923,7 @@ app.on('before-quit', (event) => {
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  void Promise.allSettled([saving, historySaving]).then(() => {
+  void Promise.allSettled([saving, historySaving, extraImportTail]).then(() => {
     quitting = true
     tray?.destroy()
     if (smoke) app.exit(process.exitCode || 0)
