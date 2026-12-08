@@ -32,11 +32,17 @@ app.setName(demo ? 'Quota Deck Demo' : 'Quota Deck')
 const smokeUserData =
   process.env.QUOTA_DECK_SMOKE_DIR ||
   path.join(os.tmpdir(), `quota-deck-community-smoke-${process.pid}`)
+// Allow an isolated local test profile without changing Windows USERPROFILE,
+// which Electron uses to resolve the system appData known folder.
+const isolatedUserData = process.env.QUOTA_DECK_USER_DATA_DIR
+const isolatedHome = process.env.QUOTA_DECK_HOME_DIR
+if (isolatedUserData && !path.isAbsolute(isolatedUserData)) throw new Error('QUOTA_DECK_USER_DATA_DIR must be absolute')
+if (isolatedHome && !path.isAbsolute(isolatedHome)) throw new Error('QUOTA_DECK_HOME_DIR must be absolute')
 app.setPath(
   'userData',
   smoke
     ? smokeUserData
-    : path.join(app.getPath('appData'), demo ? 'quota-deck-community-demo' : 'quota-deck-community')
+    : isolatedUserData || path.join(app.getPath('appData'), demo ? 'quota-deck-community-demo' : 'quota-deck-community')
 )
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
@@ -108,7 +114,7 @@ function buildContext() {
     readFile: (file) => fs.readFile(file, 'utf8'),
     readStoredGlmKey: glmKeyStore.read,
     env: process.env,
-    home: os.homedir(),
+    home: isolatedHome || os.homedir(),
     projectDir: path.resolve(__dirname, '..'),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     timeoutMs: 15000,
