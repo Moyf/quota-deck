@@ -8,6 +8,7 @@
   "properties": {
     "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$", "not": { "enum": ["glm", "codex", "constructor"] } },
     "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "visible": { "type": "boolean", "default": true },
     "website": { "type": "string", "format": "uri", "pattern": "^https://" },
     "auth": {
       "type": "object", "additionalProperties": false, "required": ["env", "header"],

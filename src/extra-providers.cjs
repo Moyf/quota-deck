@@ -43,9 +43,10 @@ function field(value, where) {
   }
 }
 function validateConfig(config) {
-  object(config, '配置', ['id', 'name', 'website', 'auth', 'request', 'success', 'slots'], ['id', 'name', 'auth', 'request', 'slots'])
+  object(config, '配置', ['id', 'name', 'visible', 'website', 'auth', 'request', 'success', 'slots'], ['id', 'name', 'auth', 'request', 'slots'])
   if (typeof config.id !== 'string' || !IDENT.test(config.id) || ['glm', 'codex', 'constructor'].includes(config.id)) fail('id', '需要小写字母开头的唯一 ID，不能使用保留 ID')
   string(config.name, 'name', 60)
+  if (config.visible !== undefined && typeof config.visible !== 'boolean') fail('visible', '需要布尔值')
   if (config.website !== undefined) safeUrl(config.website, 'website', true)
   object(config.auth, 'auth', ['env', 'header', 'prefix'], ['env', 'header'])
   if (typeof config.auth.env !== 'string' || !ENV.test(config.auth.env)) fail('auth.env', '需要大写环境变量名')

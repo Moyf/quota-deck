@@ -628,7 +628,10 @@ test('formatRefreshIn 分钟取整', () => {
 test('restoreBounds 默认落在主工作区右下角', () => {
   const area = { x: 0, y: 0, width: 1920, height: 1080 }
   const bounds = restoreBounds(null, [area])
+  assert.equal(DEFAULT_WIDTH, 400)
   assert.equal(bounds.width, DEFAULT_WIDTH)
+  assert.equal(restoreBounds({ x: 20, y: 20, width: 320, height: 360 }, [area]).width, 320)
+  assert.equal(restoreBounds(null, [{ x: 0, y: 0, width: 350, height: 600 }]).width, 350)
   assert.equal(bounds.height, DEFAULT_HEIGHT)
   assert.equal(bounds.x, 1920 - bounds.width - 24)
   assert.equal(bounds.y, 1080 - bounds.height - 24)
