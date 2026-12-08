@@ -205,3 +205,21 @@ test('私网需要显式配置并确认实际地址，DNS 变化后拒绝发送�
   assert.equal(requests, 1)
   await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => ['192.168.44.10'], approvedAddresses: approved, request: noRequest }), /已变化/)
 })
+
+
+test('GLM JSON 映射套餐与动态明细，缺失可选字段不影响主窗口', () => {
+  const fixture = copy(response)
+  fixture.data.level = 'sample-plan'
+  fixture.data.limits.push({ type: 'TIME_LIMIT', usage: 100, currentValue: 12, remaining: 88 })
+  fixture.data.limits.push({ type: 'OTHER', usage: 9, currentValue: 3, remaining: 6 })
+  const result = mapResponse(glm, fixture)
+  assert.equal(result.planType, 'sample-plan')
+  assert.deepEqual(result.details, [
+    { label: 'MCP 余额', current: 12, total: 100, remaining: 88 },
+    { label: 'OTHER', current: 3, total: 9, remaining: 6 }
+  ])
+  assert.equal(result.windows[0].usedPercent, 42)
+  assert.deepEqual(mapResponse(glm, response).details, [])
+  const invalid = copy(glm); invalid.details.currentField = '__proto__'
+  assert.throws(() => validateConfig(invalid), /字段名无效/)
+})

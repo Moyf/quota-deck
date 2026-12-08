@@ -493,6 +493,15 @@ async function confirmExtraProvider(config, testHooks = {}) {
   }
 }
 
+function toggleProviderVisibility(id) {
+  const current = preferences.visible
+  const shown = effectiveVisible(current, extraProviders)
+  if (shown.includes(id) && !current.includes(id)) return
+  const next = current.includes(id) ? current.filter(item => item !== id) : [...current, id]
+  if (!next.some(item => !extraProviders.some(config => config.id === item && config.visible === false))) return
+  setPreferences({ visible: next })
+}
+
 function menu() {
   return Menu.buildFromTemplate([
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
@@ -546,12 +555,6 @@ function menu() {
       checked: preferences.showMcp,
       click: () => setPreferences({ showMcp: !preferences.showMcp })
     },
-    {
-      label: 'Codex 按天显示',
-      type: 'checkbox',
-      checked: preferences.codexDaily,
-      click: () => setPreferences({ codexDaily: !preferences.codexDaily })
-    },
     ] },
     { type: 'separator' },
     ...[
@@ -588,24 +591,19 @@ function menu() {
       ]
     })),
     {
+      label: 'Codex', submenu: [
+        { label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
+        { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) }
+      ]
+    },
+    {
       label: '显示供应商',
-      submenu: [...PROVIDER_IDS, ...extraIds()].map((id) => ({
+      submenu: [...PROVIDER_IDS.filter(id => id !== 'codex'), ...extraIds()].map((id) => ({
         label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
         type: 'checkbox',
         checked: effectiveVisible(preferences.visible, extraProviders).includes(id),
         enabled: !extraProviders.some(config => config.id === id && config.visible === false),
-        click: () => {
-          const current = preferences.visible
-          const shown = effectiveVisible(current, extraProviders)
-          // A temporary fallback is checked but is not part of the saved choice.
-          if (shown.includes(id) && !current.includes(id)) return
-          const next = current.includes(id)
-            ? current.filter((item) => item !== id)
-            : [...current, id]
-          // Hidden configurations cannot count as a visible card.
-          if (!next.some(item => !extraProviders.some(config => config.id === item && config.visible === false))) return
-          setPreferences({ visible: next })
-        }
+        click: () => toggleProviderVisibility(id)
       }))
     },
     { label: '窗口', submenu: [
@@ -1047,6 +1045,13 @@ async function runSmoke() {
   await probeWhen(`p => !document.querySelector('[data-kind="balance"]') && document.querySelector('[data-kind="rate"]')`)
   chartMenu('消耗速率图')[3].click()
   await probeWhen(`p => !document.querySelector('.history-chart')`)
+  const codexMenu = menu().items.find(item => item.label === 'Codex').submenu.items
+  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示'])
+  assert.equal(codexMenu[1].checked, preferences.codexDaily)
+  codexMenu[1].click()
+  assert.equal(preferences.codexDaily, false)
+  menu().items.find(item => item.label === 'Codex').submenu.items[1].click()
+  assert.equal(preferences.codexDaily, true)
   const selectTheme = (index) => {
     const item = menu().items.find(({ label }) => label === '外观和显示').submenu.items.find(({ label }) => label === '主题').submenu.items[index]
     item.click()
@@ -1494,6 +1499,8 @@ async function runSmoke() {
   } else {
     providers.fixture = { data: mapResponse(extraFixture, { day: 14, week: 22 }), dataAt: Date.now(), error: null }
   }
+  providers.fixture.data.planType = 'sample-plan'
+  providers.fixture.data.details = [{ label: '虚构配额', current: 2, total: 10, remaining: 8 }]
   publish()
   await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
     const start = Date.now()
@@ -1510,6 +1517,8 @@ async function runSmoke() {
   assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-website').textContent`), '打开网站')
   await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-action').click()`)
   assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window').length`), 2)
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .plan-chip').textContent`), 'sample-plan')
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .quota-line').textContent`), '虚构配额2/10（剩 8）')
   delete extraFixture.website
   publish()
   await win.webContents.executeJavaScript(`new Promise(resolve => setTimeout(resolve, 50))`)
@@ -1691,9 +1700,9 @@ async function runSmoke() {
     assert.equal(hiddenRequests, 0)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     await reloadExtraProviders()
-    visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
+    menu().items.find(item => item.label === 'Codex').submenu.items.find(item => item.label === '显示').click()
     assert.deepEqual(state().preferences.visible, ['codex'])
-    visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
+    menu().items.find(item => item.label === 'Codex').submenu.items.find(item => item.label === '显示').click()
     assert.deepEqual(state().preferences.visible, ['codex'], 'hidden selections cannot satisfy the minimum')
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: true }] }))
     await reloadExtraProviders()

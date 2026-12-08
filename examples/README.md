@@ -18,6 +18,8 @@
 - `auth.env`：大写环境变量名；`auth.header` 为 `Authorization` 或 `X-API-Key`；`auth.prefix` 可省略、设为空字符串，或设为 `Bearer `（末尾有空格）。环境变量内容仅为凭据本身。
 - `request.allowPrivate`：可选布尔值，默认 `false`。设为 `true` 才允许解析结果包含 RFC 1918 私有 IPv4，仍须逐次启动时确认实际地址。地址集合变化时拒绝请求并需重新授权。
 - `request.url`：一个 HTTPS GET 地址。禁止 URL 中的账号、密码、端口、查询参数和片段。只能使用域名，不允许 IP 字面量。可选 `success` 用 `path` 和 `equals` 指定响应成功值；不匹配时显示失败，不读取服务商错误正文。
+- `plan.path`：可选，读取用于显示的套餐名称；字段缺失时不影响额度。
+- `details`：可选，从数组读取明细类型、当前值、总数与余额；可配置排除类型和类型显示名称。明细通过「展开额外用量」显示。参考 GLM 示例。
 - `slots`：首项 `id` 必须为 `primary`；可再各添加一个 `weekly` 和 `monthly`。每项有显示用的 `label` 与 `used`；`limit`、`reset` 和 `period` 按下列规则配置。
 
 `used`、`limit`、`reset` 都包含 `path` 和 `unit`。路径是从响应根开始的数组：字符串访问对象字段，数字访问数组下标；`{ "field": "type", "equals": "TOKENS_LIMIT" }` 从数组中选择字段等于指定字符串的**唯一**对象，匹配零项或多项均报错。路径不支持表达式或任意代码。

@@ -440,7 +440,7 @@ function extraFooter(body, id, data) {
   const extra = state.extraProviders?.find(item => item.id === id)
   if (!extra) return
   const footer = el('div', 'extra-footer')
-  if ((data?.windows?.length || 0) > 1) {
+  if ((data?.windows?.length || 0) > 1 || data?.details?.length) {
     const toggle = el('button', 'extra-action', expandedExtras.has(id) ? '收起额外用量' : '展开额外用量')
     toggle.type = 'button'
     toggle.addEventListener('click', () => {
@@ -530,6 +530,13 @@ function updateCardBody(card, provider, now) {
   } else {
     const windows = data.windows || []
     for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(windowBlock(win, now))
+    if (expandedExtras.has(id)) {
+      for (const detail of data.details || []) {
+        const line = el('div', 'quota-line')
+        line.append(el('span', 'name', detail.label), el('span', 'value', `${detail.current}/${detail.total}（剩 ${detail.remaining}）`))
+        body.append(line)
+      }
+    }
     extraFooter(body, id, data)
   }
 }

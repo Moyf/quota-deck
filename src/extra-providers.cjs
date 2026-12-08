@@ -43,7 +43,7 @@ function field(value, where) {
   }
 }
 function validateConfig(config) {
-  object(config, '配置', ['id', 'name', 'visible', 'website', 'auth', 'request', 'success', 'slots'], ['id', 'name', 'auth', 'request', 'slots'])
+  object(config, '配置', ['id', 'name', 'visible', 'website', 'auth', 'request', 'success', 'slots', 'plan', 'details'], ['id', 'name', 'auth', 'request', 'slots'])
   if (typeof config.id !== 'string' || !IDENT.test(config.id) || ['glm', 'codex', 'constructor'].includes(config.id)) fail('id', '需要小写字母开头的唯一 ID，不能使用保留 ID')
   string(config.name, 'name', 60)
   if (config.visible !== undefined && typeof config.visible !== 'boolean') fail('visible', '需要布尔值')
@@ -59,6 +59,20 @@ function validateConfig(config) {
     object(config.success, 'success', ['path', 'equals'], ['path', 'equals'])
     field({ path: config.success.path, unit: 'value' }, 'success')
     if (!['boolean', 'string', 'number'].includes(typeof config.success.equals) || (typeof config.success.equals === 'number' && !Number.isFinite(config.success.equals)) || (typeof config.success.equals === 'string' && config.success.equals.length > 80)) fail('success.equals', '需要简短的布尔值、数字或文本')
+  }
+  if (config.plan !== undefined) {
+    object(config.plan, 'plan', ['path'], ['path'])
+    field({ path: config.plan.path, unit: 'value' }, 'plan')
+  }
+  if (config.details !== undefined) {
+    object(config.details, 'details', ['path', 'typeField', 'exclude', 'labels', 'currentField', 'totalField', 'remainingField'], ['path', 'typeField', 'exclude', 'labels', 'currentField', 'totalField', 'remainingField'])
+    field({ path: config.details.path, unit: 'value' }, 'details')
+    const validField = value => typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,79}$/.test(value) && !['__proto__', 'constructor', 'prototype'].includes(value)
+    for (const name of ['typeField', 'currentField', 'totalField', 'remainingField']) if (!validField(config.details[name])) fail(`details.${name}`, '字段名无效')
+    if (!Array.isArray(config.details.exclude) || config.details.exclude.length > 20 || config.details.exclude.some(value => typeof value !== 'string' || value.length > 80)) fail('details.exclude', '需要类型名称数组')
+    object(config.details.labels, 'details.labels', Object.keys(config.details.labels || {}))
+    if (Object.keys(config.details.labels).length > 20) fail('details.labels', '标签过多')
+    for (const [key, label] of Object.entries(config.details.labels)) { if (!validField(key)) fail('details.labels', '类型名称无效'); string(label, 'details.labels', 60) }
   }
   if (!Array.isArray(config.slots) || config.slots.length < 1 || config.slots.length > 3) fail('slots', '需要 1 至 3 个用量窗口')
   const seen = new Set()
@@ -123,7 +137,25 @@ function mapResponse(config, payload, now = Date.now()) {
     }
     return { id: slot.id, label: slot.label, usedPercent: Math.min(100, Math.max(0, used)), resetAt, periodMs: slot.period ? slot.period.value * UNITS[slot.period.unit] : null }
   })
-  return { windows }
+  const result = { windows }
+  if (config.plan) {
+    try {
+      const plan = getPath(payload, config.plan.path, 'plan')
+      if (typeof plan === 'string' && plan.length <= 120) result.planType = plan
+    } catch { /* Optional display fields do not fail the primary quota. */ }
+  }
+  if (config.details) {
+    try {
+      const spec = config.details
+      const items = getPath(payload, spec.path, 'details')
+      if (Array.isArray(items)) result.details = items.slice(0, 100).filter(item => item && typeof item === 'object' && !spec.exclude.includes(item[spec.typeField])).map(item => {
+        const type = typeof item[spec.typeField] === 'string' ? item[spec.typeField].slice(0, 80) : ''
+        const number = key => { const value = Number(item[key]); return Number.isFinite(value) ? value : 0 }
+        return { label: Object.hasOwn(spec.labels, type) ? spec.labels[type] : (type || '其他配额'), current: number(spec.currentField), total: number(spec.totalField), remaining: number(spec.remainingField) }
+      })
+    } catch { /* Details are optional. */ }
+  }
+  return result
 }
 
 // IPv4 only. Reject non-public, reserved, documentation, multicast and transition ranges.
