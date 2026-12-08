@@ -41,6 +41,14 @@ function normalizeVisible(value, ids = PROVIDER_IDS) {
   return [...ids]
 }
 
+// A config-hidden provider cannot satisfy the minimum. Keep the saved choice
+// intact and temporarily display a built-in card until it becomes available.
+function effectiveVisible(visible, extraProviders) {
+  const hidden = new Set(extraProviders.filter(config => config.visible === false).map(config => config.id))
+  const available = visible.filter(id => !hidden.has(id))
+  return available.length ? available : [PROVIDER_IDS[0]]
+}
+
 function normalizePreferences(value, extraIds = []) {
   const ids = [...PROVIDER_IDS, ...extraIds]
   const preferences = {
@@ -124,4 +132,4 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   return next
 }
 
-module.exports = { CHART_HEIGHTS, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch }
+module.exports = { CHART_HEIGHTS, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch, effectiveVisible }
