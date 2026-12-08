@@ -134,20 +134,36 @@ async function requestJson(config, credential, options = {}) {
   validateConfig(config)
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('凭据缺失或含有非法字符')
   const url = safeUrl(config.request.url, 'request.url')
+  const signal = options.signal
+  if (signal?.aborted) throw new Error('授权已撤销')
   let addresses
   let timer
+  let onAbort
   try {
     addresses = await Promise.race([
       (options.resolve4 || dns.resolve4)(url.hostname),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 15000); timer.unref() })
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), 15000); timer.unref() }),
+      ...(signal ? [new Promise((_, reject) => {
+        onAbort = () => reject(new Error('cancelled'))
+        signal.addEventListener('abort', onAbort, { once: true })
+        if (signal.aborted) onAbort()
+      })] : [])
     ])
-  } catch { throw new Error('域名解析失败或超时') } finally { clearTimeout(timer) }
+  } catch {
+    if (signal?.aborted) throw new Error('授权已撤销')
+    throw new Error('域名解析失败或超时')
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+  if (signal?.aborted) throw new Error('授权已撤销')
   if (!Array.isArray(addresses) || !addresses.length || addresses.some(address => !publicV4(address))) throw new Error('域名解析结果包含非公网地址')
   const request = options.request || https.request
   return await new Promise((resolve, reject) => {
     let done = false
     const finish = (error, value) => { if (!done) { done = true; error ? reject(error) : resolve(value) } }
-    const req = request(url, { method: 'GET', headers: { Accept: 'application/json', [config.auth.header]: `${config.auth.prefix || ''}${credential}` }, lookup: (_host, _options, callback) => callback(null, addresses[0], 4), family: 4, signal: AbortSignal.timeout(15000), agent: false }, response => {
+    const timeoutSignal = AbortSignal.timeout(15000)
+    const req = request(url, { method: 'GET', headers: { Accept: 'application/json', [config.auth.header]: `${config.auth.prefix || ''}${credential}` }, lookup: (_host, _options, callback) => callback(null, addresses[0], 4), family: 4, signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal, agent: false }, response => {
       if (response.statusCode < 200 || response.statusCode >= 300) { response.destroy(); finish(new Error(`请求失败（HTTP ${response.statusCode}）`)); return }
       if (Number(response.headers['content-length']) > MAX_RESPONSE || (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity')) { response.destroy(); finish(new Error('响应过大或使用了不支持的压缩')); return }
       const chunks = []; let size = 0
@@ -157,16 +173,21 @@ async function requestJson(config, credential, options = {}) {
       response.on('end', () => { try { finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { finish(new Error('响应不是有效 JSON')) } })
     })
     req.on('timeout', () => { req.destroy(); finish(new Error('请求超时')) })
-    req.on('error', () => finish(new Error('网络请求失败')))
+    req.on('error', () => finish(new Error(signal?.aborted ? '授权已撤销' : '网络请求失败')))
+    if (signal?.aborted) { req.destroy(); finish(new Error('授权已撤销')); return }
     req.end()
   })
 }
 
-async function connectExtra(config, credential, confirm, transport = requestJson) {
+async function connectExtra(config, credential, confirm, transport = requestJson, options = {}) {
   validateConfig(config)
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('凭据缺失或含有非法字符')
+  if (options.signal?.aborted) throw new Error('授权已撤销')
   if (!(await confirm({ domain: new URL(config.request.url).hostname, header: config.auth.header }))) return null
-  return mapResponse(config, await transport(config, credential))
+  if (options.signal?.aborted) throw new Error('授权已撤销')
+  const payload = await transport(config, credential, options)
+  if (options.signal?.aborted) throw new Error('授权已撤销')
+  return mapResponse(config, payload)
 }
 
 module.exports = { MAX_CONFIG, MAX_RESPONSE, validateConfig, mapResponse, requestJson, connectExtra, publicV4 }
