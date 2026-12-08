@@ -447,7 +447,12 @@ async function loadExtraProviders() {
     const duplicates = validated.filter(isUnmodifiedGlmExample)
     duplicateGlmExample = duplicates.length > 0
     const next = validated.filter(config => !isUnmodifiedGlmExample(config))
-    await extraKeyStore.invalidateAbsent(next.map(config => config.id))
+    const nextById = new Map(next.map(config => [config.id, config]))
+    for (const old of extraProviders) {
+      const candidate = nextById.get(old.id)
+      if (!candidate || JSON.stringify(old) !== JSON.stringify(candidate)) revokeExtra(old.id)
+    }
+    await extraKeyStore.reconcile(next)
     if (duplicates.length) preferences = migrateGlmExamplePreferences(preferences)
     const previous = new Map(extraProviders.map(item => [item.id, item]))
     const result = next.map(config => {
@@ -514,7 +519,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
         message: `允许 ${id === 'glm' ? 'GLM Coding Plan' : config.name} 查询额度？`,
         detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
       })
-      return answer.response === 1 && pendingExtras.get(id) === approval && knownConfig(config)
+      return answer.response === 1 && (id === 'glm' || !extraConfigTransition) && pendingExtras.get(id) === approval && knownConfig(config)
     }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
     if (pendingExtras.get(id) !== approval) return
     if (!data) { revokeExtra(id); return }
@@ -1575,7 +1580,7 @@ async function runSmoke() {
     assert.equal(unexpectedConsent, 0, 'changed endpoint cannot use the saved key')
     assert.equal(unexpectedRequests, 0)
     extraProviders = originalProviders
-    await extraKeyStore.invalidateAbsent([])
+    await extraKeyStore.reconcile([])
     await confirmExtraProvider(extraFixture, { messageBox: async options => { if (options.type === 'warning') unexpectedConsent++; return { response: 1 } }, transport: async () => { unexpectedRequests++; return {} } })
     assert.equal(unexpectedConsent, 0, 'removed and reused ID cannot use the saved key')
     assert.equal(unexpectedRequests, 0)
@@ -1731,8 +1736,42 @@ async function runSmoke() {
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(attemptedRequests, 0, 'editing prevents an HTTPS request after DNS')
 
-    const replacement = extraProviders.find(item => item.id === 'fixture')
+    let replacement = extraProviders.find(item => item.id === 'fixture')
     assert.notEqual(replacement, extraFixture)
+    await extraKeyStore.write(replacement, fixtureKey)
+    let answerConsent, signalConsent, resumeReconcile, signalReconcile
+    const consentShown = new Promise(resolve => { signalConsent = resolve })
+    const reconcileStarted = new Promise(resolve => { signalReconcile = resolve })
+    let lateRequests = 0
+    const pendingConsent = confirmExtraProvider(replacement, {
+      messageBox: async options => {
+        if (options.type !== 'warning') return { response: 1 }
+        signalConsent()
+        return await new Promise(resolve => { answerConsent = resolve })
+      },
+      transport: async () => { lateRequests++; return { day: 14, week: 22 } }
+    })
+    await consentShown
+    const originalReconcile = extraKeyStore.reconcile
+    extraKeyStore.reconcile = async configs => {
+      signalReconcile()
+      await new Promise(resolve => { resumeReconcile = resolve })
+      return originalReconcile(configs)
+    }
+    try {
+      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, name: '另一个虚构来源' }]))
+      const reloading = reloadExtraProviders()
+      await reconcileStarted
+      answerConsent({ response: 1 })
+      await pendingConsent
+      assert.equal(lateRequests, 0, 'configuration change revokes pending consent before binding reconciliation finishes')
+      resumeReconcile()
+      await reloading
+    } finally { extraKeyStore.reconcile = originalReconcile }
+    await fs.writeFile(extraConfigFile, JSON.stringify([replacement]))
+    await reloadExtraProviders()
+    replacement = extraProviders.find(item => item.id === 'fixture')
+    assert.equal(await extraKeyStore.read(replacement), '', 'A to B to A does not restore the previous credential')
     await extraKeyStore.write(replacement, fixtureKey)
     resolveDns = null
     const connection = confirmExtraProvider(replacement, {

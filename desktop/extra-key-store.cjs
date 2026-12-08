@@ -45,8 +45,20 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
     await fs.rename(temp, file)
   }
   const encryptedPath = (id, token) => path.join(dir, `extra-key-v2-${id}-${token}.enc`)
-  return {
-    read(config) { return schedule(config.id, async () => {
+  async function eraseBoundFiles(id) {
+    let files
+    try { files = await fs.readdir(dir) } catch (error) { if (error.code === 'ENOENT') return; throw error }
+    const prefix = `extra-key-v2-${id}-`
+    for (const name of files) {
+      if (!name.startsWith(prefix) || !name.endsWith('.enc') || !UUID.test(name.slice(prefix.length, -4))) continue
+      // Replace the directory entry without following a symlink; preserve unrelated and legacy files.
+      const file = path.join(dir, name)
+      const temp = `${file}.${randomUUID()}.tmp`
+      await fs.writeFile(temp, '', { flag: 'wx', mode: 0o600, flush: true })
+      await fs.rename(temp, file)
+    }
+  }
+  async function readBound(config) {
       const current = await marker(config.id)
       if (!current?.token) return ''
       const text = await makeStore(encryptedPath(config.id, current.token), safeStorage).read()
@@ -55,28 +67,34 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
       try { data = JSON.parse(text) } catch { throw new Error('密钥绑定无效') }
       if (!data || data.version !== 1 || data.token !== current.token || data.identity !== identity(config) || typeof data.key !== 'string') return ''
       return data.key
-    }) },
+  }
+  return {
+    read(config) { return schedule(config.id, () => readBound(config)) },
     write(config, key) { return schedule(config.id, async () => {
       // Verify an existing marker before replacing it, preserving invalid files for recovery.
       await marker(config.id)
-      if (!key) { await setMarker(config.id, null); return }
+      await setMarker(config.id, null)
+      await eraseBoundFiles(config.id)
+      if (!key) return
       const token = randomUUID()
       const payload = JSON.stringify({ version: 1, token, identity: identity(config), key })
       await makeStore(encryptedPath(config.id, token), safeStorage).write(payload)
       await setMarker(config.id, token)
     }) },
-    invalidateAbsent(ids) { return (async () => {
+    reconcile(configs) { return (async () => {
       let entries
       try { entries = await fs.readdir(dir) } catch (error) { if (error.code === 'ENOENT') return; throw error }
-      const active = new Set(ids)
+      const active = new Map(configs.map(config => [config.id, config]))
       const candidates = new Set(queues.keys())
       for (const name of entries) {
         const match = /^extra-key-binding-([a-z][a-z0-9-]{0,39})\.json$/.exec(name)
         if (match) candidates.add(match[1])
       }
       for (const id of candidates) {
-        if (active.has(id)) continue
-        await schedule(id, async () => { const old = await marker(id); if (old?.token) await setMarker(id, null) })
+        await schedule(id, async () => {
+          const old = await marker(id)
+          if (old?.token && (!active.has(id) || !(await readBound(active.get(id))))) await setMarker(id, null)
+        })
       }
     })() }
   }
