@@ -26,6 +26,7 @@ const {
 } = require('./preferences.cjs')
 const { demoQuota } = require('./demo.cjs')
 const { createExtraHistory } = require('./extra-history.cjs')
+const { createExtraDisplayStore, effectiveDisplay } = require('./extra-display-store.cjs')
 const { glmConfig, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('./glm-provider.cjs')
 
 const smoke = process.argv.includes('--smoke-test')
@@ -41,6 +42,7 @@ const isolatedHome = configurePaths(app, { smoke, demo, env: process.env, smokeU
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json')
+const displayStore = createExtraDisplayStore(path.join(app.getPath('userData'), 'extra-provider-views.json'))
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
 const historyScopeStore = createHistoryScopeStore(path.join(app.getPath('userData'), 'history-scope.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
@@ -66,6 +68,9 @@ let alwaysOnTop = true
 let preferences = normalizePreferences(null)
 let providers = { glm: { data: null, error: null, needsAuthorization: true }, codex: null }
 let extraProviders = []
+let displayOverrides = Object.create(null)
+let displaySettingsReady = false
+let displaySettingsError = false
 const extraHistory = createExtraHistory()
 const approvedExtras = new Map()
 const pendingExtras = new Map()
@@ -140,8 +145,8 @@ function state() {
     resolvedTheme: preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme,
     preferences: { ...preferences, visible: effectiveVisible(preferences.visible, extraProviders) },
     providers,
-    extraProviders: [{ id: 'glm', name: 'GLM Coding Plan', hasWebsite: Boolean(glmConfig.website) }, ...extraProviders.filter(config => config.visible !== false).map(({ id, name, website, display }) => ({ id, name, hasWebsite: Boolean(website), display: display || {} }))],
-    extraCharts: Object.fromEntries(extraProviders.filter(config => config.visible !== false && (config.display?.balance || config.display?.rate)).map(config => [config.id, (providers[config.id]?.data?.windows || []).map(win => extraHistory.series(config.id, win, preferences.predictRate && preferences.showRecommended)).filter(Boolean)])),
+    extraProviders: [{ id: 'glm', name: 'GLM Coding Plan', hasWebsite: Boolean(glmConfig.website) }, ...extraProviders.filter(config => config.visible !== false).map(config => ({ id: config.id, name: config.name, hasWebsite: Boolean(config.website), display: effectiveDisplay(config, displayOverrides) }))],
+    extraCharts: Object.fromEntries(extraProviders.filter(config => config.visible !== false && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)).map(config => [config.id, (providers[config.id]?.data?.windows || []).map(win => extraHistory.series(config.id, win, preferences.predictRate && preferences.showRecommended)).filter(Boolean)])),
     fetchedAt,
     nextRefreshAt
   }
@@ -296,7 +301,7 @@ function refreshExtra(config, transport = requestJson) {
       const data = id === 'glm' ? adaptGlm(mapped) : mapped
       const dataAt = Date.now()
       providers[id] = { data, dataAt, error: null }
-      if (id !== 'glm' && (config.display?.balance || config.display?.rate)) extraHistory.add(id, data.windows, dataAt, sampleIntervalMs)
+      if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, data.windows, dataAt, sampleIntervalMs)
       if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data }])
       publish()
     } catch (error) {
@@ -472,9 +477,8 @@ async function confirmExtraProvider(config, testHooks = {}) {
   let source
   try {
     if (id === 'glm') {
-      const result = await loadGlmCredential({ env: process.env, readStored: glmKeyStore.read,
-        readExtra: () => createGlmKeyStore(path.join(app.getPath('userData'), 'extra-key-glm-json.enc'), safeStorage).read(),
-        readFile: file => fs.readFile(file, 'utf8'), projectDir: path.resolve(__dirname, '..') })
+      const result = await loadGlmCredential({ env: testHooks.env || process.env, readStored: testHooks.readStored || glmKeyStore.read,
+        readFile: testHooks.readFile || (file => fs.readFile(file, 'utf8')), projectDir: path.resolve(__dirname, '..') })
       credential = result.key; source = result.source
     } else {
       credential = process.env[config.auth.env]
@@ -514,7 +518,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
     const displayData = id === 'glm' ? adaptGlm(data) : data
     const dataAt = Date.now()
     providers[id] = { data: displayData, dataAt, error: null }
-    if (id !== 'glm' && (config.display?.balance || config.display?.rate)) extraHistory.add(id, displayData.windows, dataAt, sampleIntervalMs)
+    if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, displayData.windows, dataAt, sampleIntervalMs)
     if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data: displayData }])
     publish()
     await messageBox({ type: 'info', message: '连接和映射测试成功' })
@@ -536,13 +540,39 @@ function toggleProviderVisibility(id) {
   setPreferences({ visible: next })
 }
 
+function hasWeekView(config) {
+  const units = { ms: 1, seconds: 1000, minutes: 60000, hours: 3600000, days: 86400000 }
+  return config.slots.some(slot => slot.period && slot.period.value * units[slot.period.unit] === 7 * 86400000)
+}
+
+async function updateExtraDisplay(id, key, value) {
+  if (!displaySettingsReady || shutdownStarted) return
+  try {
+    displayOverrides = await displayStore.update(id, key, value)
+    displaySettingsError = false
+    publish()
+  } catch {
+    displaySettingsError = true
+    await dialog.showMessageBox(win, { type: 'error', message: '无法保存额外供应商视图设置', detail: '请检查用户目录权限；若设置文件被外部更改，请重新打开应用后再试。' })
+  }
+}
+
 function menu() {
   return Menu.buildFromTemplate([
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
     ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       { label: '配置 API', click: () => void openGlmKeyDialog(config) },
-      { label: '授权并测试连接', enabled: config.visible !== false, click: () => void confirmExtraProvider(config) }
+      { label: '授权并测试连接', enabled: config.visible !== false, click: () => void confirmExtraProvider(config) },
+      ...(config === glmConfig ? [] : [
+        { type: 'separator' },
+        ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
+          label, type: 'checkbox', checked: effectiveDisplay(config, displayOverrides)[key],
+          enabled: displaySettingsReady && (key !== 'daily' || hasWeekView(config)),
+          click: () => void updateExtraDisplay(config.id, key, !effectiveDisplay(config, displayOverrides)[key])
+        })),
+        { label: '恢复视图默认设置', enabled: displaySettingsReady && Object.hasOwn(displayOverrides, config.id), click: () => void updateExtraDisplay(config.id, null) }
+      ])
     ] }))] }] : []),
     {
       label: '刷新间隔',
@@ -670,6 +700,7 @@ function menu() {
     ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
     ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
     ...(historyError ? [{ label: '额度历史写入失败，请检查磁盘空间和用户目录权限', enabled: false }] : []),
+    ...(displaySettingsError ? [{ label: '额外供应商视图设置读取或保存失败', enabled: false }] : []),
     ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
     { type: 'separator' },
     {
@@ -960,6 +991,37 @@ async function runSmoke() {
       ]
     }
   }
+  // A legacy example key has no authenticated provenance and is never read for GLM.
+  const customGlm = structuredClone(glmConfig)
+  customGlm.success.truthy = false
+  const customFile = JSON.stringify({ providers: [customGlm] })
+  let keyReads = 0
+  let exampleRequests = 0
+  const noUserData = {
+    env: {}, readStored: async () => '', readExtra: async () => { keyReads++; return fixtureKey },
+    readFile: async () => { throw new Error('missing synthetic env') },
+    messageBox: async () => ({ response: 1 }),
+    transport: async () => { exampleRequests++; return glmSample }
+  }
+  for (const file of [duplicateFile, customFile, JSON.stringify(initialConfig)]) {
+    await fs.writeFile(extraConfigFile, file)
+    await reloadExtraProviders()
+    await confirmExtraProvider(glmConfig, noUserData)
+    assert.equal(keyReads, 0, 'example key is never read for built-in GLM')
+    assert.equal(exampleRequests, 0, 'unattributed key cannot authorize a request')
+    assert.equal(await fs.readFile(extraConfigFile, 'utf8'), file)
+  }
+  await fs.writeFile(extraConfigFile, customFile)
+  await reloadExtraProviders()
+  assert.deepEqual(extraProviders[0], customGlm, 'custom configuration is retained exactly')
+  preferences = normalizePreferences({ visible: ['glm-json'], order: ['glm-json', 'glm', 'codex'], collapsed: { 'glm-json': true } }, ['glm-json'])
+  const customPreferences = structuredClone(preferences)
+  await reloadExtraProviders()
+  assert.deepEqual(preferences, customPreferences, 'custom example preferences are not migrated')
+  await fs.writeFile(extraConfigFile, JSON.stringify(initialConfig))
+  await reloadExtraProviders()
+  preferences = normalizePreferences(null)
+
   const base = Date.now()
   const day = 86400 * 1000
   const codexSample = {
@@ -1550,6 +1612,23 @@ async function runSmoke() {
   providers.fixture.data.planType = 'sample-plan'
   providers.fixture.data.details = [{ label: '虚构配额', current: 2, total: 10, remaining: 8 }]
   extraFixture.display = { daily: true, balance: true, rate: true }
+  extraFixture.slots[1].period = { value: 7, unit: 'days' }
+  const menuForFixture = () => menu().items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === '虚构来源').submenu
+  const originalExtraFile = await fs.readFile(extraConfigFile, 'utf8')
+  const approvalBeforeViewChange = approvedExtras.get('fixture')
+  assert.equal(menuForFixture().items.find(item => item.label === '按天分隔').checked, true)
+  menuForFixture().items.find(item => item.label === '按天分隔').click()
+  await displayStore.pending()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(state().extraProviders.find(item => item.id === 'fixture').display.daily, false)
+  assert.equal(approvedExtras.get('fixture'), approvalBeforeViewChange, 'view changes do not revoke authorization')
+  assert.equal(await fs.readFile(extraConfigFile, 'utf8'), originalExtraFile, 'view changes never rewrite the main JSON')
+  assert.equal((await createExtraDisplayStore(path.join(app.getPath('userData'), 'extra-provider-views.json')).load()).fixture.daily, false)
+  menuForFixture().items.find(item => item.label === '恢复视图默认设置').click()
+  await displayStore.pending()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(state().extraProviders.find(item => item.id === 'fixture').display.daily, true)
+  delete extraFixture.slots[1].period
   const extraChartTime = Date.now()
   Object.assign(providers.fixture.data.windows[1], { periodMs: 7 * 86400000, resetAt: extraChartTime + 86400000 })
   extraHistory.add('fixture', providers.fixture.data.windows, extraChartTime, 300000)
@@ -1731,6 +1810,7 @@ async function runSmoke() {
     assert.equal(extraProviders.length, 2)
     assert.equal(extraProviders[0].name, '文件修改后的来源')
     setPreferences({ visible: ['fixture'] })
+    await updateExtraDisplay('fixture', 'balance', true)
     const visibleApproval = { config: extraProviders[0], credential: fixtureKey, controller: new AbortController() }
     approvedExtras.set('fixture', visibleApproval)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
@@ -1754,6 +1834,7 @@ async function runSmoke() {
     await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'fixture'`)
     assert.deepEqual(preferences.visible, ['fixture'])
     assert.equal(approvedExtras.has('fixture'), false)
+    assert.equal(state().extraProviders.find(item => item.id === 'fixture').display.balance, true, 'view override survives hiding and revocation')
     assert.equal(hiddenRequests, 0)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     await reloadExtraProviders()
@@ -1788,6 +1869,9 @@ async function runSmoke() {
 
 async function start() {
   let saved = null
+  if (!demo || smoke) {
+    try { displayOverrides = await displayStore.load(); displaySettingsReady = true } catch { displaySettingsError = true }
+  }
   if (!demo) {
     await reloadExtraProviders()
     try {
@@ -2021,7 +2105,7 @@ app.on('before-quit', (event) => {
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  void Promise.allSettled([saving, historySaving, extraReloadTail]).then(() => {
+  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending()]).then(() => {
     quitting = true
     tray?.destroy()
     if (smoke) app.exit(process.exitCode || 0)

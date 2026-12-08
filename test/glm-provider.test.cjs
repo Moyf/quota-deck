@@ -17,22 +17,49 @@ test('GLM JSON 映射保留旧卡片及缺失字段处理', () => {
   assert.throws(() => glmData(glmConfig, { success: false }), /查询失败/)
 })
 
-test('仅去重原样 JSON 示例，用户修改的配置保留', () => {
-  const example = structuredClone(glmConfig)
-  assert.equal(isUnmodifiedGlmExample(example), true)
-  delete example.plan; delete example.details; delete example.success.truthy
-  delete example.slots[0].optional; delete example.slots[0].used.legacyNumber; delete example.slots[0].used.optional
-  delete example.slots[0].reset.legacyNumber; delete example.slots[0].reset.optional; example.slots[0].reset.unit = 'unix-ms'
-  assert.equal(isUnmodifiedGlmExample(example), true)
-  example.name = 'custom'
-  assert.equal(isUnmodifiedGlmExample(example), false)
+test('只识别完整匹配的四个原始示例版本', () => {
+  const { knownExamples } = require('../desktop/glm-example-versions.cjs')
+  assert.equal(knownExamples.length, 4)
+  for (const example of knownExamples) assert.equal(isUnmodifiedGlmExample(structuredClone(example)), true)
+  assert.equal(isUnmodifiedGlmExample(glmConfig), true)
+  // Object key order is immaterial, but every value and field is significant.
+  const reordered = Object.fromEntries(Object.entries(glmConfig).reverse())
+  assert.equal(isUnmodifiedGlmExample(reordered), true)
+  const changes = [
+    c => { c.plan.path = ['data', 'other'] },
+    c => { c.details.labels.TIME_LIMIT = '自定义' },
+    c => { c.success.truthy = false },
+    c => { c.slots[0].optional = false },
+    c => { c.slots[0].used.optional = false },
+    c => { c.slots[0].used.legacyNumber = false },
+    c => { c.slots[0].used.path[2].first = false },
+    c => { c.slots[0].reset.optional = false },
+    c => { c.slots[0].reset.legacyNumber = false },
+    c => { c.slots[0].reset.path[2].first = false },
+    c => { c.slots[0].reset.unit = 'unix-ms' },
+    c => { c.name = 'custom' },
+    c => { c.display = { daily: false } }
+  ]
+  for (const mutate of changes) {
+    const modified = structuredClone(glmConfig)
+    mutate(modified)
+    assert.equal(isUnmodifiedGlmExample(modified), false)
+  }
+  for (const old of knownExamples.slice(0, 3)) {
+    const modified = structuredClone(old)
+    modified.success.truthy = false
+    assert.equal(isUnmodifiedGlmExample(modified), false)
+  }
 })
 
-test('GLM Key 按环境变量、旧加密、新示例加密、项目文件的顺序读取', async () => {
+test('GLM Key 只读取环境变量、旧 GLM 加密文件和项目文件', async () => {
   const inputs = { env: {}, readStored: async () => '', readExtra: async () => '', readFile: async () => 'GLM_API_KEY=file-value\n', projectDir: '.' }
   assert.equal((await loadGlmCredential(inputs)).key, 'file-value')
-  inputs.readExtra = async () => 'extra-value'
-  assert.equal((await loadGlmCredential(inputs)).key, 'extra-value')
+  let extraReads = 0
+  inputs.readExtra = async () => { extraReads++; return 'extra-value' }
+  assert.equal((await loadGlmCredential(inputs)).key, 'file-value')
+  assert.equal(extraReads, 0, 'unmatched or absent example is never read')
+  assert.equal(extraReads, 0, 'unattributed example key remains untouched even if the option is supplied')
   inputs.readStored = async () => 'stored-value'
   assert.equal((await loadGlmCredential(inputs)).key, 'stored-value')
   inputs.env.GLM_API_KEY = 'env-value'

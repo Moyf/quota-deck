@@ -3,6 +3,7 @@
 const path = require('node:path')
 const { mapResponse } = require('../src/extra-providers.cjs')
 const example = require('./extra-example.cjs')
+const { knownExamples } = require('./glm-example-versions.cjs')
 
 // The stable card ID and stored key remain unchanged for existing installations.
 const glmConfig = Object.freeze(structuredClone(example))
@@ -13,20 +14,8 @@ function canonical(value) {
   return value
 }
 function isUnmodifiedGlmExample(config) {
-  const current = structuredClone(example)
-  const candidate = structuredClone(config)
-  // Older shipped examples predate the optional display and compatibility fields.
-  for (const item of [candidate, current]) {
-    delete item.plan; delete item.details
-    if (item.success) delete item.success.truthy
-    for (const slot of item.slots || []) {
-      delete slot.optional
-      if (slot.used) { delete slot.used.legacyNumber; delete slot.used.optional }
-      if (slot.reset) { delete slot.reset.legacyNumber; delete slot.reset.optional; if (slot.reset.unit === 'unix-auto') slot.reset.unit = 'unix-ms' }
-      for (const part of [...(slot.used?.path || []), ...(slot.reset?.path || [])]) if (part && typeof part === 'object') delete part.first
-    }
-  }
-  return JSON.stringify(canonical(candidate)) === JSON.stringify(canonical(current))
+  const candidate = JSON.stringify(canonical(config))
+  return knownExamples.some(known => JSON.stringify(canonical(known)) === candidate)
 }
 function migrateGlmExamplePreferences(value) {
   const next = structuredClone(value)
@@ -45,13 +34,11 @@ function adaptGlm(mapped) {
   }
 }
 function glmData(config, payload) { return adaptGlm(mapResponse(config, payload)) }
-async function loadGlmCredential({ env, readStored, readExtra, readFile, projectDir }) {
+async function loadGlmCredential({ env, readStored, readFile, projectDir }) {
   const fromEnv = typeof env?.GLM_API_KEY === 'string' ? env.GLM_API_KEY.trim() : ''
   if (fromEnv) return { key: fromEnv, source: '环境变量 GLM_API_KEY' }
   const stored = await readStored()
   if (stored) return { key: stored, source: '本机加密保存的 API Key' }
-  const extra = await readExtra()
-  if (extra) return { key: extra, source: '本机加密保存的 JSON 示例 API Key' }
   try {
     const text = await readFile(path.join(projectDir, '.env'))
     let value = ''
