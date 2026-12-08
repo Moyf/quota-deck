@@ -69,6 +69,12 @@ const approvedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraIds = () => extraProviders.map(config => config.id)
+function revokeExtra(id) {
+  approvedExtras.get(id)?.controller.abort()
+  pendingExtras.get(id)?.controller.abort()
+  approvedExtras.delete(id)
+  pendingExtras.delete(id)
+}
 let refreshing = false
 let refreshAfterCurrent = false
 let fetchedAt = null
@@ -267,7 +273,7 @@ function refreshExtra(config, transport = requestJson) {
   extraRefreshes.set(config.id, job)
   void (async () => {
     try {
-      const data = mapResponse(config, await transport(config, approval.credential))
+      const data = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal }))
       if (shutdownStarted || approvedExtras.get(config.id) !== approval) return
       providers[config.id] = { data, dataAt: Date.now(), error: null }
       publish()
@@ -375,8 +381,8 @@ function diagnosticsItems() {
   return items
 }
 
-async function importExtraProvider() {
-  const selected = await dialog.showOpenDialog(win, { title: '选择供应商 JSON', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
+async function importExtraProvider(testHooks = {}) {
+  const selected = testHooks.selected || await dialog.showOpenDialog(win, { title: '选择供应商 JSON', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
   if (selected.canceled || !selected.filePaths[0]) return
   try {
     const handle = await fs.open(selected.filePaths[0], 'r')
@@ -392,17 +398,18 @@ async function importExtraProvider() {
     const config = validateConfig(JSON.parse(bytes.toString('utf8')))
     const next = [...extraProviders.filter(item => item.id !== config.id), config]
     if (next.length > 20) throw new Error('最多支持 20 个额外来源')
+    revokeExtra(config.id)
     await fs.mkdir(path.dirname(extraConfigFile), { recursive: true })
     await fs.writeFile(`${extraConfigFile}.next`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
     await fs.rename(`${extraConfigFile}.next`, extraConfigFile)
-    approvedExtras.delete(config.id)
-    pendingExtras.delete(config.id)
+    // A user may have reauthorized the previous configuration during disk I/O.
+    revokeExtra(config.id)
     providers[config.id] = { data: null, error: '请在右键菜单授权并测试连接' }
     extraProviders = next
     preferences = normalizePreferences(preferences, extraIds())
     scheduleSave()
     publish()
-    await confirmExtraProvider(config)
+    if (!testHooks.skipConfirm) await confirmExtraProvider(config)
   } catch (error) {
     await dialog.showMessageBox(win, { type: 'error', message: '无法导入供应商', detail: error instanceof SyntaxError ? 'JSON 格式无效' : error.message })
   }
@@ -426,7 +433,8 @@ async function confirmExtraProvider(config, testHooks = {}) {
     return
   }
   const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
-  const approval = { config, credential }
+  revokeExtra(config.id)
+  const approval = { config, credential, controller: new AbortController() }
   pendingExtras.set(config.id, approval)
   try {
     const data = await connectExtra(config, credential, async ({ domain, header }) => {
@@ -436,9 +444,9 @@ async function confirmExtraProvider(config, testHooks = {}) {
         detail: `请求域名：${domain}\n凭据：${source}（SHA-256 指纹 ${fingerprint}）\n凭据将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
       })
       return answer.response === 1 && pendingExtras.get(config.id) === approval && extraProviders.includes(config)
-    }, testHooks.transport)
+    }, testHooks.transport, { signal: approval.controller.signal })
     if (pendingExtras.get(config.id) !== approval) return
-    if (!data) { pendingExtras.delete(config.id); return }
+    if (!data) { revokeExtra(config.id); return }
     pendingExtras.delete(config.id)
     approvedExtras.set(config.id, approval)
     providers[config.id] = { data, dataAt: Date.now(), error: null }
@@ -446,8 +454,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
     await messageBox({ type: 'info', message: '连接和映射测试成功' })
   } catch (error) {
     if (pendingExtras.get(config.id) !== approval) return
-    pendingExtras.delete(config.id)
-    approvedExtras.delete(config.id)
+    revokeExtra(config.id)
     providers[config.id] = { data: null, error: error.message }
     publish()
     await messageBox({ type: 'error', message: '连接或映射测试失败', detail: error.message })
@@ -1403,7 +1410,8 @@ async function runSmoke() {
     assert.equal(extraCalls, 1)
     await refresh({ ...stubContext, extraRequest })
     assert.equal(extraCalls, 1, 'do not overlap requests for the same approval')
-    approvedExtras.set('fixture', { config: extraFixture, credential: fixtureKey })
+    revokeExtra('fixture')
+    approvedExtras.set('fixture', { config: extraFixture, credential: fixtureKey, controller: new AbortController() })
     await refresh({ ...stubContext, extraRequest })
     assert.equal(extraCalls, 2, 'a new approval can start without waiting for the old request')
     deferred[1]({ day: 31, week: 22 })
@@ -1412,6 +1420,56 @@ async function runSmoke() {
     deferred[0]({ day: 99, week: 22 })
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(providers.fixture.data.windows[0].usedPercent, 31, 'stale approval cannot overwrite newer data')
+
+    // Exercise actual re-import and credential-save paths while DNS is stalled.
+    let resolveDns
+    let attemptedRequests = 0
+    const waitingDns = (config, credential, options) => requestJson(config, credential, {
+      ...options,
+      resolve4: () => new Promise(resolve => { resolveDns = resolve }),
+      request: () => { attemptedRequests++; throw new Error('unexpected request') }
+    })
+    refreshExtra(extraFixture, waitingDns)
+    assert.equal(typeof resolveDns, 'function')
+    const resolveOldDns = resolveDns
+    const oldApproval = approvedExtras.get('fixture')
+    const importFile = path.join(app.getPath('userData'), 'fixture-provider.json')
+    await fs.writeFile(importFile, JSON.stringify({ ...extraFixture, name: '更新后的虚构来源' }))
+    const intermediateApproval = { config: extraFixture, credential: fixtureKey, controller: new AbortController() }
+    const originalRename = fs.rename
+    fs.rename = async (...args) => {
+      approvedExtras.set('fixture', intermediateApproval)
+      refreshExtra(extraFixture, waitingDns)
+      return await originalRename(...args)
+    }
+    try {
+      await importExtraProvider({ selected: { canceled: false, filePaths: [importFile] }, skipConfirm: true })
+    } finally { fs.rename = originalRename }
+    assert.equal(oldApproval.controller.signal.aborted, true, 're-import revokes the in-flight request')
+    assert.equal(intermediateApproval.controller.signal.aborted, true, 're-import also revokes approval created during disk I/O')
+    resolveOldDns(['8.8.8.8'])
+    resolveDns(['8.8.8.8'])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(attemptedRequests, 0, 're-import must prevent an HTTPS request after DNS')
+
+    const replacement = extraProviders.find(item => item.id === 'fixture')
+    assert.notEqual(replacement, extraFixture)
+    resolveDns = null
+    const connection = confirmExtraProvider(replacement, {
+      messageBox: async () => ({ response: 1 }),
+      transport: waitingDns
+    })
+    const waitStart = Date.now()
+    while (!resolveDns && Date.now() - waitStart < 5000) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(typeof resolveDns, 'function', 'connection test starts its DNS lookup')
+    const pendingApproval = pendingExtras.get('fixture')
+    await openGlmKeyDialog(replacement)
+    await submitAndClose('another-fictional-key')
+    assert.equal(pendingApproval.controller.signal.aborted, true, 'saving a new credential revokes the pending test')
+    resolveDns(['8.8.8.8'])
+    await connection
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(attemptedRequests, 0, 'credential change must prevent an HTTPS request after DNS')
   }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
@@ -1550,12 +1608,11 @@ async function start() {
     try {
       const extraConfig = keyDialogProvider
       if (extraConfig && !extraProviders.includes(extraConfig)) throw new Error('供应商配置已变更，请重新打开凭据窗口')
-      if (extraConfig) { approvedExtras.delete(extraConfig.id); pendingExtras.delete(extraConfig.id) }
+      if (extraConfig) revokeExtra(extraConfig.id)
       const store = extraConfig ? createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${extraConfig.id}.enc`), safeStorage) : glmKeyStore
       await store.write(key)
       if (extraConfig) {
-        approvedExtras.delete(extraConfig.id)
-        pendingExtras.delete(extraConfig.id)
+        revokeExtra(extraConfig.id)
         providers[extraConfig.id] = { data: null, error: '请在右键菜单授权并测试连接' }
         publish()
       } else if (!demo) {
@@ -1669,6 +1726,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys()])) revokeExtra(id)
   stopGesture()
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)

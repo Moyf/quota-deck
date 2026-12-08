@@ -131,3 +131,43 @@ test('模拟完整连接流程：确认之前不联网，成功后只返回展�
   assert.equal(result.windows[0].usedPercent, 20)
   assert.doesNotMatch(JSON.stringify(result), /synthetic-secret/)
 })
+
+test('DNS 进行中或刚返回时撤销授权，绝不会创建 HTTPS 请求', async () => {
+  for (const abortAfterDns of [false, true]) {
+    const controller = new AbortController()
+    let resolveDns
+    let requests = 0
+    const pending = requestJson(simple(), 'synthetic-secret', {
+      signal: controller.signal,
+      resolve4: () => new Promise(resolve => { resolveDns = resolve }),
+      request: fakeRequest({ onRequest: () => { requests++ } })
+    })
+    if (abortAfterDns) resolveDns(['8.8.8.8'])
+    controller.abort()
+    await assert.rejects(pending, /授权已撤销/)
+    if (!abortAfterDns) resolveDns(['8.8.8.8'])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(requests, 0)
+  }
+})
+
+test('撤销会传递给 HTTPS 请求，连接测试不会在确认后使用已撤销凭据', async () => {
+  const controller = new AbortController()
+  let passedSignal
+  let sendCount = 0
+  const request = (_url, options) => {
+    passedSignal = options.signal
+    const req = new EventEmitter()
+    req.destroy = () => {}
+    req.end = () => { sendCount++; options.signal.addEventListener('abort', () => req.emit('error', new Error('aborted'))) }
+    return req
+  }
+  const pending = requestJson(simple(), 'synthetic-secret', { signal: controller.signal, resolve4, request })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sendCount, 1)
+  controller.abort()
+  assert.equal(passedSignal.aborted, true)
+  await assert.rejects(pending, /授权已撤销/)
+  const duringConfirm = new AbortController()
+  await assert.rejects(connectExtra(simple(), 'synthetic-secret', async () => { duringConfirm.abort(); return true }, () => assert.fail('must not request'), { signal: duringConfirm.signal }), /授权已撤销/)
+})
