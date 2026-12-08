@@ -433,6 +433,31 @@ function providerNote(provider) {
   return null
 }
 
+const expandedExtras = new Set()
+
+function extraFooter(body, id, data) {
+  const extra = state.extraProviders?.find(item => item.id === id)
+  if (!extra) return
+  const footer = el('div', 'extra-footer')
+  if ((data?.windows?.length || 0) > 1) {
+    const toggle = el('button', 'extra-action', expandedExtras.has(id) ? '收起额外用量' : '展开额外用量')
+    toggle.type = 'button'
+    toggle.addEventListener('click', () => {
+      if (expandedExtras.has(id)) expandedExtras.delete(id)
+      else expandedExtras.add(id)
+      render(state)
+    })
+    footer.append(toggle)
+  }
+  if (extra.hasWebsite) {
+    const website = el('button', 'extra-action extra-website', '打开网站')
+    website.type = 'button'
+    website.addEventListener('click', () => window.quotaDeck.openExtraWebsite(id))
+    footer.append(website)
+  }
+  if (footer.children.length) body.append(footer)
+}
+
 function updateCardBody(card, provider, now) {
   const body = card.querySelector('.card-body')
   body.replaceChildren()
@@ -459,6 +484,7 @@ function updateCardBody(card, provider, now) {
           body.append(period)
         }
       }
+      extraFooter(body, card.dataset.provider, provider?.data)
       return
     }
   }
@@ -476,7 +502,7 @@ function updateCardBody(card, provider, now) {
         body.append(line)
       }
     }
-  } else {
+  } else if (id === 'codex') {
     const expiries = Array.isArray(data.creditExpiries) ? data.creditExpiries : []
     for (const win of data.windows || [])
       body.append(windowBlock(win, now, {
@@ -500,11 +526,16 @@ function updateCardBody(card, provider, now) {
       }
       body.append(line)
     }
+  } else {
+    const windows = data.windows || []
+    for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(windowBlock(win, now))
+    extraFooter(body, id, data)
   }
 }
 
 function updateCard(card, provider, now) {
   const id = card.dataset.provider
+  card.querySelector('.card-title').textContent = PROVIDER_TITLES[id] || state.extraProviders?.find(item => item.id === id)?.name || id
   const collapsed = prefs().collapsed[id] === true
   card.dataset.collapsed = String(collapsed)
   const head = card.querySelector('.card-head')
@@ -572,7 +603,7 @@ function createCard(provider) {
   head.type = 'button'
   const chevron = el('span', 'chevron')
   chevron.setAttribute('aria-hidden', 'true')
-  const title = el('h2', 'card-title', PROVIDER_TITLES[provider])
+  const title = el('h2', 'card-title', PROVIDER_TITLES[provider] || state.extraProviders?.find(item => item.id === provider)?.name || provider)
   const chip = el('span', 'plan-chip')
   const summary = el('span', 'head-summary')
   head.append(chevron, title, chip, summary)

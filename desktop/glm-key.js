@@ -1,6 +1,11 @@
 'use strict'
 
-document.body.dataset.theme = new URLSearchParams(location.search).get('theme') === 'light' ? 'light' : 'dark'
+const query = new URLSearchParams(location.search)
+document.body.dataset.theme = query.get('theme') === 'light' ? 'light' : 'dark'
+if (query.get('extra') === '1') {
+  document.title = '配置额外供应商凭据'
+  document.querySelector('label[for="key"]').textContent = '供应商凭据'
+}
 const form = document.querySelector('#key-form')
 const field = document.querySelector('#key')
 const save = document.querySelector('#save')

@@ -656,3 +656,6 @@ body:not(.locked) #surface:hover .resize {
     animation: none;
   }
 }
+.extra-footer { display: flex; justify-content: space-between; margin-top: 6px; }
+.extra-action { padding: 0; border: 0; background: none; color: inherit; opacity: .75; text-decoration: underline dotted; cursor: pointer; font: inherit; }
+.extra-website { margin-left: auto; }
