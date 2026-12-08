@@ -472,7 +472,7 @@ async function loadExtraProviders() {
     // Invalid or unreadable edits revoke every existing authorization. Keep the
     // previous configuration visible so the user can correct the file.
     for (const id of extraIds()) revokeExtra(id)
-    extraConfigError = error instanceof SyntaxError ? 'JSON 格式无效' : '读取或校验失败，请检查配置文件'
+    extraConfigError = error.code === 'EXTRA_KEY_INVALIDATION_FAILED' ? '无法保存身份变更，配置未生效，请检查用户数据目录权限' : error instanceof SyntaxError ? 'JSON 格式无效' : '读取或校验失败，请检查配置文件'
     publish()
   } finally { extraConfigTransition = false }
 }
@@ -1738,6 +1738,25 @@ async function runSmoke() {
 
     let replacement = extraProviders.find(item => item.id === 'fixture')
     assert.notEqual(replacement, extraFixture)
+    await extraKeyStore.write(replacement, fixtureKey)
+    const originalRenameForInvalidation = fs.rename
+    fs.rename = async (from, to) => {
+      if (to === path.join(app.getPath('userData'), 'extra-key-binding-fixture.json')) throw new Error('synthetic marker failure')
+      return originalRenameForInvalidation(from, to)
+    }
+    try {
+      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, name: '虚构的新身份' }]))
+      await reloadExtraProviders()
+      assert.match(extraConfigError, /身份变更.*未生效/)
+      assert.equal(extraProviders[0], replacement, 'changed identity is not accepted when invalidation cannot be persisted')
+      assert.equal(approvedExtras.has('fixture'), false)
+      await fs.writeFile(extraConfigFile, JSON.stringify([replacement]))
+      await reloadExtraProviders()
+      assert.match(extraConfigError, /身份变更.*未生效/, 'switching back cannot bypass pending invalidation')
+    } finally { fs.rename = originalRenameForInvalidation }
+    await reloadExtraProviders()
+    assert.equal(extraConfigError, null)
+    assert.equal(await extraKeyStore.read(replacement), '')
     await extraKeyStore.write(replacement, fixtureKey)
     let answerConsent, signalConsent, resumeReconcile, signalReconcile
     const consentShown = new Promise(resolve => { signalConsent = resolve })
