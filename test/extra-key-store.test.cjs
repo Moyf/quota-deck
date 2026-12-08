@@ -64,3 +64,85 @@ test('并发删除使正在保存的绑定失效', async t => {
   await Promise.all([saving, deleting])
   assert.equal(await store.read(example), '')
 })
+
+test('加密失败和提交失败保留原密钥，重启恢复未完成的暂存', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-transaction-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'old-key')
+  const failing = file => ({ ...makeStore(file), async write() { throw new Error('synthetic encryption failure') } })
+  store = createExtraKeyStore(dir, null, failing)
+  await assert.rejects(store.write(example, 'new-key'))
+  assert.equal(await store.read(example), 'old-key')
+  const realRename = fs.rename
+  let markerRenames = 0
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith('extra-key-binding-sample.json') && ++markerRenames === 2) throw new Error('synthetic commit failure')
+    return realRename(from, to)
+  }
+  try { await assert.rejects(createExtraKeyStore(dir, null, makeStore).write(example, 'new-key')) }
+  finally { fs.rename = realRename }
+  store = createExtraKeyStore(dir, null, makeStore)
+  assert.equal(await store.read(example), 'old-key', 'interrupted stage retains old key')
+  await store.reconcile([example])
+  assert.equal(await store.read(example), 'old-key', 'restart recovery keeps old key')
+})
+
+test('提交后的清理失败明确报错并在重启时完成清理', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-cleanup-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(example, 'old-key')
+  const rename = fs.rename
+  fs.rename = async (from, to) => {
+    if (String(to).endsWith('.enc') && String(from).endsWith('.tmp')) throw new Error('synthetic cleanup failure')
+    return rename(from, to)
+  }
+  try { await assert.rejects(store.write(example, 'new-key'), /已保存.*清理失败/) }
+  finally { fs.rename = rename }
+  store = createExtraKeyStore(dir, null, makeStore)
+  assert.equal(await store.read(example), 'new-key')
+  await store.reconcile([example])
+  const files = (await fs.readdir(dir)).filter(name => /^extra-key-v2-.*\.enc$/.test(name))
+  const contents = await Promise.all(files.map(name => fs.readFile(path.join(dir, name), 'utf8')))
+  assert.equal(contents.filter(value => value.includes('old-key')).length, 0)
+  assert.equal(await store.read(example), 'new-key')
+})
+
+test('损坏的供应商密钥与其他供应商隔离', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-isolation-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const bad = { ...example, id: 'broken' }
+  let store = createExtraKeyStore(dir, null, makeStore)
+  await store.write(bad, 'bad-key')
+  await store.write(example, 'good-key')
+  const failingRead = file => ({ ...makeStore(file), async read() { if (path.basename(file).startsWith('extra-key-v2-broken-')) throw new Error('synthetic decrypt failure'); return makeStore(file).read() } })
+  store = createExtraKeyStore(dir, null, failingRead)
+  await store.reconcile([bad, example])
+  await assert.rejects(store.read(bad))
+  assert.equal(await store.read(example), 'good-key')
+  store = createExtraKeyStore(dir, null, makeStore)
+  await store.reconcile([bad, example])
+  await assert.rejects(store.read(bad), /不可用/)
+  assert.equal(await store.read(example), 'good-key')
+  await store.write(bad, 'replacement-key')
+  assert.equal(await store.read(bad), 'replacement-key')
+})
+
+test('系统加密服务失败时保留先前已保存的密钥', { skip: process.platform === 'linux' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-real-encrypt-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  let failEncryption = false
+  const storage = {
+    isAsyncEncryptionAvailable: async () => true,
+    encryptStringAsync: async text => { if (failEncryption) throw new Error('synthetic encryption failure'); return Buffer.from(text, 'utf8') },
+    decryptStringAsync: async buffer => ({ result: buffer.toString('utf8') })
+  }
+  let store = createExtraKeyStore(dir, storage)
+  await store.write(example, 'old-key')
+  failEncryption = true
+  await assert.rejects(store.write(example, 'new-key'))
+  store = createExtraKeyStore(dir, storage)
+  await store.reconcile([example])
+  assert.equal(await store.read(example), 'old-key')
+})
