@@ -33,6 +33,8 @@ pnpm desktop:demo
 
 布局和主题存放在 Electron 的用户数据目录 `quota-deck-community` 中。通过弹窗保存的 GLM Key 由系统加密，单独存放在同一用户数据目录，既不写入布局，也不回填到弹窗。系统加密不可用时不会降级为明文，请改用环境变量。`.env` 和构建产物不纳入 Git 或分发包；便携版也支持弹窗配置，或将 `.env` 放在 `resources/app/` 下。
 
+本地隔离测试可分别设置绝对路径 `QUOTA_DECK_USER_DATA_DIR`（应用数据）和 `QUOTA_DECK_HOME_DIR`（Codex 认证查找目录）。这两个设置不会阻止联网：配置凭据并授权后，应用仍会访问对应服务。不要为隔离测试修改 Windows 的 `USERPROFILE`，这可能导致系统目录解析失败。
+
 Linux 源码运行时，由于无法确认异步加密是否使用安全密钥库，应用禁用 GLM Key 的本机加密读写，请改用 `GLM_API_KEY` 环境变量；已有加密文件不会删除或覆盖。
 
 成功刷新通常会向用户数据目录中的 `quota-history.jsonl` 追加一行。`timestampMs` 是该来源查询完成时的 Unix 毫秒时间戳（自 1970-01-01 00:00:00 UTC 起的毫秒数）；`provider` 和 `data` 分别记录来源与卡片使用的额度数据。手动刷新和自动刷新都会记录，即使用量与上次相同。Windows 下的文件位置为 `%APPDATA%\quota-deck-community\quota-history.jsonl`。
