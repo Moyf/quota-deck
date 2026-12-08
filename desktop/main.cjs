@@ -70,6 +70,7 @@ let alwaysOnTop = true
 let preferences = normalizePreferences(null)
 let providers = { glm: { data: null, error: null, needsAuthorization: true }, codex: null }
 let extraProviders = []
+let blockedExtraIds = new Set()
 let displayOverrides = Object.create(null)
 let displaySettingsReady = false
 let displaySettingsError = false
@@ -293,7 +294,7 @@ function scheduleNextRefresh() {
 function refreshExtra(config, transport = requestJson) {
   const id = providerId(config)
   const approval = approvedExtras.get(id)
-  if (config.visible === false || !approval || approval.config !== config || extraRefreshes.get(id)?.approval === approval) return
+  if ((id !== 'glm' && blockedExtraIds.has(id)) || config.visible === false || !approval || approval.config !== config || extraRefreshes.get(id)?.approval === approval) return
   const job = { approval }
   const sampleIntervalMs = intervalMinutes * 60000
   extraRefreshes.set(id, job)
@@ -452,10 +453,11 @@ async function loadExtraProviders() {
       const candidate = nextById.get(old.id)
       if (!candidate || JSON.stringify(old) !== JSON.stringify(candidate)) revokeExtra(old.id)
     }
-    await extraKeyStore.reconcile(next)
+    const blocked = await extraKeyStore.reconcile(next)
+    blockedExtraIds = blocked
     if (duplicates.length) preferences = migrateGlmExamplePreferences(preferences)
     const previous = new Map(extraProviders.map(item => [item.id, item]))
-    const result = next.map(config => {
+    const result = next.filter(config => !blocked.has(config.id)).map(config => {
       const old = previous.get(config.id)
       previous.delete(config.id)
       if (old && JSON.stringify(old) === JSON.stringify(config)) return old
@@ -463,7 +465,11 @@ async function loadExtraProviders() {
       providers[config.id] = { data: null, error: null, needsAuthorization: true }
       return config
     })
-    for (const id of previous.keys()) { revokeExtra(id); delete providers[id] }
+    for (const [id, old] of previous) {
+      revokeExtra(id)
+      if (blocked.has(id)) result.push(old)
+      else delete providers[id]
+    }
     extraProviders = result
     preferences = normalizePreferences(preferences, extraIds())
     extraConfigError = null
@@ -480,7 +486,7 @@ async function loadExtraProviders() {
 async function confirmExtraProvider(config, testHooks = {}) {
   const id = providerId(config)
   const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
-  if (shutdownStarted || ((extraConfigError || extraConfigTransition) && id !== 'glm') || config.visible === false || !knownConfig(config)) return
+  if (shutdownStarted || ((extraConfigError || extraConfigTransition || blockedExtraIds.has(id)) && id !== 'glm') || config.visible === false || !knownConfig(config)) return
   revokeExtra(id)
   const revision = extraRevisions.get(id)
   let credential
@@ -572,8 +578,9 @@ function menu() {
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
     ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
-      { label: '配置 API', click: () => void openGlmKeyDialog(config) },
-      { label: '授权并测试连接', enabled: config.visible !== false, click: () => void confirmExtraProvider(config) },
+      ...(config !== glmConfig && blockedExtraIds.has(config.id) ? [{ label: '密钥绑定无法读取，配置未生效，请检查用户目录后刷新', enabled: false }] : []),
+      { label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
+      { label: '授权并测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void confirmExtraProvider(config) },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
         ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
@@ -705,6 +712,7 @@ function menu() {
     },
     ] },
     ...(extraConfigError ? [{ label: `额外供应商配置：${extraConfigError}`, enabled: false }] : []),
+    ...(blockedExtraIds.size ? [{ label: '部分额外供应商的密钥绑定无法读取，相关配置未生效，请检查用户数据目录', enabled: false }] : []),
     ...diagnosticsItems(),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
     ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
@@ -1758,6 +1766,29 @@ async function runSmoke() {
     assert.equal(extraConfigError, null)
     assert.equal(await extraKeyStore.read(replacement), '')
     await extraKeyStore.write(replacement, fixtureKey)
+    const openBeforeReadFailure = fs.open
+    fs.open = async (file, ...args) => {
+      if (file === path.join(app.getPath('userData'), 'extra-key-binding-fixture.json')) throw Object.assign(new Error('synthetic read denial'), { code: 'EACCES' })
+      return openBeforeReadFailure(file, ...args)
+    }
+    try {
+      const independent = { ...replacement, id: 'independent', name: '虚构独立来源' }
+      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, name: '虚构未确认身份' }, independent]))
+      await reloadExtraProviders()
+      assert.equal(extraConfigError, null)
+      assert.equal(blockedExtraIds.has('fixture'), true)
+      assert.equal(extraProviders.find(item => item.id === 'fixture'), replacement, 'unreadable marker prevents accepting changed identity')
+      assert.ok(extraProviders.some(item => item.id === 'independent'), 'other provider remains available')
+      const fixtureMenu = menu().items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === replacement.name).submenu.items
+      assert.equal(fixtureMenu.find(item => item.label === '授权并测试连接').enabled, false)
+      assert.ok(fixtureMenu.some(item => item.label.includes('密钥绑定无法读取')))
+      await confirmExtraProvider(replacement, { messageBox: async () => { throw new Error('unverified identity cannot request consent') } })
+    } finally { fs.open = openBeforeReadFailure }
+    await fs.writeFile(extraConfigFile, JSON.stringify([replacement]))
+    await reloadExtraProviders()
+    assert.equal(blockedExtraIds.has('fixture'), false)
+    assert.equal(await extraKeyStore.read(replacement), '', 'read recovery persists invalidation')
+    await extraKeyStore.write(replacement, fixtureKey)
     let answerConsent, signalConsent, resumeReconcile, signalReconcile
     const consentShown = new Promise(resolve => { signalConsent = resolve })
     const reconcileStarted = new Promise(resolve => { signalReconcile = resolve })
@@ -1941,20 +1972,23 @@ async function runSmoke() {
     if (process.platform !== 'linux') {
       const broken = { ...extraFixture, id: 'broken', name: '虚构损坏来源', auth: { ...extraFixture.auth, env: 'QUOTA_DECK_SMOKE_ONLY_KEY' } }
       const healthy = { ...extraFixture, id: 'healthy', name: '虚构正常来源' }
+      const envOnly = { ...extraFixture, id: 'env-only', name: '虚构环境变量来源', auth: { ...extraFixture.auth, env: 'QUOTA_DECK_SMOKE_ONLY_KEY' } }
       await fs.writeFile(path.join(app.getPath('userData'), 'extra-key-binding-broken.json'), '{ invalid')
-      await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [broken, healthy] }))
+      await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [broken, healthy, envOnly] }))
       await reloadExtraProviders()
       assert.equal(extraConfigError, null, 'one invalid binding does not invalidate the providers file')
-      await extraKeyStore.write(extraProviders[1], fixtureKey)
+      assert.equal(blockedExtraIds.has('broken'), true)
+      assert.equal(extraProviders.some(item => item.id === 'broken'), false, 'unverified identity is not accepted')
+      await extraKeyStore.write(extraProviders.find(item => item.id === 'healthy'), fixtureKey)
       await reloadExtraProviders()
       let requests = 0
       const previousEnv = process.env.QUOTA_DECK_SMOKE_ONLY_KEY
       process.env.QUOTA_DECK_SMOKE_ONLY_KEY = fixtureKey
       try {
         const hooks = { messageBox: async () => ({ response: 1 }), transport: async () => { requests++; return { day: 14, week: 22 } } }
-        await confirmExtraProvider(extraProviders[0], hooks)
-        await confirmExtraProvider(extraProviders[1], hooks)
-        assert.equal(requests, 2, 'environment and healthy stored credentials remain usable')
+        await confirmExtraProvider(extraProviders.find(item => item.id === 'env-only'), hooks)
+        await confirmExtraProvider(extraProviders.find(item => item.id === 'healthy'), hooks)
+        assert.equal(requests, 2, 'other environment and healthy stored credentials remain usable')
       } finally {
         if (previousEnv === undefined) delete process.env.QUOTA_DECK_SMOKE_ONLY_KEY
         else process.env.QUOTA_DECK_SMOKE_ONLY_KEY = previousEnv
@@ -2084,7 +2118,7 @@ async function start() {
     keySaving = true
     try {
       const extraConfig = keyDialogProvider
-      if (extraConfig && (!knownConfig(extraConfig) || (extraConfig !== glmConfig && (extraConfigTransition || extraConfigError)))) throw new Error('供应商配置正在更新或已变更，请重新打开 API 配置窗口')
+      if (extraConfig && (!knownConfig(extraConfig) || (extraConfig !== glmConfig && (extraConfigTransition || extraConfigError || blockedExtraIds.has(extraConfig.id))))) throw new Error('供应商配置正在更新或已变更，请重新打开 API 配置窗口')
       if (extraConfig) revokeExtra(providerId(extraConfig))
       if (extraConfig && extraConfig !== glmConfig) await extraKeyStore.write(extraConfig, key)
       else await glmKeyStore.write(key)
