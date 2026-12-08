@@ -24,7 +24,11 @@
     },
     "success": {
       "type": "object", "additionalProperties": false, "required": ["path", "equals"],
-      "properties": { "path": { "$ref": "#/$defs/path" }, "equals": { "type": ["string", "number", "boolean"] } }
+      "properties": { "path": { "$ref": "#/$defs/path" }, "equals": { "type": ["string", "number", "boolean"] }, "truthy": { "type": "boolean" } }
+    },
+    "display": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "daily": { "type": "boolean" }, "balance": { "type": "boolean" }, "rate": { "type": "boolean" } }
     },
     "plan": {
       "type": "object", "additionalProperties": false, "required": ["path"],
@@ -58,13 +62,13 @@
         { "type": "integer", "minimum": 0, "maximum": 1000 },
         { "type": "object", "additionalProperties": false, "required": ["field", "equals"], "properties": {
           "field": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,79}$", "not": { "enum": ["__proto__", "constructor", "prototype"] } },
-          "equals": { "type": "string", "minLength": 1, "maxLength": 80 }
+          "equals": { "type": "string", "minLength": 1, "maxLength": 80 }, "first": { "type": "boolean" }
         } }
       ] }
     },
     "usage": {
       "type": "object", "additionalProperties": false, "required": ["path", "unit"],
-      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["percent", "count", "bytes", "kilobytes", "megabytes", "gigabytes"] } }
+      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["percent", "count", "bytes", "kilobytes", "megabytes", "gigabytes"] }, "legacyNumber": { "type": "boolean" }, "optional": { "type": "boolean" } }
     },
     "limit": {
       "type": "object", "additionalProperties": false, "required": ["path", "unit"],
@@ -72,12 +76,13 @@
     },
     "reset": {
       "type": "object", "additionalProperties": false, "required": ["path", "unit"],
-      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["unix-seconds", "unix-ms", "iso", "in-seconds", "in-ms"] } }
+      "properties": { "path": { "$ref": "#/$defs/path" }, "unit": { "enum": ["unix-seconds", "unix-ms", "unix-auto", "iso", "in-seconds", "in-ms"] }, "legacyNumber": { "type": "boolean" }, "optional": { "type": "boolean" } }
     },
     "slot": {
       "type": "object", "additionalProperties": false, "required": ["id", "label", "used"],
       "properties": {
         "id": { "enum": ["primary", "weekly", "monthly"] },
+        "optional": { "type": "boolean" },
         "label": { "type": "string", "minLength": 1, "maxLength": 40 },
         "used": { "$ref": "#/$defs/usage" }, "limit": { "$ref": "#/$defs/limit" }, "reset": { "$ref": "#/$defs/reset" },
         "period": { "type": "object", "additionalProperties": false, "required": ["value", "unit"], "properties": {

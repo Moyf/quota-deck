@@ -1,6 +1,6 @@
 'use strict'
 
-// An inactive template; it is never loaded as a provider until copied into providers.
+// The same declarative template is also used for the built-in GLM card.
 module.exports = {
   "id": "glm-json",
   "name": "GLM JSON 示例",
@@ -17,7 +17,8 @@ module.exports = {
     "path": [
       "success"
     ],
-    "equals": true
+    "equals": true,
+    "truthy": true
   },
   "slots": [
     {
@@ -29,11 +30,14 @@ module.exports = {
           "limits",
           {
             "field": "type",
-            "equals": "TOKENS_LIMIT"
+            "equals": "TOKENS_LIMIT",
+            "first": true
           },
           "percentage"
         ],
-        "unit": "percent"
+        "unit": "percent",
+        "legacyNumber": true,
+        "optional": true
       },
       "reset": {
         "path": [
@@ -41,16 +45,20 @@ module.exports = {
           "limits",
           {
             "field": "type",
-            "equals": "TOKENS_LIMIT"
+            "equals": "TOKENS_LIMIT",
+            "first": true
           },
           "nextResetTime"
         ],
-        "unit": "unix-ms"
+        "unit": "unix-auto",
+        "legacyNumber": true,
+        "optional": true
       },
       "period": {
         "value": 5,
         "unit": "hours"
-      }
+      },
+      "optional": true
     }
   ],
   "plan": {

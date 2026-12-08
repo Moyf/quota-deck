@@ -35,6 +35,8 @@ const resolve4 = async () => ['8.8.8.8']
 test('配置校验拒绝额外字段、内嵌凭据和非法映射', () => {
   assert.equal(validateConfig(glm), glm)
   assert.equal(validateConfig({ ...glm, visible: false }).visible, false)
+  assert.equal(validateConfig({ ...glm, display: { daily: true, balance: true, rate: false } }).display.daily, true)
+  assert.throws(() => validateConfig({ ...glm, display: { daily: 'yes' } }), /display/)
   assert.throws(() => validateConfig({ ...glm, visible: 'false' }), /visible/)
   for (const change of [
     c => { c.auth.secret = 'secret' }, c => { c.request.url = 'http://example.com/' },
@@ -54,8 +56,9 @@ test('配置校验拒绝额外字段、内嵌凭据和非法映射', () => {
 test('GLM 合成响应映射、错误响应及数组筛选', () => {
   assert.deepEqual(mapResponse(glm, response).windows[0], { id: 'primary', label: '5h 窗口', usedPercent: 42, resetAt: 1900000000000, periodMs: 18000000 })
   assert.throws(() => mapResponse(glm, { success: false, data: response.data }), /接口报告查询失败/)
-  assert.throws(() => mapResponse(glm, { success: true, data: { limits: [] } }), /筛选/)
-  assert.throws(() => mapResponse(glm, { success: true, data: { limits: [response.data.limits[0], response.data.limits[0]] } }), /筛选/)
+  assert.deepEqual(mapResponse(glm, { success: true, data: { limits: [] } }).windows, [])
+  const strict = copy(glm); delete strict.slots[0].used.path[2].first
+  assert.throws(() => mapResponse(strict, { success: true, data: { limits: [response.data.limits[0], response.data.limits[0]] } }), /筛选/)
 })
 
 test('单位、时间与额外窗口换算，不猜测缺失值', () => {
@@ -215,8 +218,8 @@ test('GLM JSON 映射套餐与动态明细，缺失可选字段不影响主窗�
   const result = mapResponse(glm, fixture)
   assert.equal(result.planType, 'sample-plan')
   assert.deepEqual(result.details, [
-    { label: 'MCP 余额', current: 12, total: 100, remaining: 88 },
-    { label: 'OTHER', current: 3, total: 9, remaining: 6 }
+    { type: 'TIME_LIMIT', label: 'MCP 余额', current: 12, total: 100, remaining: 88 },
+    { type: 'OTHER', label: 'OTHER', current: 3, total: 9, remaining: 6 }
   ])
   assert.equal(result.windows[0].usedPercent, 42)
   assert.deepEqual(mapResponse(glm, response).details, [])
