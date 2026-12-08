@@ -61,6 +61,6 @@ Codex 窗口优先使用接口提供的有效时长（最长 7 天）；时长�
 | `pnpm pack:desktop` | 构建 Windows 便携版，运行 `dist/desktop/Quota Deck.exe` |
 | `pnpm pack:installer` | 在原生 Windows 或 macOS 上构建当前架构的安装包，输出到 `dist/installers/` |
 
-想接入自己的额度来源？可以使用[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
+想接入自己的额度来源？右键「额外供应商」可打开配置文件，编辑后刷新即可加载；可参考[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
 
 [MIT License](LICENSE)

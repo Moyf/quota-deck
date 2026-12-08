@@ -55,6 +55,8 @@ async function stageApp() {
     'quota-format.js',
     'quota-history.cjs',
     'layout.js',
+    'startup-paths.cjs',
+    'extra-example.cjs',
     'demo.cjs'
   ]) {
     await fs.copyFile(path.join(root, 'desktop', file), path.join(output, 'desktop', file))
