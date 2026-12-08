@@ -32,18 +32,20 @@ function safeUrl(value, where, website = false) {
   return url
 }
 function field(value, where) {
-  object(value, where, ['path', 'unit'], ['path', 'unit'])
+  object(value, where, ['path', 'unit', 'legacyNumber', 'optional'], ['path', 'unit'])
+  for (const name of ['legacyNumber', 'optional']) if (value[name] !== undefined && typeof value[name] !== 'boolean') fail(`${where}.${name}`, '需要布尔值')
   if (!Array.isArray(value.path) || !value.path.length || value.path.length > 16) fail(`${where}.path`, '需要 1 至 16 段路径')
   for (const part of value.path) {
     if (typeof part === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,79}$/.test(part) && !['__proto__', 'constructor', 'prototype'].includes(part)) continue
     if (Number.isInteger(part) && part >= 0 && part <= 1000) continue
-    object(part, `${where}.path`, ['field', 'equals'], ['field', 'equals'])
+    object(part, `${where}.path`, ['field', 'equals', 'first'], ['field', 'equals'])
+    if (part.first !== undefined && typeof part.first !== 'boolean') fail(`${where}.path`, 'first 需要布尔值')
     if (typeof part.field !== 'string' || !/^[A-Za-z_][A-Za-z0-9_-]{0,79}$/.test(part.field) || ['__proto__', 'constructor', 'prototype'].includes(part.field)) fail(`${where}.path`, '筛选字段无效')
     string(part.equals, `${where}.path.equals`, 80)
   }
 }
 function validateConfig(config) {
-  object(config, '配置', ['id', 'name', 'visible', 'website', 'auth', 'request', 'success', 'slots', 'plan', 'details'], ['id', 'name', 'auth', 'request', 'slots'])
+  object(config, '配置', ['id', 'name', 'visible', 'website', 'auth', 'request', 'success', 'slots', 'plan', 'details', 'display'], ['id', 'name', 'auth', 'request', 'slots'])
   if (typeof config.id !== 'string' || !IDENT.test(config.id) || ['glm', 'codex', 'constructor'].includes(config.id)) fail('id', '需要小写字母开头的唯一 ID，不能使用保留 ID')
   string(config.name, 'name', 60)
   if (config.visible !== undefined && typeof config.visible !== 'boolean') fail('visible', '需要布尔值')
@@ -56,9 +58,14 @@ function validateConfig(config) {
   if (config.request.allowPrivate !== undefined && typeof config.request.allowPrivate !== 'boolean') fail('request.allowPrivate', '需要布尔值')
   safeUrl(config.request.url, 'request.url')
   if (config.success !== undefined) {
-    object(config.success, 'success', ['path', 'equals'], ['path', 'equals'])
+    object(config.success, 'success', ['path', 'equals', 'truthy'], ['path', 'equals'])
+    if (config.success.truthy !== undefined && typeof config.success.truthy !== 'boolean') fail('success.truthy', '需要布尔值')
     field({ path: config.success.path, unit: 'value' }, 'success')
     if (!['boolean', 'string', 'number'].includes(typeof config.success.equals) || (typeof config.success.equals === 'number' && !Number.isFinite(config.success.equals)) || (typeof config.success.equals === 'string' && config.success.equals.length > 80)) fail('success.equals', '需要简短的布尔值、数字或文本')
+  }
+  if (config.display !== undefined) {
+    object(config.display, 'display', ['daily', 'balance', 'rate'])
+    for (const key of ['daily', 'balance', 'rate']) if (config.display[key] !== undefined && typeof config.display[key] !== 'boolean') fail(`display.${key}`, '需要布尔值')
   }
   if (config.plan !== undefined) {
     object(config.plan, 'plan', ['path'], ['path'])
@@ -78,16 +85,17 @@ function validateConfig(config) {
   const seen = new Set()
   for (const [index, slot] of config.slots.entries()) {
     const where = `slots[${index}]`
-    object(slot, where, ['id', 'label', 'used', 'limit', 'reset', 'period'], ['id', 'label', 'used'])
+    object(slot, where, ['id', 'label', 'used', 'limit', 'reset', 'period', 'optional'], ['id', 'label', 'used'])
     if (!['primary', 'weekly', 'monthly'].includes(slot.id) || (index === 0 && slot.id !== 'primary') || (index > 0 && slot.id === 'primary') || seen.has(slot.id)) fail(`${where}.id`, '首项必须是 primary，其他项只能是唯一的 weekly 或 monthly')
     seen.add(slot.id)
+    if (slot.optional !== undefined && typeof slot.optional !== 'boolean') fail(`${where}.optional`, '需要布尔值')
     string(slot.label, `${where}.label`, 40)
     field(slot.used, `${where}.used`)
     if (!['percent', 'count', 'bytes', 'kilobytes', 'megabytes', 'gigabytes'].includes(slot.used.unit)) fail(`${where}.used.unit`, '不支持的用量单位')
     if (slot.used.unit !== 'percent' && slot.limit === undefined) fail(`${where}.limit`, '非百分比用量需要上限')
     if (slot.used.unit === 'percent' && slot.limit !== undefined) fail(`${where}.limit`, '百分比用量不能设置上限')
     if (slot.limit !== undefined) { field(slot.limit, `${where}.limit`); if (!['count', 'bytes', 'kilobytes', 'megabytes', 'gigabytes'].includes(slot.limit.unit)) fail(`${where}.limit.unit`, '不支持的上限单位') }
-    if (slot.reset !== undefined) { field(slot.reset, `${where}.reset`); if (!['unix-seconds', 'unix-ms', 'iso', 'in-seconds', 'in-ms'].includes(slot.reset.unit)) fail(`${where}.reset.unit`, '不支持的重置时间单位') }
+    if (slot.reset !== undefined) { field(slot.reset, `${where}.reset`); if (!['unix-seconds', 'unix-ms', 'unix-auto', 'iso', 'in-seconds', 'in-ms'].includes(slot.reset.unit)) fail(`${where}.reset.unit`, '不支持的重置时间单位') }
     if (slot.period !== undefined) { object(slot.period, `${where}.period`, ['value', 'unit'], ['value', 'unit']); if (!Number.isFinite(slot.period.value) || slot.period.value <= 0 || !Object.hasOwn(UNITS, slot.period.unit) || slot.period.value * UNITS[slot.period.unit] > 366 * UNITS.days) fail(`${where}.period`, '周期无效或超过 366 天') }
   }
   return config
@@ -97,7 +105,8 @@ function getPath(value, segments, where) {
     if (part && typeof part === 'object') {
       if (!Array.isArray(value)) fail(where, '筛选目标不是数组')
       const matches = value.filter(item => item && typeof item === 'object' && Object.hasOwn(item, part.field) && item[part.field] === part.equals)
-      if (matches.length !== 1) fail(where, '筛选必须恰好匹配一项')
+      if (matches.length === 0) { const error = new Error(`${where}: 筛选没有匹配项`); error.code = 'NO_MATCH'; throw error }
+      if (matches.length > 1 && part.first !== true) fail(where, '筛选必须恰好匹配一项')
       value = matches[0]
     } else {
       if (!value || typeof value !== 'object' || !Object.hasOwn(value, part)) fail(where, '响应缺少路径')
@@ -112,11 +121,26 @@ function numeric(value, where) {
 }
 function mapResponse(config, payload, now = Date.now()) {
   validateConfig(config)
-  if (config.success && getPath(payload, config.success.path, 'success') !== config.success.equals) throw new Error('接口报告查询失败')
+  if (config.success) {
+    let value
+    try { value = getPath(payload, config.success.path, 'success') } catch { throw new Error('接口报告查询失败') }
+    if (config.success.truthy ? !value : value !== config.success.equals) throw new Error('接口报告查询失败')
+  }
   const scale = { count: 1, bytes: 1, kilobytes: 1000, megabytes: 1e6, gigabytes: 1e9 }
   const windows = config.slots.map((slot, i) => {
     const where = `slots[${i}]`
-    let used = numeric(getPath(payload, slot.used.path, `${where}.used`), `${where}.used`)
+    let usedRaw
+    try { usedRaw = getPath(payload, slot.used.path, `${where}.used`) } catch (error) {
+      if (!slot.optional) throw error
+      try { getPath(payload, slot.used.path.slice(0, -1), `${where}.used`) } catch (parentError) {
+        if (parentError.code === 'NO_MATCH' || (parentError.message.includes('响应缺少路径') || parentError.message.includes('筛选目标不是数组'))) return null
+        throw parentError
+      }
+      if (!slot.used.optional) throw error
+    }
+    let used
+    if (slot.used.legacyNumber) { used = Number(usedRaw); if (!Number.isFinite(used)) used = 0 }
+    else used = numeric(usedRaw, `${where}.used`)
     if (slot.limit) {
       const limit = numeric(getPath(payload, slot.limit.path, `${where}.limit`), `${where}.limit`)
       if (!limit || ((slot.used.unit === 'count') !== (slot.limit.unit === 'count'))) fail(`${where}.limit`, '上限必须大于零且与用量单位兼容')
@@ -125,18 +149,22 @@ function mapResponse(config, payload, now = Date.now()) {
     if (!Number.isFinite(used)) fail(`${where}.used`, '百分比超出范围')
     let resetAt = null
     if (slot.reset) {
-      const raw = getPath(payload, slot.reset.path, `${where}.reset`)
-      if (slot.reset.unit === 'iso') {
+      let raw
+      try { raw = getPath(payload, slot.reset.path, `${where}.reset`) } catch (error) { if (!slot.reset.optional) throw error }
+      if (slot.reset.legacyNumber) {
+        const number = Number(raw)
+        resetAt = Number.isFinite(number) && number > 0 ? (number > 1e12 ? number : number * 1000) : null
+      } else if (slot.reset.unit === 'iso') {
         if (typeof raw !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(raw)) fail(`${where}.reset`, '需要带时区的 ISO 时间')
         resetAt = Date.parse(raw)
       } else {
         const number = numeric(raw, `${where}.reset`)
-        resetAt = slot.reset.unit === 'unix-seconds' ? number * 1000 : slot.reset.unit === 'unix-ms' ? number : now + number * (slot.reset.unit === 'in-seconds' ? 1000 : 1)
+        resetAt = slot.reset.unit === 'unix-seconds' ? number * 1000 : slot.reset.unit === 'unix-ms' ? number : slot.reset.unit === 'unix-auto' ? (number > 1e12 ? number : number * 1000) : now + number * (slot.reset.unit === 'in-seconds' ? 1000 : 1)
       }
-      if (!Number.isFinite(resetAt) || resetAt <= 0 || resetAt > 8.64e15) fail(`${where}.reset`, '重置时间无效')
+      if (!slot.reset.legacyNumber && (!Number.isFinite(resetAt) || resetAt <= 0 || resetAt > 8.64e15)) fail(`${where}.reset`, '重置时间无效')
     }
     return { id: slot.id, label: slot.label, usedPercent: Math.min(100, Math.max(0, used)), resetAt, periodMs: slot.period ? slot.period.value * UNITS[slot.period.unit] : null }
-  })
+  }).filter(Boolean)
   const result = { windows }
   if (config.plan) {
     try {
@@ -148,10 +176,10 @@ function mapResponse(config, payload, now = Date.now()) {
     try {
       const spec = config.details
       const items = getPath(payload, spec.path, 'details')
-      if (Array.isArray(items)) result.details = items.slice(0, 100).filter(item => item && typeof item === 'object' && !spec.exclude.includes(item[spec.typeField])).map(item => {
-        const type = typeof item[spec.typeField] === 'string' ? item[spec.typeField].slice(0, 80) : ''
+      if (Array.isArray(items)) result.details = items.filter(item => item && typeof item === 'object' && !spec.exclude.includes(item[spec.typeField])).map(item => {
+        const type = String(item[spec.typeField] || '').slice(0, 80)
         const number = key => { const value = Number(item[key]); return Number.isFinite(value) ? value : 0 }
-        return { label: Object.hasOwn(spec.labels, type) ? spec.labels[type] : (type || '其他配额'), current: number(spec.currentField), total: number(spec.totalField), remaining: number(spec.remainingField) }
+        return { type, label: Object.hasOwn(spec.labels, type) ? spec.labels[type] : (type || '其他配额'), current: number(spec.currentField), total: number(spec.totalField), remaining: number(spec.remainingField) }
       })
     } catch { /* Details are optional. */ }
   }

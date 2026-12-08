@@ -14,7 +14,8 @@
     "path": [
       "success"
     ],
-    "equals": true
+    "equals": true,
+    "truthy": true
   },
   "slots": [
     {
@@ -26,11 +27,14 @@
           "limits",
           {
             "field": "type",
-            "equals": "TOKENS_LIMIT"
+            "equals": "TOKENS_LIMIT",
+            "first": true
           },
           "percentage"
         ],
-        "unit": "percent"
+        "unit": "percent",
+        "legacyNumber": true,
+        "optional": true
       },
       "reset": {
         "path": [
@@ -38,16 +42,20 @@
           "limits",
           {
             "field": "type",
-            "equals": "TOKENS_LIMIT"
+            "equals": "TOKENS_LIMIT",
+            "first": true
           },
           "nextResetTime"
         ],
-        "unit": "unix-ms"
+        "unit": "unix-auto",
+        "legacyNumber": true,
+        "optional": true
       },
       "period": {
         "value": 5,
         "unit": "hours"
-      }
+      },
+      "optional": true
     }
   ],
   "plan": {

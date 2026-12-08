@@ -338,7 +338,7 @@ async function runProvider(ctx, fetchOne) {
 // 并行抓取各家配额；每家独立重试，失败不影响其他家。
 async function fetchQuota(ctx) {
   const [glm, codex] = await Promise.all([
-    runProvider(ctx, fetchGlmQuota),
+    ctx.skipGlm ? Promise.resolve(null) : runProvider(ctx, fetchGlmQuota),
     runProvider(ctx, fetchCodexQuota)
   ])
   return { glm, codex }

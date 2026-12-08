@@ -299,13 +299,15 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
   return section
 }
 
-function addHistoryCharts(parent, series, showDates) {
+function addHistoryCharts(parent, series, showDates, kinds) {
   if (!series || !(series.end > series.start)) return
+  let shown = false
   for (const kind of ['balance', 'rate']) {
+    if (kinds && !kinds[kind]) continue
     const height = prefs()[kind + 'Chart']
-    if (height && height !== 'off') parent.append(historyChart(kind, height, series))
+    if (height && height !== 'off') { parent.append(historyChart(kind, height, series)); shown = true }
   }
-  if (showDates) {
+  if (showDates && shown) {
     const dates = el('div', 'chart-dates')
     dates.append(el('span', '', format.formatDateTime(series.start)), el('span', '', format.formatDateTime(series.end)))
     parent.append(dates)
@@ -342,7 +344,7 @@ function windowBlock(win, now, options = {}) {
     row.append(el('div', 'bar-resets'))
   const meta = el('div', 'window-meta')
   node.append(head)
-  addHistoryCharts(node, options.series, !daily)
+  addHistoryCharts(node, options.series, !daily, options.chartKinds)
   node.append(row, meta)
   if (daily) node.insertBefore(el('div', 'bar-days'), meta)
   updateWindowMeta(node, now)
@@ -440,13 +442,17 @@ function extraFooter(body, id, data) {
   const extra = state.extraProviders?.find(item => item.id === id)
   if (!extra) return
   const footer = el('div', 'extra-footer')
-  if ((data?.windows?.length || 0) > 1 || data?.details?.length) {
-    const toggle = el('button', 'extra-action', expandedExtras.has(id) ? '收起额外用量' : '展开额外用量')
+  const expanded = id === 'glm' ? prefs().showMcp : expandedExtras.has(id)
+  if ((data?.windows?.length || 0) > 1 || data?.details?.length || data?.others?.length) {
+    const toggle = el('button', 'extra-action', expanded ? '收起额外用量' : '展开额外用量')
     toggle.type = 'button'
     toggle.addEventListener('click', () => {
-      if (expandedExtras.has(id)) expandedExtras.delete(id)
-      else expandedExtras.add(id)
-      render(state)
+      if (id === 'glm') window.quotaDeck.preferences({ showMcp: !prefs().showMcp })
+      else {
+        if (expandedExtras.has(id)) expandedExtras.delete(id)
+        else expandedExtras.add(id)
+        render(state)
+      }
     })
     footer.append(toggle)
   }
@@ -467,13 +473,6 @@ function updateCardBody(card, provider, now) {
     const noteNode = el('div', 'note', note.text)
     noteNode.dataset.kind = note.kind
     body.append(noteNode)
-    if (!state.demo && card.dataset.provider === 'glm' &&
-        format.isGlmKeyError(provider?.error)) {
-      const configure = el('button', 'configure-key', '配置 GLM API Key')
-      configure.type = 'button'
-      configure.addEventListener('click', () => window.quotaDeck.configureGlmKey())
-      body.append(configure)
-    }
     if (note.kind !== 'stale') {
       if (card.dataset.provider === 'codex') {
         for (const series of state.charts || []) {
@@ -503,6 +502,7 @@ function updateCardBody(card, provider, now) {
         body.append(line)
       }
     }
+    extraFooter(body, id, data)
   } else if (id === 'codex') {
     const expiries = Array.isArray(data.creditExpiries) ? data.creditExpiries : []
     for (const win of data.windows || [])
@@ -529,7 +529,11 @@ function updateCardBody(card, provider, now) {
     }
   } else {
     const windows = data.windows || []
-    for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(windowBlock(win, now))
+    const display = state.extraProviders?.find(item => item.id === id)?.display || {}
+    for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(windowBlock(win, now, {
+      daily: display.daily, chartKinds: display,
+      series: state.extraCharts?.[id]?.find(series => series.id === win.id)
+    }))
     if (expandedExtras.has(id)) {
       for (const detail of data.details || []) {
         const line = el('div', 'quota-line')

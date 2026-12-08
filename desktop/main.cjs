@@ -25,6 +25,8 @@ const {
   effectiveVisible
 } = require('./preferences.cjs')
 const { demoQuota } = require('./demo.cjs')
+const { createExtraHistory } = require('./extra-history.cjs')
+const { glmConfig, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('./glm-provider.cjs')
 
 const smoke = process.argv.includes('--smoke-test')
 const demo = smoke || process.argv.includes('--demo')
@@ -57,28 +59,32 @@ let keyDialogProvider = null
 let keyDialogAutoConnect = null
 let smokeAutoConnectHooks = null
 let keySaving = false
-let glmKeyRevision = 0
 let tray
 let intervalMinutes = DEFAULT_INTERVAL
 let locked = false
 let alwaysOnTop = true
 let preferences = normalizePreferences(null)
-let providers = { glm: null, codex: null }
+let providers = { glm: { data: null, error: null, needsAuthorization: true }, codex: null }
 let extraProviders = []
+const extraHistory = createExtraHistory()
 const approvedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
 let extraReloadTail = Promise.resolve()
 let extraConfigError = null
+let duplicateGlmExample = false
 const extraIds = () => extraProviders.map(config => config.id)
+const providerId = config => config === glmConfig ? 'glm' : config.id
+const knownConfig = config => config === glmConfig || extraProviders.includes(config)
 function revokeExtra(id) {
+  if (id !== 'glm') extraHistory.clear(id)
   extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
   approvedExtras.get(id)?.controller.abort()
   pendingExtras.get(id)?.controller.abort()
   approvedExtras.delete(id)
   pendingExtras.delete(id)
-  if (!shutdownStarted && extraProviders.some(config => config.id === id)) {
+  if (!shutdownStarted && (id === 'glm' || extraProviders.some(config => config.id === id))) {
     providers[id] = { data: null, error: null, needsAuthorization: true }
     publish()
   }
@@ -134,7 +140,8 @@ function state() {
     resolvedTheme: preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme,
     preferences: { ...preferences, visible: effectiveVisible(preferences.visible, extraProviders) },
     providers,
-    extraProviders: extraProviders.filter(config => config.visible !== false).map(({ id, name, website }) => ({ id, name, hasWebsite: Boolean(website) })),
+    extraProviders: [{ id: 'glm', name: 'GLM Coding Plan', hasWebsite: Boolean(glmConfig.website) }, ...extraProviders.filter(config => config.visible !== false).map(({ id, name, website, display }) => ({ id, name, hasWebsite: Boolean(website), display: display || {} }))],
+    extraCharts: Object.fromEntries(extraProviders.filter(config => config.visible !== false && (config.display?.balance || config.display?.rate)).map(config => [config.id, (providers[config.id]?.data?.windows || []).map(win => extraHistory.series(config.id, win, preferences.predictRate && preferences.showRecommended)).filter(Boolean)])),
     fetchedAt,
     nextRefreshAt
   }
@@ -276,30 +283,43 @@ function scheduleNextRefresh() {
 // Repeated refreshes share an in-flight request for the same approval; a new
 // approval may start immediately, but an older completion cannot replace it.
 function refreshExtra(config, transport = requestJson) {
-  const approval = approvedExtras.get(config.id)
-  if (config.visible === false || !approval || approval.config !== config || extraRefreshes.get(config.id)?.approval === approval) return
+  const id = providerId(config)
+  const approval = approvedExtras.get(id)
+  if (config.visible === false || !approval || approval.config !== config || extraRefreshes.get(id)?.approval === approval) return
   const job = { approval }
-  extraRefreshes.set(config.id, job)
-  void (async () => {
+  const sampleIntervalMs = intervalMinutes * 60000
+  extraRefreshes.set(id, job)
+  job.promise = (async () => {
     try {
-      const data = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
-      if (shutdownStarted || approvedExtras.get(config.id) !== approval) return
-      providers[config.id] = { data, dataAt: Date.now(), error: null }
+      const mapped = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
+      if (shutdownStarted || approvedExtras.get(id) !== approval) return
+      const data = id === 'glm' ? adaptGlm(mapped) : mapped
+      const dataAt = Date.now()
+      providers[id] = { data, dataAt, error: null }
+      if (id !== 'glm' && (config.display?.balance || config.display?.rate)) extraHistory.add(id, data.windows, dataAt, sampleIntervalMs)
+      if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data }])
       publish()
     } catch (error) {
-      if (shutdownStarted || approvedExtras.get(config.id) !== approval) return
-      providers[config.id] = { data: providers[config.id]?.data || null, dataAt: providers[config.id]?.dataAt || null, error: error.message }
+      if (shutdownStarted || approvedExtras.get(id) !== approval) return
+      providers[id] = { data: providers[id]?.data || null, dataAt: providers[id]?.dataAt || null, error: error.message }
       publish()
     } finally {
-      if (extraRefreshes.get(config.id) === job) extraRefreshes.delete(config.id)
+      if (extraRefreshes.get(id) === job) extraRefreshes.delete(id)
     }
   })().catch(() => {})
+  return job.promise
+}
+
+function appendHistory(records) {
+  const lines = records.map(record => JSON.stringify(record)).join('\n') + '\n'
+  historySaving = historySaving.catch(() => {}).then(() => fs.appendFile(historyFile, lines, { mode: 0o600, flush: true }))
+    .then(() => { historyError = false }).catch(() => { historyError = true })
+  return historySaving
 }
 
 async function refresh(context) {
   if (refreshing) return
   refreshing = true
-  const glmRevision = glmKeyRevision
   const sampleIntervalMs = intervalMinutes * 60000
   publish()
   try {
@@ -308,12 +328,12 @@ async function refresh(context) {
       fetchedAt = Date.now()
     } else {
       if (!smoke || context?.reloadExtra) await reloadExtraProviders()
+      refreshExtra(glmConfig, context?.glmRequest)
       for (const config of extraProviders) refreshExtra(config, context?.extraRequest)
-      const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory })
+      const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory, skipGlm: true })
       const now = Date.now()
       const records = []
-      for (const name of PROVIDER_IDS) {
-        if (name === 'glm' && glmRevision !== glmKeyRevision) continue
+      for (const name of ['codex']) {
         const previous = providers[name]
         if (result[name].error) {
           // 查询失败沿用上次成功数据，只在备注里说明，不冒充新数据。
@@ -338,11 +358,7 @@ async function refresh(context) {
         samples = limitSamples(samples)
         const persistent = records.filter(record => record.provider !== 'codex' || record.historyScope)
         if (persistent.length) {
-          const lines = persistent.map((record) => JSON.stringify(record)).join('\n') + '\n'
-          historySaving = fs.appendFile(historyFile, lines, { mode: 0o600, flush: true })
-            .then(() => { historyError = false })
-            .catch(() => { historyError = true })
-          await historySaving
+          await appendHistory(persistent)
         }
       }
     }
@@ -417,8 +433,12 @@ async function loadExtraProviders() {
     const parsed = JSON.parse(bytes.toString('utf8'))
     const list = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.providers) ? parsed.providers : null
     if (!list || list.length > 20) throw new Error('配置列表无效')
-    const next = list.map(validateConfig)
-    if (new Set(next.map(item => item.id)).size !== next.length) throw new Error('供应商 ID 重复')
+    const validated = list.map(validateConfig)
+    if (new Set(validated.map(item => item.id)).size !== validated.length) throw new Error('供应商 ID 重复')
+    const duplicates = validated.filter(isUnmodifiedGlmExample)
+    duplicateGlmExample = duplicates.length > 0
+    const next = validated.filter(config => !isUnmodifiedGlmExample(config))
+    if (duplicates.length) preferences = migrateGlmExamplePreferences(preferences)
     const previous = new Map(extraProviders.map(item => [item.id, item]))
     const result = next.map(config => {
       const old = previous.get(config.id)
@@ -443,51 +463,65 @@ async function loadExtraProviders() {
 }
 
 async function confirmExtraProvider(config, testHooks = {}) {
+  const id = providerId(config)
   const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
-  if (shutdownStarted || extraConfigError || config.visible === false || !extraProviders.includes(config)) return
-  revokeExtra(config.id)
-  const revision = extraRevisions.get(config.id)
-  let credential = process.env[config.auth.env]
-  let source = `环境变量 ${config.auth.env}`
-  if (!credential) {
-    try {
-      credential = await createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${config.id}.enc`), safeStorage).read()
-      source = '本机加密保存的 API Key'
-    } catch {
-      if (extraRevisions.get(config.id) === revision)
-        await messageBox({ type: 'error', message: '无法读取本机保存的 API Key', detail: `请重新配置 API Key，或设置环境变量 ${config.auth.env}。` })
-      return
+  if (shutdownStarted || (extraConfigError && id !== 'glm') || config.visible === false || !knownConfig(config)) return
+  revokeExtra(id)
+  const revision = extraRevisions.get(id)
+  let credential
+  let source
+  try {
+    if (id === 'glm') {
+      const result = await loadGlmCredential({ env: process.env, readStored: glmKeyStore.read,
+        readExtra: () => createGlmKeyStore(path.join(app.getPath('userData'), 'extra-key-glm-json.enc'), safeStorage).read(),
+        readFile: file => fs.readFile(file, 'utf8'), projectDir: path.resolve(__dirname, '..') })
+      credential = result.key; source = result.source
+    } else {
+      credential = process.env[config.auth.env]
+      source = `环境变量 ${config.auth.env}`
+      if (!credential) {
+        credential = await createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${config.id}.enc`), safeStorage).read()
+        source = '本机加密保存的 API Key'
+      }
     }
+  } catch {
+    if (extraRevisions.get(id) === revision) await messageBox({ type: 'error', message: '无法读取本机保存的 API Key', detail: `请重新配置 API Key，或设置环境变量 ${config.auth.env}。` })
+    return
   }
-  if (shutdownStarted || extraRevisions.get(config.id) !== revision || !extraProviders.includes(config)) return
+  if (shutdownStarted || extraRevisions.get(id) !== revision || !knownConfig(config)) return
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
     await messageBox({ type: 'error', message: '未找到有效的 API Key', detail: `请在右键菜单的额外供应商中配置 API Key，或在启动应用前设置环境变量 ${config.auth.env}。` })
     return
   }
   const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
   const approval = { config, credential, controller: new AbortController() }
-  pendingExtras.set(config.id, approval)
+  const sampleIntervalMs = intervalMinutes * 60000
+  pendingExtras.set(id, approval)
   try {
     const data = await connectExtra(config, credential, async ({ domain, header, addresses }) => {
       approval.addresses = addresses
       const answer = await messageBox({
         type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
-        message: `允许 ${config.name} 查询额度？`,
+        message: `允许 ${id === 'glm' ? 'GLM Coding Plan' : config.name} 查询额度？`,
         detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
       })
-      return answer.response === 1 && pendingExtras.get(config.id) === approval && extraProviders.includes(config)
+      return answer.response === 1 && pendingExtras.get(id) === approval && knownConfig(config)
     }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
-    if (pendingExtras.get(config.id) !== approval) return
-    if (!data) { revokeExtra(config.id); return }
-    pendingExtras.delete(config.id)
-    approvedExtras.set(config.id, approval)
-    providers[config.id] = { data, dataAt: Date.now(), error: null }
+    if (pendingExtras.get(id) !== approval) return
+    if (!data) { revokeExtra(id); return }
+    pendingExtras.delete(id)
+    approvedExtras.set(id, approval)
+    const displayData = id === 'glm' ? adaptGlm(data) : data
+    const dataAt = Date.now()
+    providers[id] = { data: displayData, dataAt, error: null }
+    if (id !== 'glm' && (config.display?.balance || config.display?.rate)) extraHistory.add(id, displayData.windows, dataAt, sampleIntervalMs)
+    if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data: displayData }])
     publish()
     await messageBox({ type: 'info', message: '连接和映射测试成功' })
   } catch (error) {
-    if (pendingExtras.get(config.id) !== approval) return
-    revokeExtra(config.id)
-    providers[config.id] = { data: null, error: error.message }
+    if (pendingExtras.get(id) !== approval) return
+    revokeExtra(id)
+    providers[id] = { data: null, error: error.message }
     publish()
     await messageBox({ type: 'error', message: '连接或映射测试失败', detail: error.message })
   }
@@ -506,11 +540,10 @@ function menu() {
   return Menu.buildFromTemplate([
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
-    ...(!demo ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...extraProviders.map(config => ({ label: config.name, submenu: [
+    ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       { label: '配置 API', click: () => void openGlmKeyDialog(config) },
       { label: '授权并测试连接', enabled: config.visible !== false, click: () => void confirmExtraProvider(config) }
     ] }))] }] : []),
-    ...(!demo || smoke ? [{ label: '配置 GLM API Key', click: () => openGlmKeyDialog() }] : []),
     {
       label: '刷新间隔',
       submenu: INTERVAL_CHOICES.map((minutes) => ({
@@ -548,12 +581,6 @@ function menu() {
         checked: preferences.cardOpacity === id,
         click: () => setPreferences({ cardOpacity: id })
       }))
-    },
-    {
-      label: '显示 MCP 余额',
-      type: 'checkbox',
-      checked: preferences.showMcp,
-      click: () => setPreferences({ showMcp: !preferences.showMcp })
     },
     ] },
     { type: 'separator' },
@@ -867,13 +894,18 @@ async function runSmoke() {
   assert.deepEqual(initialConfig.providers, [])
   assert.equal(initialConfig.examples.glm.id, 'glm-json')
   assert.deepEqual(extraProviders, [], 'example must remain inactive')
-  providers.glm = { data: null, error: '请在右键菜单配置 API Key' }
+  const duplicateFile = JSON.stringify({ providers: [glmConfig] })
+  await fs.writeFile(extraConfigFile, duplicateFile)
+  await reloadExtraProviders()
+  assert.deepEqual(extraProviders, [], 'shipped GLM JSON does not create a duplicate card')
+  assert.equal(await fs.readFile(extraConfigFile, 'utf8'), duplicateFile, 'deduplication does not rewrite the configuration')
+  await fs.writeFile(extraConfigFile, JSON.stringify(initialConfig))
+  await reloadExtraProviders()
   const items = menu().items
-  assert.equal(items.some((item) => item.label.startsWith('GLM：')), false)
-  const keyMenu = items.filter((item) => item.label === '配置 GLM API Key')
-  assert.equal(keyMenu.length, 1)
-  assert.equal(keyMenu[0].enabled, true)
-  await keyMenu[0].click()
+  assert.equal(items.some(item => item.label === '配置 GLM API Key'), false)
+  const glmMenu = items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === 'GLM Coding Plan')
+  assert.ok(glmMenu.submenu.items.some(item => item.label === '配置 API'))
+  await openGlmKeyDialog(glmConfig)
   assert.ok(keyDialog, 'GLM settings dialog loads')
   assert.equal(await keyDialog.webContents.executeJavaScript('document.querySelector("#key").value'), '')
   const invalidKey = await keyDialog.webContents.executeJavaScript('window.glmKeyDialog.save("not valid")')
@@ -911,7 +943,7 @@ async function runSmoke() {
     assert.equal(await glmKeyStore.read(), fixtureKey)
     const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'glm-key.enc'))
     assert.equal(encrypted.includes(fixtureKey), false)
-    await openGlmKeyDialog()
+    await openGlmKeyDialog(glmConfig)
     assert.equal(await keyDialog.webContents.executeJavaScript('document.querySelector("#key").value'), '')
     await submitAndClose('')
     assert.equal(await glmKeyStore.read(), '')
@@ -978,13 +1010,28 @@ async function runSmoke() {
     projectDir: path.resolve(__dirname, '..'),
     sleep: async () => {},
     timeoutMs: 1000,
-    attempts: 1
+    attempts: 1,
+    glmRequest: async () => glmSample
   }
+  let glmRequests = 0
+  await refreshExtra(glmConfig, async () => { glmRequests++; return glmSample })
+  assert.equal(glmRequests, 0, 'GLM is not queried before authorization')
+  process.env.GLM_API_KEY = fixtureKey
+  const glmHooks = { messageBox: async () => ({ response: 0 }), transport: async () => { glmRequests++; return glmSample } }
+  await confirmExtraProvider(glmConfig, glmHooks)
+  assert.equal(glmRequests, 0, 'GLM cancellation never sends an API key')
+  assert.equal(providers.glm.needsAuthorization, true)
+  await confirmExtraProvider(glmConfig, { ...glmHooks, messageBox: async () => ({ response: 1 }) })
+  assert.equal(glmRequests, 1, 'GLM sends only after confirmation')
+  assert.equal(providers.glm.data.tokenWindow.usedPercent, 47)
+  assert.equal(JSON.stringify(state()).includes(fixtureKey), false)
+  delete process.env.GLM_API_KEY
+  const refreshWithGlm = async context => { await refresh(context); await extraRefreshes.get('glm')?.promise; await historySaving }
   const failures = []
   const expect = (label, actual, wanted) => {
     if (actual !== wanted) failures.push(`${label}: expected ${wanted}, got ${actual}`)
   }
-  await refresh(stubContext)
+  await refreshWithGlm(stubContext)
   const probe = await probeWhen('p => p.glm.used !== null && p.codex.used !== null')
   expect('demo flag', probe.demo, true)
   expect('locked flag', probe.locked, false)
@@ -1268,23 +1315,24 @@ async function runSmoke() {
   // 失败路径：全部失败时保留旧数据并标注错误。
   const failingContext = {
     ...stubContext,
+    glmRequest: async () => { throw new Error('网络请求失败') },
     fetch: async () => {
       throw new Error('fetch failed')
     }
   }
   const before = await fs.readFile(historyFile, 'utf8')
-  await refresh(stubContext)
+  await refreshWithGlm(stubContext)
   const after = await fs.readFile(historyFile, 'utf8')
   assert.ok(after.startsWith(before), 'refresh appends to existing history')
   const added = after.slice(before.length).trim().split('\n').map((line) => JSON.parse(line))
-  assert.deepEqual(added.map((record) => record.provider), process.platform === 'linux' ? ['glm'] : PROVIDER_IDS)
+  assert.deepEqual(added.map((record) => record.provider).sort(), process.platform === 'linux' ? ['glm'] : [...PROVIDER_IDS].sort())
   for (const record of added) {
     const provider = providers[record.provider]
     assert.equal(record.timestampMs, provider.dataAt)
     assert.ok(Number.isSafeInteger(record.timestampMs))
     assert.deepEqual(record.data, provider.data)
   }
-  await refresh(failingContext)
+  await refreshWithGlm(failingContext)
   assert.equal(await fs.readFile(historyFile, 'utf8'), after, 'stale values do not create history')
   const staleProbe = await probeWhen(
     'p => p.glm.error !== null && p.codex.error !== null'
@@ -1310,24 +1358,24 @@ async function runSmoke() {
     await fs.appendFile(historyFile, JSON.stringify(legacyRecord) + '\n')
   }
   fixtureMember = 'fictional-member-b'
-  await refresh(failingContext)
+  await refreshWithGlm(failingContext)
   assert.equal(providers.codex.data, null)
   assert.equal(samples.length, 0)
   if (process.platform !== 'linux') assert.notEqual(activeHistoryScope, scopeA)
   const scopeB = activeHistoryScope
   codexSample.rate_limit.primary_window.used_percent = 81
-  await refresh(stubContext)
+  await refreshWithGlm(stubContext)
   assert.equal(activeHistoryScope, scopeB)
   assert.deepEqual(samples.map(sample => sample.x), [19])
   codexSample.rate_limit.primary_window.used_percent = 28
   fixtureMember = 'fictional-member-a'
-  await refresh(failingContext)
+  await refreshWithGlm(failingContext)
   assert.equal(activeHistoryScope, scopeA)
   if (process.platform === 'linux') assert.equal(samples.length, 0)
   else assert.ok(samples.length >= 2, 'switching back restores only the matching history')
   const sameMemberCount = samples.length
   fixtureRevision++
-  await refresh(failingContext)
+  await refreshWithGlm(failingContext)
   assert.equal(activeHistoryScope, scopeA, 'token rotation preserves member history')
   assert.equal(samples.length, sameMemberCount, 'workspace-only legacy scope remains isolated')
   setPreferences({ rateChart: 'low', predictRate: true })
@@ -1358,26 +1406,26 @@ async function runSmoke() {
       : stubContext.readFile(file)
   }
   const failingSwitchedContext = { ...switchedContext, fetch: failingContext.fetch }
-  await refresh(switchedContext)
+  await refreshWithGlm(switchedContext)
   assert.equal(historyIdentityError, false)
   assert.equal(activeCodexAccount, JSON.stringify([switchedAccount, fixtureMember]))
   if (process.platform !== 'linux') assert.notEqual(activeHistoryScope, scopeA)
   assert.deepEqual(samples.map(sample => sample.x), [72], 'new workspace starts with its own sample')
-  await refresh(failingSwitchedContext)
+  await refreshWithGlm(failingSwitchedContext)
   assert.equal(providers.codex.data.windows[0].usedPercent, 28, 'same switched workspace retains stale snapshot')
   assert.equal(samples.length, 1)
-  await refresh(failingContext)
+  await refreshWithGlm(failingContext)
   assert.equal(activeHistoryScope, scopeA)
   assert.equal(providers.codex.data, null, 'other workspace snapshot is not reused')
   if (process.platform === 'linux') assert.equal(samples.length, 0)
   else assert.ok(samples.length >= 2, 'original workspace history is restored')
-  await refresh(failingSwitchedContext)
+  await refreshWithGlm(failingSwitchedContext)
   assert.equal(providers.codex.data, null, 'original workspace snapshot is not reused')
   if (process.platform === 'linux') assert.equal(samples.length, 0)
   else assert.deepEqual(samples.map(sample => sample.x), [72], 'switched workspace history is restored')
   fixtureMember = null
   const beforeMissingIdentity = await fs.readFile(historyFile, 'utf8')
-  await refresh(stubContext)
+  await refreshWithGlm(stubContext)
   assert.equal(historyIdentityError, true)
   assert.equal(activeHistoryScope, null)
   assert.equal(samples.length, 0, 'unknown identity cannot retain history')
@@ -1385,20 +1433,20 @@ async function runSmoke() {
   const identityRecords = (await fs.readFile(historyFile, 'utf8'))
     .slice(beforeMissingIdentity.length).trim().split('\n').map(line => JSON.parse(line))
   assert.deepEqual(identityRecords.map(record => record.provider), ['glm'])
-  await refresh(failingContext)
+  await refreshWithGlm(failingContext)
   assert.equal(providers.codex.data, null, 'unknown identity cannot reuse a stale snapshot')
   const originalScope = historyScopeStore.forAccount
   historyScopeStore.forAccount = async () => { throw new Error('synthetic encryption failure') }
   fixtureMember = 'fictional-member-c'
   const beforeUnavailable = await fs.readFile(historyFile, 'utf8')
-  await refresh(stubContext)
+  await refreshWithGlm(stubContext)
   assert.equal(historyScopeError, true)
   assert.ok(samples.length, 'samples remain available in memory')
   const unavailableRecords = (await fs.readFile(historyFile, 'utf8'))
     .slice(beforeUnavailable.length).trim().split('\n').map(line => JSON.parse(line))
   assert.deepEqual(unavailableRecords.map(record => record.provider), ['glm'])
   historyScopeStore.forAccount = originalScope
-  await refresh(stubContext)
+  await refreshWithGlm(stubContext)
   if (process.platform === 'linux') {
     assert.equal(historyScopeError, true)
     assert.equal(activeHistoryScope, null)
@@ -1407,7 +1455,7 @@ async function runSmoke() {
     assert.ok(activeHistoryScope, 'history storage can recover on a later refresh')
   }
   const missingAuth = { ...failingContext, readFile: async () => { throw new Error('missing') } }
-  await refresh(missingAuth)
+  await refreshWithGlm(missingAuth)
   assert.equal(activeCodexAccount, null)
   assert.equal(samples.length, 0)
   assert.equal(providers.codex.data, null)
@@ -1501,6 +1549,11 @@ async function runSmoke() {
   }
   providers.fixture.data.planType = 'sample-plan'
   providers.fixture.data.details = [{ label: '虚构配额', current: 2, total: 10, remaining: 8 }]
+  extraFixture.display = { daily: true, balance: true, rate: true }
+  const extraChartTime = Date.now()
+  Object.assign(providers.fixture.data.windows[1], { periodMs: 7 * 86400000, resetAt: extraChartTime + 86400000 })
+  extraHistory.add('fixture', providers.fixture.data.windows, extraChartTime, 300000)
+  setPreferences({ balanceChart: 'low', rateChart: 'low' })
   publish()
   await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
     const start = Date.now()
@@ -1519,6 +1572,10 @@ async function runSmoke() {
   assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window').length`), 2)
   assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .plan-chip').textContent`), 'sample-plan')
   assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .quota-line').textContent`), '虚构配额2/10（剩 8）')
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window-daily').length`), 1)
+  assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .history-chart').length`), 2)
+  setPreferences({ balanceChart: 'off', rateChart: 'off' })
+  delete extraFixture.display
   delete extraFixture.website
   publish()
   await win.webContents.executeJavaScript(`new Promise(resolve => setTimeout(resolve, 50))`)
@@ -1543,11 +1600,11 @@ async function runSmoke() {
     assert.equal(providers.codex.data.windows[0].usedPercent, 28)
     assert.ok((await fs.readFile(historyFile, 'utf8')).length > before, 'built-in history is written while the extra request is pending')
     assert.equal(extraCalls, 1)
-    await refresh({ ...stubContext, extraRequest })
+    await refreshWithGlm({ ...stubContext, extraRequest })
     assert.equal(extraCalls, 1, 'do not overlap requests for the same approval')
     revokeExtra('fixture')
     approvedExtras.set('fixture', { config: extraFixture, credential: fixtureKey, controller: new AbortController() })
-    await refresh({ ...stubContext, extraRequest })
+    await refreshWithGlm({ ...stubContext, extraRequest })
     assert.equal(extraCalls, 2, 'a new approval can start without waiting for the old request')
     deferred[1]({ day: 31, week: 22 })
     await new Promise(resolve => setImmediate(resolve))
@@ -1669,7 +1726,7 @@ async function runSmoke() {
     await reloadExtraProviders()
     assert.equal(approvedExtras.get(loaded.id), approval, 'unchanged file keeps authorization')
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, name: '文件修改后的来源' }, { ...extraFixture, id: 'new-fixture', name: '新增来源' }], examples: {} }))
-    await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { throw new Error('unexpected extra request') } })
+    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { throw new Error('unexpected extra request') } })
     assert.equal(approval.controller.signal.aborted, true, 'editing revokes prior authorization')
     assert.equal(extraProviders.length, 2)
     assert.equal(extraProviders[0].name, '文件修改后的来源')
@@ -1678,7 +1735,7 @@ async function runSmoke() {
     approvedExtras.set('fixture', visibleApproval)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     let hiddenRequests = 0
-    await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
+    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
     assert.equal(visibleApproval.controller.signal.aborted, true)
     assert.deepEqual(state().preferences.visible, ['glm'], 'a built-in card is temporarily visible')
     await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'glm'`)
@@ -1692,7 +1749,7 @@ async function runSmoke() {
     refreshExtra(extraProviders[0], async () => { hiddenRequests++; return {} })
     assert.equal(hiddenRequests, 0)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: true }] }))
-    await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
+    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
     assert.deepEqual(state().preferences.visible, ['fixture'], 'unhide restores the saved choice')
     await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'fixture'`)
     assert.deepEqual(preferences.visible, ['fixture'])
@@ -1710,7 +1767,7 @@ async function runSmoke() {
     const pending = { config: extraProviders[0], credential: fixtureKey, controller: new AbortController() }
     pendingExtras.set(extraProviders[0].id, pending)
     await fs.writeFile(extraConfigFile, '{ invalid')
-    await refresh({ ...stubContext, reloadExtra: true, extraRequest: async () => { throw new Error('unexpected extra request') } })
+    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { throw new Error('unexpected extra request') } })
     assert.equal(pending.controller.signal.aborted, true, 'invalid file revokes pending authorization')
     assert.ok(extraConfigError)
     assert.equal(await fs.readFile(extraConfigFile, 'utf8'), '{ invalid', 'invalid edits are preserved')
@@ -1741,7 +1798,7 @@ async function start() {
   }
   alwaysOnTop = saved?.alwaysOnTop !== false
   locked = saved?.locked === true
-  preferences = normalizePreferences(saved?.preferences, extraIds())
+  preferences = normalizePreferences(duplicateGlmExample && saved?.preferences ? migrateGlmExamplePreferences(saved.preferences) : saved?.preferences, extraIds())
   intervalMinutes = INTERVAL_CHOICES.includes(saved?.intervalMinutes)
     ? saved.intervalMinutes
     : DEFAULT_INTERVAL
@@ -1826,11 +1883,11 @@ async function start() {
     if (fromWindow(event)) setPreferences(update)
   })
   ipcMain.on('quota:glm-key', (event) => {
-    if (fromWindow(event) && !demo) void openGlmKeyDialog()
+    if (fromWindow(event) && !demo) void openGlmKeyDialog(glmConfig)
   })
   ipcMain.on('quota:extra-website', (event, id) => {
     if (!fromWindow(event) || typeof id !== 'string') return
-    const config = extraProviders.find(item => item.id === id)
+    const config = id === 'glm' ? glmConfig : extraProviders.find(item => item.id === id)
     if (config?.website) void shell.openExternal(config.website)
   })
   ipcMain.handle('glm-key:save', async (event, value) => {
@@ -1842,20 +1899,15 @@ async function start() {
     keySaving = true
     try {
       const extraConfig = keyDialogProvider
-      if (extraConfig && !extraProviders.includes(extraConfig)) throw new Error('供应商配置已变更，请重新打开 API 配置窗口')
-      if (extraConfig) revokeExtra(extraConfig.id)
-      const store = extraConfig ? createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${extraConfig.id}.enc`), safeStorage) : glmKeyStore
+      if (extraConfig && !knownConfig(extraConfig)) throw new Error('供应商配置已变更，请重新打开 API 配置窗口')
+      if (extraConfig) revokeExtra(providerId(extraConfig))
+      const store = extraConfig && extraConfig !== glmConfig ? createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${extraConfig.id}.enc`), safeStorage) : glmKeyStore
       await store.write(key)
       if (extraConfig) {
-        revokeExtra(extraConfig.id)
+        revokeExtra(providerId(extraConfig))
         keyDialogAutoConnect = key ? extraConfig : null
-        providers[extraConfig.id] = { data: null, error: null, needsAuthorization: true }
+        providers[providerId(extraConfig)] = { data: null, error: null, needsAuthorization: true }
         publish()
-      } else if (!demo) {
-        glmKeyRevision++
-        providers.glm = null
-        publish()
-        refreshNow()
       }
       return { ok: true }
     } catch (error) {

@@ -17,4 +17,7 @@ test('桌面构建包含历史账号隔离模块', async t => {
   assert.equal(typeof require(staged).createHistoryScopeStore, 'function')
   const bounded = path.join(dir, 'app', 'desktop', 'bounded-key-file.cjs')
   assert.equal(typeof require(bounded).readEncryptedKeyFile, 'function')
+  const glm = path.join(dir, 'app', 'desktop', 'glm-provider.cjs')
+  assert.equal(typeof require(glm).glmData, 'function')
+  assert.equal(typeof require(path.join(dir, 'app', 'desktop', 'extra-history.cjs')).createExtraHistory, 'function')
 })
