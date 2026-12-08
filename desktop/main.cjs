@@ -10,6 +10,7 @@ const { fetchQuota } = require('../src/quota.cjs')
 const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra } = require('../src/extra-providers.cjs')
 const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
+const { createExtraKeyStore } = require('./extra-key-store.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
@@ -44,6 +45,7 @@ const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json')
 const displayStore = createExtraDisplayStore(path.join(app.getPath('userData'), 'extra-provider-views.json'))
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
+const extraKeyStore = createExtraKeyStore(app.getPath('userData'), safeStorage)
 const historyScopeStore = createHistoryScopeStore(path.join(app.getPath('userData'), 'history-scope.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
 const iconDir = path.join(__dirname, '..', 'assets')
@@ -77,6 +79,7 @@ const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
 let extraReloadTail = Promise.resolve()
+let extraConfigTransition = false
 let extraConfigError = null
 let duplicateGlmExample = false
 const extraIds = () => extraProviders.map(config => config.id)
@@ -420,6 +423,7 @@ function reloadExtraProviders() {
 }
 
 async function loadExtraProviders() {
+  extraConfigTransition = true
   try {
     const example = require('./extra-example.cjs')
     try {
@@ -443,6 +447,7 @@ async function loadExtraProviders() {
     const duplicates = validated.filter(isUnmodifiedGlmExample)
     duplicateGlmExample = duplicates.length > 0
     const next = validated.filter(config => !isUnmodifiedGlmExample(config))
+    await extraKeyStore.invalidateAbsent(next.map(config => config.id))
     if (duplicates.length) preferences = migrateGlmExamplePreferences(preferences)
     const previous = new Map(extraProviders.map(item => [item.id, item]))
     const result = next.map(config => {
@@ -464,13 +469,13 @@ async function loadExtraProviders() {
     for (const id of extraIds()) revokeExtra(id)
     extraConfigError = error instanceof SyntaxError ? 'JSON 格式无效' : '读取或校验失败，请检查配置文件'
     publish()
-  }
+  } finally { extraConfigTransition = false }
 }
 
 async function confirmExtraProvider(config, testHooks = {}) {
   const id = providerId(config)
   const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
-  if (shutdownStarted || (extraConfigError && id !== 'glm') || config.visible === false || !knownConfig(config)) return
+  if (shutdownStarted || ((extraConfigError || extraConfigTransition) && id !== 'glm') || config.visible === false || !knownConfig(config)) return
   revokeExtra(id)
   const revision = extraRevisions.get(id)
   let credential
@@ -484,7 +489,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
       credential = process.env[config.auth.env]
       source = `环境变量 ${config.auth.env}`
       if (!credential) {
-        credential = await createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${config.id}.enc`), safeStorage).read()
+        credential = await extraKeyStore.read(config)
         source = '本机加密保存的 API Key'
       }
     }
@@ -492,7 +497,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
     if (extraRevisions.get(id) === revision) await messageBox({ type: 'error', message: '无法读取本机保存的 API Key', detail: `请重新配置 API Key，或设置环境变量 ${config.auth.env}。` })
     return
   }
-  if (shutdownStarted || extraRevisions.get(id) !== revision || !knownConfig(config)) return
+  if (shutdownStarted || (extraConfigTransition && id !== 'glm') || extraRevisions.get(id) !== revision || !knownConfig(config)) return
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
     await messageBox({ type: 'error', message: '未找到有效的 API Key', detail: `请在右键菜单的额外供应商中配置 API Key，或在启动应用前设置环境变量 ${config.auth.env}。` })
     return
@@ -1558,8 +1563,23 @@ async function runSmoke() {
     await autoConnected
     assert.equal(autoRequests, 1, 'saving prompts and tests only after confirmation')
     smokeAutoConnectHooks = null
-    const encrypted = await fs.readFile(path.join(app.getPath('userData'), 'extra-key-fixture.enc'))
+    const binding = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'extra-key-binding-fixture.json'), 'utf8'))
+    const encrypted = await fs.readFile(path.join(app.getPath('userData'), `extra-key-v2-fixture-${binding.token}.enc`))
     assert.equal(encrypted.includes(fixtureKey), false, 'extra credential is encrypted separately')
+    let unexpectedRequests = 0
+    let unexpectedConsent = 0
+    const changedSource = { ...extraFixture, request: { ...extraFixture.request, url: 'https://other.example/usage' } }
+    const originalProviders = extraProviders
+    extraProviders = [changedSource]
+    await confirmExtraProvider(changedSource, { messageBox: async options => { if (options.type === 'warning') unexpectedConsent++; return { response: 1 } }, transport: async () => { unexpectedRequests++; return {} } })
+    assert.equal(unexpectedConsent, 0, 'changed endpoint cannot use the saved key')
+    assert.equal(unexpectedRequests, 0)
+    extraProviders = originalProviders
+    await extraKeyStore.invalidateAbsent([])
+    await confirmExtraProvider(extraFixture, { messageBox: async options => { if (options.type === 'warning') unexpectedConsent++; return { response: 1 } }, transport: async () => { unexpectedRequests++; return {} } })
+    assert.equal(unexpectedConsent, 0, 'removed and reused ID cannot use the saved key')
+    assert.equal(unexpectedRequests, 0)
+    await extraKeyStore.write(extraFixture, fixtureKey)
     let requests = 0
     const transport = async (_config, credential) => {
       requests++
@@ -1713,6 +1733,7 @@ async function runSmoke() {
 
     const replacement = extraProviders.find(item => item.id === 'fixture')
     assert.notEqual(replacement, extraFixture)
+    await extraKeyStore.write(replacement, fixtureKey)
     resolveDns = null
     const connection = confirmExtraProvider(replacement, {
       messageBox: async () => ({ response: 1 }),
@@ -1772,7 +1793,7 @@ async function runSmoke() {
     let requestsAfterRevoke = 0
     const savedOpen = fs.open
     fs.open = async (file, ...args) => {
-      if (file === path.join(app.getPath('userData'), 'extra-key-fixture.enc'))
+      if (typeof file === 'string' && file.includes('extra-key-v2-fixture-'))
         await new Promise(resolve => { finishOpen = resolve })
       return await savedOpen(file, ...args)
     }
@@ -1983,10 +2004,10 @@ async function start() {
     keySaving = true
     try {
       const extraConfig = keyDialogProvider
-      if (extraConfig && !knownConfig(extraConfig)) throw new Error('供应商配置已变更，请重新打开 API 配置窗口')
+      if (extraConfig && (!knownConfig(extraConfig) || (extraConfig !== glmConfig && (extraConfigTransition || extraConfigError)))) throw new Error('供应商配置正在更新或已变更，请重新打开 API 配置窗口')
       if (extraConfig) revokeExtra(providerId(extraConfig))
-      const store = extraConfig && extraConfig !== glmConfig ? createGlmKeyStore(path.join(app.getPath('userData'), `extra-key-${extraConfig.id}.enc`), safeStorage) : glmKeyStore
-      await store.write(key)
+      if (extraConfig && extraConfig !== glmConfig) await extraKeyStore.write(extraConfig, key)
+      else await glmKeyStore.write(key)
       if (extraConfig) {
         revokeExtra(providerId(extraConfig))
         keyDialogAutoConnect = key ? extraConfig : null
