@@ -20,7 +20,7 @@ test('跨重启阻止目标变更与 DNS 重绑定，配置 API 后仅接受选�
   await assert.rejects(restarted.check('example', original, ['10.1.2.3'], valid), /解析地址已变化/)
   const changed = config(); changed.request.url = 'https://other.example/usage'
   await assert.rejects(restarted.check('example', changed, ['8.8.8.8'], valid), /请求目标或认证方式已变化/)
-  await restarted.reset('example', changed)
+  await restarted.rebind('example', changed, ['8.8.4.4'])
   await assert.rejects(restarted.check('example', original, ['8.8.8.8'], valid), /请求目标或认证方式已变化/)
   assert.equal(await restarted.check('example', changed, ['8.8.4.4'], valid), true)
 })

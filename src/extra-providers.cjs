@@ -225,7 +225,7 @@ async function resolveAddresses(config, options = {}) {
   if (Array.isArray(addresses) && addresses.every(address => typeof address === 'string') && Array.isArray(options.approvedAddresses)) {
     const observed = [...new Set(addresses)].sort()
     if (observed.length !== options.approvedAddresses.length || observed.some((address, i) => address !== options.approvedAddresses[i])) {
-      throw Object.assign(new Error('域名解析地址已变化，请检查后重新配置 API'), { code: 'EXTRA_DNS_CHANGED' })
+      throw Object.assign(new Error('域名解析地址已变化，请检查后选择测试连接'), { code: 'EXTRA_DNS_CHANGED' })
     }
   }
   const allowPrivate = config.request.allowPrivate !== false && (config.request.allowPrivate === true || options.allowPrivateForApproval === true)

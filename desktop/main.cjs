@@ -89,6 +89,7 @@ const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const automaticExtraRefreshes = new Map()
 const automaticCredentialIdentities = new Map()
+const manualExtraTests = new Set()
 const extraRevisions = new Map()
 const extraSecurityRevisions = new Map()
 const approvalRevocations = new Map()
@@ -348,7 +349,7 @@ function scheduleNextRefresh() {
 function refreshExtraAutomatically(config, transport = requestJson, readCredential = currentCredential, resolve = resolveAddresses) {
   const id = providerId(config)
   const savingThisKey = () => keySaving && keyDialogProvider && providerId(keyDialogProvider) === id
-  if (shutdownStarted || savingThisKey() || config.visible === false || !knownConfig(config) ||
+  if (shutdownStarted || savingThisKey() || manualExtraTests.has(id) || config.visible === false || !knownConfig(config) ||
       (id !== 'glm' && (extraConfigError || extraConfigTransition || blockedExtraIds.has(id)))) return
   const previous = automaticExtraRefreshes.get(id)
   if (previous?.config === config) return previous.promise
@@ -381,12 +382,12 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
         extraHistory.clear(id)
       }
       automaticCredentialIdentities.set(id, identity)
-      const addresses = await resolve(config, { signal: job.controller.signal })
+      const addresses = await resolve(config, { signal: job.controller.signal, allowPrivateForApproval: id !== 'glm' })
       if (!current()) return
       const legacy = process.platform === 'linux' ? null : () => approvalStore.read(id)
       if (!(await networkGuard.check(id, config, addresses, current, legacy)) || !current()) return
       const mapped = mapResponse(config, await transport(config, credential, {
-        signal: job.controller.signal, approvedAddresses: addresses
+        signal: job.controller.signal, approvedAddresses: addresses, allowPreviouslyApprovedPrivate: id !== 'glm'
       }))
       if (!current()) return
       const data = id === 'glm' ? adaptGlm(mapped) : mapped
@@ -410,6 +411,42 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
     }
   })()
   return job.promise
+}
+
+// The user explicitly starts a test to accept the currently configured target
+// and DNS again, including on platforms without encrypted key storage.
+function testExtraConnection(config) {
+  const id = providerId(config)
+  if (shutdownStarted || manualExtraTests.has(id)) return
+  manualExtraTests.add(id)
+  return (async () => {
+    let candidate = config
+    let resolving = false
+    try {
+      if (id !== 'glm') {
+        await reloadExtraProviders()
+        candidate = extraProviders.find(item => item.id === id)
+      }
+      if (shutdownStarted || !candidate || !knownConfig(candidate) || candidate.visible === false ||
+          keySaving || (id !== 'glm' && (extraConfigError || extraConfigTransition || blockedExtraIds.has(id)))) return
+      revokeExtra(id, { persist: false })
+      const revision = extraRevisions.get(id)
+      const current = () => !shutdownStarted && !keySaving && manualExtraTests.has(id) &&
+        extraRevisions.get(id) === revision && knownConfig(candidate) &&
+        (id === 'glm' || (!extraConfigError && !extraConfigTransition && !blockedExtraIds.has(id)))
+      resolving = true
+      const addresses = await resolveAddresses(candidate, { allowPrivateForApproval: id !== 'glm' })
+      resolving = false
+      if (!current() || !(await networkGuard.rebind(id, candidate, addresses, current)) || !current()) return
+      manualExtraTests.delete(id)
+      return refreshExtraAutomatically(candidate)
+    } catch (error) {
+      if (!shutdownStarted && candidate && knownConfig(candidate)) {
+        providers[id] = { data: null, error: resolving ? error.message : '无法保存网络绑定，请检查用户数据目录权限' }
+        publish()
+      }
+    } finally { manualExtraTests.delete(id) }
+  })()
 }
 
 // Extra providers never hold up built-in results or the next scheduled refresh.
@@ -843,7 +880,7 @@ function menu() {
     ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       ...(config !== glmConfig && blockedExtraIds.has(config.id) ? [{ label: '密钥绑定无法读取，配置未生效，请检查用户目录后刷新', enabled: false }] : []),
       { label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
-      { label: '测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void refreshExtraAutomatically(config) },
+      { label: '测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void testExtraConnection(config) },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
         ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
@@ -2631,7 +2668,6 @@ async function start() {
       else await glmKeyStore.write(key)
       if (extraConfig) {
         if (!knownConfig(extraConfig) || (extraConfig !== glmConfig && (extraConfigTransition || extraConfigError || blockedExtraIds.has(extraConfig.id)))) throw new Error('API Key 已保存，但配置已变化，请重新打开 API 配置窗口')
-        await networkGuard.reset(providerId(extraConfig), extraConfig)
         revokeExtra(providerId(extraConfig))
         keyDialogAutoConnect = key ? extraConfig : null
         providers[providerId(extraConfig)] = { data: null, error: null, needsAuthorization: true }

@@ -32,6 +32,19 @@ function fakeRequest({ status = 200, body = '{"used":2,"limit":10,"reset":60}', 
 }
 const resolve4 = async () => ['8.8.8.8']
 
+test('缺省私网配置在已绑定时可请求，拒绝变化地址和明确禁用', async () => {
+  const config = simple()
+  let sent = 0
+  const request = fakeRequest({ onRequest: () => { sent++ } })
+  const options = { approvedAddresses: ['10.1.2.3'], allowPreviouslyApprovedPrivate: true, resolve4: async () => ['10.1.2.3'], request }
+  await requestJson(config, 'synthetic-secret', options)
+  assert.equal(sent, 1)
+  await assert.rejects(requestJson(config, 'synthetic-secret', { ...options, resolve4: async () => ['10.1.2.4'] }), /已变化/)
+  config.request.allowPrivate = false
+  await assert.rejects(requestJson(config, 'synthetic-secret', options), /非公网/)
+  assert.equal(sent, 1)
+})
+
 test('自动查询允许明确配置的私网并固定本次解析，拒绝保留地址', async () => {
   const config = simple()
   config.request.allowPrivate = true
