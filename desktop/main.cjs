@@ -1751,6 +1751,39 @@ async function runSmoke() {
     await waitForRevocation('fixture')
     await restoreExtraApproval(extraProviders[0])
     assert.equal(approvedExtras.has('fixture'), false, 'DNS revocation survives restart')
+    // Quit must wait for a pending durable revocation, including a delayed failure.
+    const delayedRecord = { version: 1, ...approvalIdentity(extraProviders[0], `环境变量 FIXTURE_KEY\0${fixtureKey}`), addresses: ['8.8.8.8'] }
+    await approvalStore.save('fixture', delayedRecord)
+    const originalClear = approvalStore.clear
+    const originalDialog = dialog.showMessageBox
+    const originalQuit = app.quit
+    const originalShowInactive = win.showInactive
+    let rejectClear, exitAttempts = 0, quitErrors = 0
+    try {
+      approvalStore.clear = () => new Promise((_, reject) => { rejectClear = reject })
+      dialog.showMessageBox = async () => { quitErrors++; return { response: 0 } }
+      app.quit = () => { exitAttempts++ }
+      win.showInactive = () => {}
+      revokeExtra('fixture')
+      app.emit('before-quit', { preventDefault() {} })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(typeof rejectClear, 'function')
+      rejectClear(new Error('synthetic delayed revocation failure'))
+      const waitEnd = Date.now() + 5000
+      while (shutdownStarted && Date.now() < waitEnd) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(shutdownStarted, false, 'failed durable revocation blocks quit')
+      assert.equal(exitAttempts, 0, 'failure must not call app.quit')
+      assert.equal(quitErrors, 1, 'failed revocation is reported on quit')
+      assert.equal(win.isDestroyed(), false)
+    } finally {
+      approvalStore.clear = originalClear
+      dialog.showMessageBox = originalDialog
+      app.quit = originalQuit
+      win.showInactive = originalShowInactive
+    }
+    revokeExtra('fixture')
+    await waitForRevocation('fixture')
+    assert.equal(await approvalStore.consume('fixture'), null, 'retry after failure persists revocation')
     persistentApprovals = false
     verifyCredentials = true
     await confirmExtraProvider(extraProviders[0], allowSynthetic)
@@ -2508,17 +2541,23 @@ app.on('before-quit', (event) => {
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail, ...approvalRestores]).then(results => {
+  const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail, ...approvalRestores]).then(async results => {
+    // A revocation may still be writing when quit starts. Check the actual
+    // jobs, not only the store's error-swallowing serialization tails.
+    results.push(...await Promise.allSettled([...approvalRevocations.values()]))
     if (results.some(result => result.status === 'rejected') || approvalStorageFailures.size) throw new Error('授权状态未能保存')
     return Promise.all(retainedApprovals.filter(({ id, approval, revision }) => !approval.dnsChanged && !extraConfigError && (extraRevisions.get(id) || 0) === revision + 1).map(({ id, approval }) => approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses })))
   }) : Promise.resolve()
   void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(async results => {
-    if (results[4].status === 'rejected' && win && !win.isDestroyed()) {
+    if (results[4].status === 'rejected') {
       shutdownStarted = false
       publish()
-      show()
-      await dialog.showMessageBox(win, { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' })
-      scheduleNextRefresh()
+      const options = { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' }
+      if (win && !win.isDestroyed()) {
+        show()
+        await dialog.showMessageBox(win, options)
+        scheduleNextRefresh()
+      } else await dialog.showMessageBox(options)
       return
     }
     quitting = true
