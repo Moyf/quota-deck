@@ -3,12 +3,13 @@
 const path = require('node:path')
 const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
+const { requestIdentity } = require('./extra-request-identity.cjs')
 const ID = /^[a-z][a-z0-9-]{0,39}$/
 const digest = value => createHash('sha256').update(value).digest('hex')
 
 function approvalIdentity(config, credential) {
   return {
-    config: digest(JSON.stringify(config)),
+    config: requestIdentity(config),
     credential: digest(credential)
   }
 }

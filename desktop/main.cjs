@@ -12,6 +12,7 @@ const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const { createExtraKeyStore } = require('./extra-key-store.cjs')
 const { createExtraApprovalStore, approvalIdentity } = require('./extra-approval-store.cjs')
+const { requestIdentity } = require('./extra-request-identity.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
@@ -33,6 +34,7 @@ const { glmConfig, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreference
 
 const smoke = process.argv.includes('--smoke-test')
 const demo = smoke || process.argv.includes('--demo')
+let persistentApprovals = !smoke && process.platform !== 'linux'
 app.setName(demo ? 'Quota Deck Demo' : 'Quota Deck')
 // smoke 的用户数据目录由启动脚本创建并在跑完后删除；直接运行且未指定时退回系统临时目录。
 const smokeUserData =
@@ -82,6 +84,7 @@ const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
 const approvalRevocations = new Map()
+const approvalStorageFailures = new Set()
 let extraReloadTail = Promise.resolve()
 let extraConfigTransition = false
 let extraConfigError = null
@@ -96,10 +99,10 @@ function revokeExtra(id, { persist = true } = {}) {
   pendingExtras.get(id)?.controller.abort()
   approvedExtras.delete(id)
   pendingExtras.delete(id)
-  if (persist && !smoke && !shutdownStarted) {
+  if (persist && persistentApprovals && !shutdownStarted) {
     const job = approvalStore.clear(id)
     approvalRevocations.set(id, job)
-    void job.catch(() => {})
+    void job.then(() => approvalStorageFailures.delete(id), () => { approvalStorageFailures.add(id); publish() })
   }
   if (!shutdownStarted && (id === 'glm' || extraProviders.some(config => config.id === id))) {
     providers[id] = { data: null, error: null, needsAuthorization: true }
@@ -324,7 +327,7 @@ function refreshExtra(config, transport = requestJson) {
   extraRefreshes.set(id, job)
   job.promise = (async () => {
     try {
-      if (!smoke) {
+      if (persistentApprovals) {
         await waitForRevocation(id)
         await approvalStore.clear(id)
         if (shutdownStarted || approvedExtras.get(id) !== approval) return
@@ -343,7 +346,7 @@ function refreshExtra(config, transport = requestJson) {
       }
       const mapped = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
-      if (!smoke) {
+      if (persistentApprovals) {
         const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && approvedExtras.get(id) === approval)
         if (!saved || shutdownStarted || approvedExtras.get(id) !== approval) return
       }
@@ -354,11 +357,17 @@ function refreshExtra(config, transport = requestJson) {
       if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data }])
       publish()
     } catch (error) {
-      if (shutdownStarted || approvedExtras.get(id) !== approval) return
       if (error.code === 'EXTRA_DNS_CHANGED') {
-        revokeExtra(id)
+        approval.dnsChanged = true
+        if (!shutdownStarted && approvedExtras.get(id) === approval) revokeExtra(id)
         return
       }
+      if (shutdownStarted || approvedExtras.get(id) !== approval) return
+      if (persistentApprovals) {
+        try { await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && approvedExtras.get(id) === approval) }
+        catch { approvalStorageFailures.add(id) }
+      }
+      if (shutdownStarted || approvedExtras.get(id) !== approval) return
       providers[id] = { data: providers[id]?.data || null, dataAt: providers[id]?.dataAt || null, error: error.message }
       publish()
     } finally {
@@ -500,7 +509,7 @@ async function loadExtraProviders() {
     const nextById = new Map(next.map(config => [config.id, config]))
     for (const old of extraProviders) {
       const candidate = nextById.get(old.id)
-      if (!candidate || JSON.stringify(old) !== JSON.stringify(candidate)) {
+      if (!candidate || requestIdentity(old) !== requestIdentity(candidate)) {
         revokeExtra(old.id)
         await waitForRevocation(old.id)
       }
@@ -509,14 +518,33 @@ async function loadExtraProviders() {
     blockedExtraIds = blocked
     if (duplicates.length) preferences = migrateGlmExamplePreferences(preferences)
     const previous = new Map(extraProviders.map(item => [item.id, item]))
-    const result = next.filter(config => !blocked.has(config.id)).map(config => {
+    const result = []
+    for (const config of next.filter(config => !blocked.has(config.id))) {
       const old = previous.get(config.id)
       previous.delete(config.id)
-      if (old && JSON.stringify(old) === JSON.stringify(config)) return old
-      revokeExtra(config.id, { persist: false })
-      providers[config.id] = { data: null, error: null, needsAuthorization: true }
-      return config
-    })
+      if (old && JSON.stringify(old) === JSON.stringify(config)) { result.push(old); continue }
+      if (old && requestIdentity(old) === requestIdentity(config)) {
+        const id = config.id
+        const approval = approvedExtras.get(id)
+        const revision = (extraRevisions.get(id) || 0) + 1
+        extraRevisions.set(id, revision)
+        approval?.controller.abort()
+        pendingExtras.get(id)?.controller.abort()
+        pendingExtras.delete(id)
+        approvedExtras.delete(id)
+        extraHistory.clear(id)
+        if (approval) {
+          const replacement = { ...approval, config, controller: new AbortController() }
+          if (config.visible !== false) approvedExtras.set(id, replacement)
+          if (persistentApprovals) await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => extraRevisions.get(id) === revision && !shutdownStarted)
+        }
+        providers[id] = { data: null, error: null, needsAuthorization: !approval }
+      } else {
+        revokeExtra(config.id, { persist: false })
+        providers[config.id] = { data: null, error: null, needsAuthorization: true }
+      }
+      result.push(config)
+    }
     for (const [id, old] of previous) {
       revokeExtra(id, { persist: false })
       if (blocked.has(id)) result.push(old)
@@ -525,6 +553,9 @@ async function loadExtraProviders() {
     extraProviders = result
     preferences = normalizePreferences(preferences, extraIds())
     extraConfigError = null
+    if (persistentApprovals && win) for (const config of extraProviders) {
+      if (config.visible !== false && !approvedExtras.has(config.id) && !pendingExtras.has(config.id)) await restoreExtraApproval(config)
+    }
     publish()
   } catch (error) {
     // Invalid or unreadable edits revoke every existing authorization. Keep the
@@ -576,13 +607,13 @@ async function confirmExtraProvider(config, testHooks = {}) {
       const answer = await messageBox({
         type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
         message: `允许 ${id === 'glm' ? 'GLM Coding Plan' : config.name} 查询额度？`,
-        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}${addresses.some(privateV4) ? '\n包含私有网络地址，请确认该服务及网络可信。' : ''}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。授权会加密保存，重启后仍会向确认过的地址发送请求；配置、密钥或地址发生变化须重新授权。`
+        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}${addresses.some(privateV4) ? '\n包含私有网络地址，请确认该服务及网络可信。' : ''}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。${process.platform === 'linux' ? '当前平台只在本次运行保留授权，重启后需要重新授权。' : '授权会加密保存，重启后仍会向确认过的地址发送请求；请求目标、密钥或地址发生变化须重新授权。'}`
       })
       return answer.response === 1 && (id === 'glm' || !extraConfigTransition) && pendingExtras.get(id) === approval && knownConfig(config)
     }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
     if (pendingExtras.get(id) !== approval) return
     if (!data) { revokeExtra(id); return }
-    if (!smoke) {
+    if (persistentApprovals) {
       const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && pendingExtras.get(id) === approval && knownConfig(config))
       if (!saved || pendingExtras.get(id) !== approval) return
     }
@@ -685,7 +716,7 @@ function menu() {
       { label: '撤销授权', click: async () => {
         const id = providerId(config)
         revokeExtra(id)
-        try { await waitForRevocation(id) } catch { await dialog.showMessageBox(win, { type: 'error', message: '无法保存授权撤销', detail: '请检查用户数据目录的写入权限。' }) }
+        try { await waitForRevocation(id) } catch { await dialog.showMessageBox(win, { type: 'error', message: '无法保存授权撤销', detail: '本次运行已停止请求，但撤销尚未写入，重启后可能恢复旧授权。请先修复用户数据目录写入权限，再次撤销。' }) }
       } },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
@@ -799,6 +830,7 @@ function menu() {
     ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
     ...(historyError ? [{ label: '额度历史写入失败，请检查磁盘空间和用户目录权限', enabled: false }] : []),
     ...(displaySettingsError ? [{ label: '额外供应商视图设置读取或保存失败', enabled: false }] : []),
+    ...(approvalStorageFailures.size ? [{ label: '供应商授权保存失败，请检查目录权限并重试撤销', enabled: false }] : []),
     ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
     { type: 'separator' },
     {
@@ -1631,7 +1663,7 @@ async function runSmoke() {
   assert.equal(samples.length, 0)
   assert.equal(providers.codex.data, null)
   const extraFixture = {
-    id: 'fixture', name: '虚构来源', website: 'https://example.com/',
+    id: 'fixture', name: '虚构来源', website: 'https://example.com/ui/credits',
     auth: { env: 'FIXTURE_KEY', header: 'Authorization' }, request: { url: 'https://example.com/usage' },
     slots: [
       { id: 'primary', label: '当日', used: { path: ['day'], unit: 'percent' } },
@@ -1643,6 +1675,48 @@ async function runSmoke() {
   preferences = normalizePreferences(preferences, extraIds())
   preferences = applyPreferencesPatch(preferences, { visible: [...PROVIDER_IDS, ...extraIds()] }, extraIds())
   if (process.platform !== 'linux') {
+    // Real encrypted storage, synthetic credentials and transports; never use a real provider.
+    persistentApprovals = true
+    process.env.FIXTURE_KEY = fixtureKey
+    const allowSynthetic = { resolve4: async () => ['8.8.8.8'], messageBox: async () => ({ response: 1 }), transport: async () => ({ day: 14, week: 22 }) }
+    await confirmExtraProvider(extraFixture, allowSynthetic)
+    assert.ok(approvedExtras.has('fixture'), 'synthetic consent is granted')
+    const encryptedApproval = await fs.readFile(path.join(app.getPath('userData'), 'extra-approval-fixture.enc'))
+    assert.equal(encryptedApproval.includes(fixtureKey), false, 'persistent consent does not contain a plaintext key')
+    approvedExtras.clear()
+    await restoreExtraApproval(extraFixture)
+    assert.ok(approvedExtras.has('fixture'), 'saved consent restores after a simulated restart')
+    await refreshExtra(extraFixture, async () => ({ day: 15, week: 23 }))
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 15)
+    await refreshExtra(extraFixture, async () => { throw new Error('synthetic transient failure') })
+    approvedExtras.clear()
+    await restoreExtraApproval(extraFixture)
+    assert.ok(approvedExtras.has('fixture'), 'transient request failure does not discard consent')
+    const presentation = { ...extraFixture, name: '另一显示名称', website: 'https://example.com/new/path', slots: [{ ...extraFixture.slots[0], label: '新标签' }, extraFixture.slots[1]] }
+    await fs.writeFile(extraConfigFile, JSON.stringify([presentation]))
+    await reloadExtraProviders()
+    assert.ok(approvedExtras.has('fixture'), 'presentation edits retain consent')
+    approvedExtras.clear()
+    await restoreExtraApproval(extraProviders[0])
+    assert.ok(approvedExtras.has('fixture'), 'presentation edits retain consent across restart')
+    const hidden = { ...presentation, visible: false }
+    await fs.writeFile(extraConfigFile, JSON.stringify([hidden]))
+    await reloadExtraProviders()
+    assert.equal(approvedExtras.has('fixture'), false, 'hidden source makes no requests')
+    await fs.writeFile(extraConfigFile, JSON.stringify([presentation]))
+    await reloadExtraProviders()
+    assert.ok(approvedExtras.has('fixture'), 'showing the same source restores consent')
+    let attemptedNetwork = 0
+    await refreshExtra(extraProviders[0], (config, credential, options) => requestJson(config, credential, { ...options, resolve4: async () => ['127.0.0.1'], request: () => { attemptedNetwork++; throw new Error('unexpected network') } }))
+    assert.equal(attemptedNetwork, 0)
+    assert.equal(approvedExtras.has('fixture'), false, 'changed DNS revokes restored consent before any request')
+    await waitForRevocation('fixture')
+    await restoreExtraApproval(extraProviders[0])
+    assert.equal(approvedExtras.has('fixture'), false, 'DNS revocation survives restart')
+    persistentApprovals = false
+    delete process.env.FIXTURE_KEY
+    extraProviders = [extraFixture]
+    await fs.writeFile(extraConfigFile, JSON.stringify(extraProviders))
     delete process.env.FIXTURE_KEY
     let autoRequests = 0
     let autoPrompt
@@ -1771,6 +1845,14 @@ async function runSmoke() {
   assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window').length`), 1)
   assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-action').textContent`), '展开额外用量')
   assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-website').textContent`), '打开网站')
+  const originalOpenExternal = shell.openExternal
+  let openedWebsite
+  try {
+    shell.openExternal = async url => { openedWebsite = url }
+    await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-website').click()`)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(openedWebsite, 'https://example.com/ui/credits', 'website button passes the full validated path')
+  } finally { shell.openExternal = originalOpenExternal }
   await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .extra-action').click()`)
   assert.equal(await win.webContents.executeJavaScript(`document.querySelectorAll('[data-provider="fixture"] .window').length`), 2)
   assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-provider="fixture"] .plan-chip').textContent`), 'sample-plan')
@@ -1881,7 +1963,7 @@ async function runSmoke() {
       return originalRenameForInvalidation(from, to)
     }
     try {
-      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, name: '虚构的新身份' }]))
+      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, request: { ...replacement.request, url: 'https://other.example/usage' } }]))
       await reloadExtraProviders()
       assert.match(extraConfigError, /身份变更.*未生效/)
       assert.equal(extraProviders[0], replacement, 'changed identity is not accepted when invalidation cannot be persisted')
@@ -1901,7 +1983,7 @@ async function runSmoke() {
     }
     try {
       const independent = { ...replacement, id: 'independent', name: '虚构独立来源' }
-      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, name: '虚构未确认身份' }, independent]))
+      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, request: { ...replacement.request, url: 'https://other.example/usage' } }, independent]))
       await reloadExtraProviders()
       assert.equal(extraConfigError, null)
       assert.equal(blockedExtraIds.has('fixture'), true)
@@ -1937,7 +2019,7 @@ async function runSmoke() {
       return originalReconcile(configs)
     }
     try {
-      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, name: '另一个虚构来源' }]))
+      await fs.writeFile(extraConfigFile, JSON.stringify([{ ...replacement, request: { ...replacement.request, url: 'https://other.example/usage' } }]))
       const reloading = reloadExtraProviders()
       await reconcileStarted
       answerConsent({ response: 1 })
@@ -2323,7 +2405,7 @@ async function start() {
   await win.loadFile(path.join(__dirname, 'index.html'))
   publish()
   if (!smoke) {
-    if (!demo) for (const config of [glmConfig, ...extraProviders]) await restoreExtraApproval(config)
+    if (!demo && persistentApprovals) for (const config of [glmConfig, ...extraProviders]) await restoreExtraApproval(config)
     show()
     scheduleNextRefresh()
     void refresh()
@@ -2365,12 +2447,15 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  const retainedApprovals = [...approvedExtras.entries()].map(([id, approval]) => ({ id, approval, revision: extraRevisions.get(id) || 0 }))
+  const refreshJobs = [...extraRefreshes.values()].map(job => job.promise)
   for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys()])) revokeExtra(id)
   stopGesture()
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), approvalStore.pending()]).then(() => {
+  const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail]).then(() => Promise.all(retainedApprovals.filter(({ id, approval, revision }) => !approval.dnsChanged && !extraConfigError && (extraRevisions.get(id) || 0) === revision + 1).map(({ id, approval }) => approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses })))) : Promise.resolve()
+  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(() => {
     quitting = true
     tray?.destroy()
     if (smoke) app.exit(process.exitCode || 0)

@@ -5,9 +5,11 @@ const { createHash, randomUUID } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const ID = /^[a-z][a-z0-9-]{0,39}$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-function identity(config) {
-  // Only fields which identify the recipient and credential use; presentation and mapping may change.
+function legacyIdentity(config) {
   return createHash('sha256').update(JSON.stringify([config.id, config.name, config.request.url, config.auth.env, config.auth.header, config.auth.prefix ?? ''])).digest('hex')
+}
+function identity(config) {
+  return createHash('sha256').update(JSON.stringify([config.id, config.request.url, config.auth.env, config.auth.header, config.auth.prefix ?? ''])).digest('hex')
 }
 function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
   const queues = new Map()
@@ -81,7 +83,12 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
       if (!text) return ''
       let data
       try { data = JSON.parse(text) } catch { throw new Error('密钥绑定无效') }
-      if (!data || data.version !== 1 || data.token !== current.token || data.identity !== identity(config) || typeof data.key !== 'string') return ''
+      if (!data || data.token !== current.token || typeof data.key !== 'string') return ''
+      if (data.version === 1 && data.identity === legacyIdentity(config)) {
+        // Upgrade only after the complete legacy identity has matched; the
+        // encrypted file is atomically replaced by the underlying key store.
+        await makeStore(encryptedPath(config.id, current.token), safeStorage).write(JSON.stringify({ version: 2, token: current.token, identity: identity(config), key: data.key }))
+      } else if (data.version !== 2 || data.identity !== identity(config)) return ''
       return data.key
   }
   async function recover(id, current) {
@@ -124,7 +131,7 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
       if (key) {
         await setMarker(config.id, oldToken, 'staging', token, current?.phase === 'blocked')
         try {
-          const payload = JSON.stringify({ version: 1, token, identity: identity(config), key })
+          const payload = JSON.stringify({ version: 2, token, identity: identity(config), key })
           await makeStore(encryptedPath(config.id, token), safeStorage).write(payload)
         } catch (error) {
           try { await recover(config.id, await marker(config.id)) } catch {}
