@@ -4,12 +4,28 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
+const { createHash } = require('node:crypto')
 const { createExtraKeyStore } = require('../desktop/extra-key-store.cjs')
 const makeStore = file => ({
   async read() { try { return await fs.readFile(file, 'utf8') } catch (e) { if (e.code === 'ENOENT') return ''; throw e } },
   async write(value) { await fs.writeFile(file, value, { flag: 'wx' }) }
 })
 const example = { id: 'sample', name: 'Example', request: { url: 'https://example.com/usage' }, auth: { env: 'EXAMPLE_KEY', header: 'Authorization' } }
+test('旧版名称绑定先验证原身份再迁移，迁移后可修改显示名称', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-legacy-binding-'))
+  const token = '11111111-1111-4111-8111-111111111111'
+  const legacy = createHash('sha256').update(JSON.stringify([example.id, example.name, example.request.url, example.auth.env, example.auth.header, ''])).digest('hex')
+  await fs.writeFile(path.join(dir, 'extra-key-binding-sample.json'), JSON.stringify({ version: 1, token }))
+  const encryptedFile = path.join(dir, `extra-key-v2-sample-${token}.enc`)
+  await fs.writeFile(encryptedFile, JSON.stringify({ version: 1, token, identity: legacy, key: 'synthetic-key' }))
+  const replaceStore = file => ({ read: async () => fs.readFile(file, 'utf8'), write: async value => fs.writeFile(file, value) })
+  const store = createExtraKeyStore(dir, null, replaceStore)
+  assert.equal(await store.read({ ...example, name: 'changed too early' }), '', 'legacy record needs the original name')
+  assert.equal(await store.read(example), 'synthetic-key')
+  assert.equal(JSON.parse(await fs.readFile(encryptedFile, 'utf8')).version, 2)
+  assert.equal(await createExtraKeyStore(dir, null, replaceStore).read({ ...example, name: 'new display name' }), 'synthetic-key')
+  assert.equal(await store.read({ ...example, request: { url: 'https://other.example/usage' } }), '')
+})
 test('密钥绑定来源，旧文件保留，删除和复用 ID 不能继承', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-binding-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -28,7 +44,7 @@ test('密钥绑定来源，旧文件保留，删除和复用 ID 不能继承', a
   assert.equal(await store.read(example), '', 'A to B to A cannot resurrect a key after restart')
   await store.write(example, 'synthetic-new')
   const changedName = { ...example, name: 'Other source' }
-  assert.equal(await store.read(changedName), '')
+  assert.equal(await store.read(changedName), 'synthetic-new', 'display name does not change credential recipient')
   store = createExtraKeyStore(dir, null, makeStore)
   assert.equal(await store.read(example), 'synthetic-new', 'binding survives restart')
   await store.reconcile([])
@@ -185,7 +201,7 @@ test('暂存失败恢复受阻时观察到身份变更仍持久撤销旧绑定',
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
   let store = createExtraKeyStore(dir, null, makeStore)
   await store.write(example, 'old-a')
-  const other = { ...example, name: 'B' }
+  const other = { ...example, request: { url: 'https://other.example/usage' } }
   const rename = fs.rename
   let markerWrites = 0
   fs.rename = async (from, to) => {
@@ -210,7 +226,7 @@ for (const pendingCleanup of [false, true]) {
     t.after(() => fs.rm(dir, { recursive: true, force: true }))
     let store = createExtraKeyStore(dir, null, makeStore)
     await store.write(example, 'synthetic-old')
-    const other = { ...example, name: 'B' }
+    const other = { ...example, request: { url: 'https://other.example/usage' } }
     const rename = fs.rename
     if (pendingCleanup) {
       fs.rename = async (from, to) => {
@@ -250,7 +266,7 @@ test('完全无法写入且重启后先恢复 A 时无法记住未提交的 B', 
     if (String(to).endsWith('extra-key-binding-sample.json')) throw new Error('synthetic marker failure')
     return rename(from, to)
   }
-  try { await assert.rejects(store.reconcile([{ ...example, name: 'B' }]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' }) }
+  try { await assert.rejects(store.reconcile([{ ...example, request: { url: 'https://other.example/usage' } }]), { code: 'EXTRA_KEY_INVALIDATION_FAILED' }) }
   finally { fs.rename = rename }
   store = createExtraKeyStore(dir, null, makeStore)
   await store.reconcile([example])
@@ -278,7 +294,7 @@ test('绑定标记不可读时只阻止该来源，恢复后先撤销旧绑定',
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quota-marker-read-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
   const healthy = { ...example, id: 'healthy' }
-  const other = { ...example, name: 'B' }
+  const other = { ...example, request: { url: 'https://other.example/usage' } }
   let store = createExtraKeyStore(dir, null, makeStore)
   await store.write(example, 'old-a')
   await store.write(healthy, 'good')
@@ -318,7 +334,7 @@ test('复核过程中标记变为不可读也拒绝该身份', async t => {
     if (String(file).endsWith('extra-key-binding-sample.json') && ++reads === 2) throw Object.assign(new Error('synthetic read race'), { code: 'EACCES' })
     return open(file, ...args)
   }
-  try { assert.ok((await store.reconcile([{ ...example, name: 'B' }])).has('sample')) }
+  try { assert.ok((await store.reconcile([{ ...example, request: { url: 'https://other.example/usage' } }])).has('sample')) }
   finally { fs.open = open }
   await store.reconcile([example])
   assert.equal(await store.read(example), '')
