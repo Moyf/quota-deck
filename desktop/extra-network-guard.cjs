@@ -51,18 +51,22 @@ function createExtraNetworkGuard(dir) {
       let record = await read(id)
       const reset = record?.reset === true
       const identity = requestIdentity(config)
-      if (reset && record.config !== identity) throw new Error('请求目标或认证方式已变化，请重新配置 API')
+      if (reset && record.config !== identity) throw new Error('请求目标或认证方式已变化，请检查后选择测试连接')
       if (reset) record = null
       let imported = false
       if (!record && !reset && legacy) { record = await legacy(); imported = Boolean(record) }
       if (!current()) return false
-      if (record && record.config !== identity) throw new Error('请求目标或认证方式已变化，请重新配置 API')
+      if (record && record.config !== identity) throw new Error('请求目标或认证方式已变化，请检查后选择测试连接')
       if (record && (record.addresses.length !== addresses.length || record.addresses.some((a, i) => a !== addresses[i])))
-        throw new Error('域名解析地址已变化，请检查后重新配置 API')
+        throw new Error('域名解析地址已变化，请检查后选择测试连接')
       if (!record || imported) await write(id, { version: 1, config: identity, addresses })
       return current()
     }) },
-    reset(id, config) { return schedule(id, () => write(id, { version: 1, reset: true, config: requestIdentity(config) })) },
+    rebind(id, config, addresses, current = () => true) { return schedule(id, async () => {
+      if (!current()) return false
+      await write(id, { version: 1, config: requestIdentity(config), addresses })
+      return current()
+    }) },
     pending() { return Promise.all([...queues.values()]) }
   }
 }
