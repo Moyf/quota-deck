@@ -432,7 +432,7 @@ function providerNote(provider) {
       ? provider.error
       : `查询失败：${provider.error}` }
   if (provider.error && provider.data)
-    return { kind: 'stale', text: `网络波动，显示 ${format.formatClock(provider.dataAt)} 数据` }
+    return { kind: 'stale', text: `查询失败：${provider.error}；显示 ${format.formatClock(provider.dataAt)} 数据` }
   return null
 }
 

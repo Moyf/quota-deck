@@ -5,6 +5,8 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
+const os = require('node:os')
+const { createExtraNetworkGuard } = require('../desktop/extra-network-guard.cjs')
 
 // Exercise the actual desktop orchestration with synthetic dependencies; no
 // Electron process, credentials, user data or real network are involved.
@@ -22,6 +24,8 @@ function harness() {
     extraProviders: [config], providers: {}, intervalMinutes: 5, displayOverrides: {},
     providerId: value => value.id, knownConfig: value => value === config,
     currentCredential: async () => ({ credential: 'synthetic-key', source: 'fixture' }),
+    process: { platform: 'linux' }, resolveAddresses: async () => ['8.8.8.8'],
+    networkGuard: { check: async () => true }, approvalStore: { read: async () => null },
     approvalIdentity: (_config, value) => ({ credential: value }),
     requestJson: async () => ({ used: 10 }), mapResponse: (_config, payload) => ({ windows: [{ usedPercent: payload.used }] }),
     effectiveDisplay: () => ({ balance: false, rate: false }), extraHistory: { clear() {}, add() {} },
@@ -35,13 +39,49 @@ test('自动查询无确认，失败可见且再次刷新恢复', async () => {
   const h = harness()
   let options
   await h.refreshExtraAutomatically(h.config, async (_config, _key, value) => { options = value; return { used: 42 } })
-  assert.equal(options.allowPrivateUnconfirmed, true)
+  assert.deepEqual(Array.from(options.approvedAddresses), ['8.8.8.8'])
   assert.equal(h.providers.fixture.data.windows[0].usedPercent, 42)
   await h.refreshExtraAutomatically(h.config, async () => { throw new Error('synthetic failure') })
   assert.equal(h.providers.fixture.error, 'synthetic failure')
   await h.refreshExtraAutomatically(h.config, async () => ({ used: 12 }))
   assert.equal(h.providers.fixture.error, null)
   assert.equal(h.providers.fixture.data.windows[0].usedPercent, 12)
+})
+
+test('读取失败或凭据缺失后清空之前的图表样本', async () => {
+  const h = harness()
+  let clears = 0
+  h.extraHistory.clear = () => { clears++ }
+  await h.refreshExtraAutomatically(h.config, async () => ({ used: 1 }))
+  await h.refreshExtraAutomatically(h.config, async () => { throw new Error('unexpected') }, async () => { throw new Error('unreadable') })
+  assert.equal(clears, 1)
+  assert.equal(h.providers.fixture.data, null)
+  await h.refreshExtraAutomatically(h.config, async () => ({ used: 2 }), async () => ({ credential: 'new-key', source: 'fixture' }))
+  await h.refreshExtraAutomatically(h.config, async () => { throw new Error('unexpected') }, async () => ({ credential: '', source: 'fixture' }))
+  assert.equal(clears, 2)
+  assert.equal(h.providers.fixture.data, null)
+})
+
+test('生产自动路径在 DNS 或环境变量目标变化时不会发送凭据', async () => {
+  const h = harness()
+  h.config.request = { url: 'https://example.com/usage' }
+  h.config.auth = { env: 'EXAMPLE_KEY', header: 'Authorization' }
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'quota-auto-guard-test-'))
+  h.networkGuard = createExtraNetworkGuard(dir)
+  let sent = 0
+  const transport = async () => { sent++; return { used: 1 } }
+  await h.refreshExtraAutomatically(h.config, transport)
+  assert.equal(sent, 1)
+  h.networkGuard = createExtraNetworkGuard(dir)
+  h.resolveAddresses = async () => ['10.1.2.3']
+  await h.refreshExtraAutomatically(h.config, transport)
+  assert.equal(sent, 1)
+  assert.match(h.providers.fixture.error, /解析地址已变化/)
+  h.resolveAddresses = async () => ['8.8.8.8']
+  h.config.request.url = 'https://other.example/usage'
+  await h.refreshExtraAutomatically(h.config, transport)
+  assert.equal(sent, 1)
+  assert.match(h.providers.fixture.error, /请求目标或认证方式已变化/)
 })
 
 test('配置或凭据变化使异步读取和旧响应失效', async () => {

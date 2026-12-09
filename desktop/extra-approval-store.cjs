@@ -38,6 +38,14 @@ function createExtraApprovalStore(dir, safeStorage, makeStore = createGlmKeyStor
       value.addresses.every((address, i) => i === 0 || value.addresses[i - 1] < address)
   }
   return {
+    read(id) { return enqueue(id, async () => {
+      const text = await store(id).read()
+      if (!text) return null
+      let value
+      try { value = JSON.parse(text) } catch { throw new Error('原网络绑定无效') }
+      if (!valid(value)) throw new Error('原网络绑定无效')
+      return value
+    }) },
     consume(id) { return enqueue(id, async () => {
       const target = store(id)
       const text = await target.read()

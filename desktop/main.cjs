@@ -7,11 +7,12 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell, nativeTheme } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
-const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra, privateV4 } = require('../src/extra-providers.cjs')
+const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra, privateV4, resolveAddresses } = require('../src/extra-providers.cjs')
 const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const { createExtraKeyStore } = require('./extra-key-store.cjs')
 const { createExtraApprovalStore, approvalIdentity } = require('./extra-approval-store.cjs')
+const { createExtraNetworkGuard } = require('./extra-network-guard.cjs')
 const { requestIdentity } = require('./extra-request-identity.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
@@ -51,6 +52,7 @@ const displayStore = createExtraDisplayStore(path.join(app.getPath('userData'), 
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
 const extraKeyStore = createExtraKeyStore(app.getPath('userData'), safeStorage)
 const approvalStore = createExtraApprovalStore(app.getPath('userData'), safeStorage)
+const networkGuard = createExtraNetworkGuard(app.getPath('userData'))
 const historyScopeStore = createHistoryScopeStore(path.join(app.getPath('userData'), 'history-scope.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
 const iconDir = path.join(__dirname, '..', 'assets')
@@ -343,7 +345,7 @@ function scheduleNextRefresh() {
 
 // Resolve credentials for each refresh and discard work superseded by a
 // configuration or key change. The transport pins DNS for each request.
-function refreshExtraAutomatically(config, transport = requestJson, readCredential = currentCredential) {
+function refreshExtraAutomatically(config, transport = requestJson, readCredential = currentCredential, resolve = resolveAddresses) {
   const id = providerId(config)
   const savingThisKey = () => keySaving && keyDialogProvider && providerId(keyDialogProvider) === id
   if (shutdownStarted || savingThisKey() || config.visible === false || !knownConfig(config) ||
@@ -362,12 +364,13 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
       let credential, source
       try { ({ credential, source } = await readCredential(config)) }
       catch {
-        if (current()) { providers[id] = { data: null, error: '无法读取本机保存的 API Key，请检查密钥配置' }; automaticCredentialIdentities.delete(id) }
+        if (current()) { providers[id] = { data: null, error: '无法读取本机保存的 API Key，请检查密钥配置' }; automaticCredentialIdentities.delete(id); extraHistory.clear(id) }
         throw new Error('无法读取本机保存的 API Key，请检查密钥配置')
       }
       if (!current()) return
       if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
         automaticCredentialIdentities.delete(id)
+        extraHistory.clear(id)
         providers[id] = { data: null, error: '请在右键菜单配置 API Key' }
         publish()
         return
@@ -378,8 +381,12 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
         extraHistory.clear(id)
       }
       automaticCredentialIdentities.set(id, identity)
+      const addresses = await resolve(config, { signal: job.controller.signal })
+      if (!current()) return
+      const legacy = process.platform === 'linux' ? null : () => approvalStore.read(id)
+      if (!(await networkGuard.check(id, config, addresses, current, legacy)) || !current()) return
       const mapped = mapResponse(config, await transport(config, credential, {
-        signal: job.controller.signal, allowPrivateUnconfirmed: true
+        signal: job.controller.signal, approvedAddresses: addresses
       }))
       if (!current()) return
       const data = id === 'glm' ? adaptGlm(mapped) : mapped
@@ -2465,31 +2472,33 @@ async function runSmoke() {
     }
   }
   {
-    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [extraFixture] }))
+    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, id: 'fixture-auto' }] }))
     await reloadExtraProviders()
     const config = extraProviders[0]
     const read = async () => ({ credential: 'synthetic-key', source: 'fixture' })
+    const resolve = async () => ['8.8.8.8']
     let calls = 0
     const transport = async (_config, _key, options) => {
       calls++
-      assert.equal(options.allowPrivateUnconfirmed, true)
+    assert.ok(Array.isArray(options.approvedAddresses))
       return { day: 14, week: 22 }
     }
-    await refreshExtraAutomatically(config, transport, read)
+    await refreshExtraAutomatically(config, transport, read, resolve)
     assert.equal(calls, 1, 'configured provider refreshes without confirmation')
-    assert.equal(providers.fixture.data.windows[0].usedPercent, 14)
-    await refreshExtraAutomatically(config, async () => { throw new Error('synthetic failure') }, read)
-    assert.equal(providers.fixture.error, 'synthetic failure', 'connection errors appear on the card')
-    let release
-    const pending = refreshExtraAutomatically(config, () => new Promise(resolve => { release = resolve }), read)
-    await new Promise(resolve => setImmediate(resolve))
-    revokeExtra('fixture')
+    assert.equal(providers['fixture-auto'].data.windows[0].usedPercent, 14)
+    await refreshExtraAutomatically(config, async () => { throw new Error('synthetic failure') }, read, resolve)
+    assert.equal(providers['fixture-auto'].error, 'synthetic failure', 'connection errors appear on the card')
+    let release, started
+    const entered = new Promise(resolve => { started = resolve })
+    const pending = refreshExtraAutomatically(config, () => new Promise(resolve => { release = resolve; started() }), read, resolve)
+    await entered
+    revokeExtra('fixture-auto')
     release({ day: 99, week: 99 })
     await pending
-    assert.equal(providers.fixture.data, null, 'a revoked request cannot publish stale data')
-    await refreshExtraAutomatically(config, transport, async () => ({ credential: '', source: 'fixture' }))
-    assert.match(providers.fixture.error, /配置 API Key/)
-    await refreshExtraAutomatically(config, transport, read)
+    assert.equal(providers['fixture-auto'].data, null, 'a revoked request cannot publish stale data')
+    await refreshExtraAutomatically(config, transport, async () => ({ credential: '', source: 'fixture' }), resolve)
+    assert.match(providers['fixture-auto'].error, /配置 API Key/)
+    await refreshExtraAutomatically(config, transport, read, resolve)
     assert.equal(calls, 2, 'refresh resumes after a credential is configured')
   }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
@@ -2621,6 +2630,8 @@ async function start() {
       if (extraConfig && extraConfig !== glmConfig) await extraKeyStore.write(extraConfig, key)
       else await glmKeyStore.write(key)
       if (extraConfig) {
+        if (!knownConfig(extraConfig) || (extraConfig !== glmConfig && (extraConfigTransition || extraConfigError || blockedExtraIds.has(extraConfig.id)))) throw new Error('API Key 已保存，但配置已变化，请重新打开 API 配置窗口')
+        await networkGuard.reset(providerId(extraConfig), extraConfig)
         revokeExtra(providerId(extraConfig))
         keyDialogAutoConnect = key ? extraConfig : null
         providers[providerId(extraConfig)] = { data: null, error: null, needsAuthorization: true }
@@ -2752,7 +2763,7 @@ app.on('before-quit', (event) => {
     await waitForAllApprovalRevocations()
   }) : Promise.resolve()
   if (smoke && smokeQuitApprovalsHook) void saveApprovals.then(smokeQuitApprovalsHook, smokeQuitApprovalsHook)
-  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(async results => {
+  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending(), networkGuard.pending()]).then(async results => {
     let approvalFailed = results[4].status === 'rejected'
     if (!approvalFailed && persistentApprovals) {
       try { await waitForAllApprovalRevocations() } catch { approvalFailed = true }
