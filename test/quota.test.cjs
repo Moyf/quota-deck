@@ -287,6 +287,21 @@ test('fetchQuota 一家失败不影响另一家', async () => {
   assert.equal(result.codex.data, null)
 })
 
+test('Codex 401 和 403 不推断密钥过期或泄露响应', async () => {
+  for (const [status, message] of [
+    [401, '认证失败（HTTP 401）'],
+    [403, '访问被拒绝（HTTP 403），请检查账号权限或网络环境']
+  ]) {
+    const ctx = stubContext({
+      skipGlm: true,
+      readFile: async () => JSON.stringify({ tokens: { access_token: 'fixture', account_id: 'fixture' } }),
+      fetch: async () => ({ ok: false, status, json: async () => { throw new Error('private response') } })
+    })
+    const result = await fetchQuota(ctx)
+    assert.equal(result.codex.error, message)
+  }
+})
+
 test('fetchQuota 按退避重试后成功', async () => {
   const sleeps = []
   let calls = 0
