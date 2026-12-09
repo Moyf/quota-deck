@@ -207,6 +207,33 @@ test('私网需要显式配置并确认实际地址，DNS 变化后拒绝发送�
   await connectExtra(config, 'synthetic-secret', async info => { approved = info.addresses; return true }, transport, { resolve4: privateDns })
   assert.equal(requests, 1)
   await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => ['192.168.44.10'], approvedAddresses: approved, request: noRequest }), /已变化/)
+  for (const changed of [['127.0.0.1'], ['192.168.44.9', '169.254.169.254'], []]) {
+    await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: async () => changed, approvedAddresses: approved, request: noRequest }), error => error.code === 'EXTRA_DNS_CHANGED')
+  }
+})
+
+test('未配置私网选项时仍须在连接流程确认地址，明确禁用时拒绝', async () => {
+  const config = simple()
+  const privateDns = async () => ['10.8.7.6']
+  const noRequest = fakeRequest({ onRequest: () => assert.fail('must not request') })
+  await assert.rejects(requestJson(config, 'synthetic-secret', { resolve4: privateDns, request: noRequest }), /非公网/)
+  let calls = 0
+  const transport = (provider, secret, options) => requestJson(provider, secret, { ...options, resolve4: privateDns, request: fakeRequest({ onRequest: (_url, opts) => {
+    calls++
+    assert.equal(opts.headers.Authorization, 'Bearer synthetic-secret')
+    opts.lookup('quota.example.com', {}, (_err, ip) => assert.equal(ip, '10.8.7.6'))
+  } }) })
+  assert.equal(await connectExtra(config, 'synthetic-secret', async info => { assert.deepEqual(info.addresses, ['10.8.7.6']); return false }, transport, { resolve4: privateDns }), null)
+  assert.equal(calls, 0)
+  await connectExtra(config, 'synthetic-secret', async () => true, transport, { resolve4: privateDns })
+  assert.equal(calls, 1)
+  await assert.rejects(connectExtra(config, 'synthetic-secret', async () => true, (provider, secret, options) => requestJson(provider, secret, { ...options, resolve4: async () => ['10.8.7.7'], request: noRequest }), { resolve4: privateDns }), /已变化/)
+  config.request.allowPrivate = false
+  await assert.rejects(connectExtra(config, 'synthetic-secret', async () => assert.fail('must not confirm'), transport, { resolve4: privateDns }), /非公网/)
+  for (const ip of ['100.64.0.1', '127.0.0.1', '169.254.169.254', '203.0.113.1']) {
+    delete config.request.allowPrivate
+    await assert.rejects(connectExtra(config, 'synthetic-secret', async () => assert.fail('must not confirm'), transport, { resolve4: async () => ['10.8.7.6', ip] }), /非公网/)
+  }
 })
 
 

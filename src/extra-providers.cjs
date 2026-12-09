@@ -192,7 +192,7 @@ function publicV4(address) {
   const [a, b, c] = address.split('.').map(Number)
   return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99) || (b === 2 && c === 0))) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) || (a === 203 && b === 0 && c === 113))
 }
-// Only RFC 1918 unicast is opt-in; loopback, link-local, CGNAT and other reserved ranges remain blocked.
+// Only RFC 1918 unicast can be approved; other reserved ranges remain blocked.
 function privateV4(address) {
   if (net.isIP(address) !== 4) return false
   const [a, b] = address.split('.').map(Number)
@@ -223,7 +223,14 @@ async function resolveAddresses(config, options = {}) {
     if (onAbort) signal.removeEventListener('abort', onAbort)
   }
   if (signal?.aborted) throw new Error('授权已撤销')
-  if (!Array.isArray(addresses) || !addresses.length || addresses.some(address => !publicV4(address) && !(config.request.allowPrivate === true && privateV4(address)))) throw new Error('域名解析结果包含不支持或未允许的非公网地址')
+  if (Array.isArray(addresses) && addresses.every(address => typeof address === 'string') && Array.isArray(options.approvedAddresses)) {
+    const observed = [...new Set(addresses)].sort()
+    if (observed.length !== options.approvedAddresses.length || observed.some((address, i) => address !== options.approvedAddresses[i])) {
+      throw Object.assign(new Error('域名解析地址已变化，请重新授权连接'), { code: 'EXTRA_DNS_CHANGED' })
+    }
+  }
+  const allowPrivate = config.request.allowPrivate !== false && (config.request.allowPrivate === true || options.allowPrivateForApproval === true)
+  if (!Array.isArray(addresses) || !addresses.length || addresses.some(address => !publicV4(address) && !(allowPrivate && privateV4(address)))) throw new Error('域名解析结果包含不支持或未允许的非公网地址')
   return [...new Set(addresses)].sort()
 }
 async function requestJson(config, credential, options = {}) {
@@ -231,9 +238,8 @@ async function requestJson(config, credential, options = {}) {
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
   const url = safeUrl(config.request.url, 'request.url')
   const signal = options.signal
-  const addresses = await resolveAddresses(config, options)
-  if (options.approvedAddresses && (addresses.length !== options.approvedAddresses.length || addresses.some((address, i) => address !== options.approvedAddresses[i]))) throw new Error('域名解析地址已变化，请重新授权连接')
-  if (config.request.allowPrivate === true && !options.approvedAddresses) throw new Error('内网地址需要先授权连接')
+  const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: Array.isArray(options.approvedAddresses) })
+  if (addresses.some(privateV4) && !options.approvedAddresses) throw new Error('内网地址需要先授权连接')
   const request = options.request || https.request
   return await new Promise((resolve, reject) => {
     let done = false
@@ -259,7 +265,7 @@ async function connectExtra(config, credential, confirm, transport = requestJson
   validateConfig(config)
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
   if (options.signal?.aborted) throw new Error('授权已撤销')
-  const addresses = await resolveAddresses(config, options)
+  const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: true })
   if (!(await confirm({ domain: new URL(config.request.url).hostname, header: config.auth.header, addresses }))) return null
   if (options.signal?.aborted) throw new Error('授权已撤销')
   const payload = await transport(config, credential, { ...options, approvedAddresses: addresses })
