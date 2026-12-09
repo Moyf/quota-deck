@@ -21,14 +21,13 @@ function object(value, where, allowed, required = []) {
 function string(value, where, max = 120) {
   if (typeof value !== 'string' || !value.trim() || value.trim() !== value || value.length > max || /[\u0000-\u001f\u007f]/u.test(value)) fail(where, '需要非空文本')
 }
-function safeUrl(value, where, website = false) {
+function safeUrl(value, where) {
   string(value, where, 2048)
   let url
   try { url = new URL(value) } catch { fail(where, '需要有效的 HTTPS 地址') }
   const authority = value.slice(8).split(/[/?#]/, 1)[0]
   if (!value.startsWith('https://') || /[:@]/.test(authority) || /[?#]/.test(value) || url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash || net.isIP(url.hostname) || !url.hostname.includes('.') || !/^[a-z0-9.-]+$/.test(url.hostname) || url.hostname.endsWith('.'))
     fail(where, '只允许无账号、端口、参数和片段的 HTTPS 域名地址')
-  if (website && url.pathname !== '/') fail(where, '网站地址只允许域名')
   return url
 }
 function field(value, where) {
@@ -49,7 +48,7 @@ function validateConfig(config) {
   if (typeof config.id !== 'string' || !IDENT.test(config.id) || ['glm', 'codex', 'constructor'].includes(config.id)) fail('id', '需要小写字母开头的唯一 ID，不能使用保留 ID')
   string(config.name, 'name', 60)
   if (config.visible !== undefined && typeof config.visible !== 'boolean') fail('visible', '需要布尔值')
-  if (config.website !== undefined) safeUrl(config.website, 'website', true)
+  if (config.website !== undefined) safeUrl(config.website, 'website')
   object(config.auth, 'auth', ['env', 'header', 'prefix'], ['env', 'header'])
   if (typeof config.auth.env !== 'string' || !ENV.test(config.auth.env)) fail('auth.env', '需要大写环境变量名')
   if (config.auth.header !== 'Authorization' && config.auth.header !== 'X-API-Key') fail('auth.header', '只支持 Authorization 或 X-API-Key')

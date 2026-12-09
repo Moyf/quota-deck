@@ -45,6 +45,7 @@ async function stageApp() {
     'bounded-key-file.cjs',
     'glm-key-store.cjs',
     'extra-key-store.cjs',
+    'extra-approval-store.cjs',
     'glm-provider.cjs',
     'glm-example-versions.cjs',
     'extra-history.cjs',

@@ -53,6 +53,13 @@ test('配置校验拒绝额外字段、内嵌凭据和非法映射', () => {
   assert.throws(() => validateConfig(secretKey), error => !error.message.includes('synthetic-secret'))
 })
 
+test('网站可使用 HTTPS 路径并保留地址安全限制', () => {
+  assert.doesNotThrow(() => validateConfig({ ...simple(), website: 'https://example.com/ui/credits' }))
+  for (const website of ['http://example.com/ui', 'https://user@example.com/ui', 'https://example.com:443/ui', 'https://127.0.0.1/ui', 'https://example.com/ui?x=y', 'https://example.com/ui#fragment']) {
+    assert.throws(() => validateConfig({ ...simple(), website }))
+  }
+})
+
 test('GLM 合成响应映射、错误响应及数组筛选', () => {
   assert.deepEqual(mapResponse(glm, response).windows[0], { id: 'primary', label: '5h 窗口', usedPercent: 42, resetAt: 1900000000000, periodMs: 18000000 })
   assert.throws(() => mapResponse(glm, { success: false, data: response.data }), /接口报告查询失败/)
