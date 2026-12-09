@@ -22,18 +22,18 @@ pnpm desktop:demo
 
 演示使用虚构数据，不读取账号认证、不联网。要使用真实额度：
 
-- **GLM**：运行 `pnpm desktop` 后，右键 → **额外供应商 → GLM Coding Plan → 配置 API**，粘贴并保存，再确认授权连接。Windows 和 macOS 会加密保存授权；Linux 在重启后需要重新授权。请求目标、凭据或解析地址变化后需要重新授权；也可从菜单撤销授权。Windows 和 macOS 留空保存只清除原 GLM 加密文件；曾为 JSON 示例单独保存的 Key 文件仍保留；由于无法确认其来源，不会自动用于内置 GLM，请按需重新配置。Linux 不支持弹窗保存。配置优先级：环境变量 `GLM_API_KEY` → 原 GLM 加密文件 → 项目 `.env`。不读取其他工具的认证。
+- **GLM**：运行 `pnpm desktop` 后，右键 → **额外供应商 → GLM Coding Plan → 配置 API**，粘贴并保存即可自动查询。Windows 和 macOS 留空保存只清除原 GLM 加密文件；曾为 JSON 示例单独保存的 Key 文件仍保留，不会自动用于内置 GLM。Linux 不支持弹窗保存。配置优先级：环境变量 `GLM_API_KEY` → 原 GLM 加密文件 → 项目 `.env`。不读取其他工具的认证。
 - **Codex**：先用 Codex CLI 完成 ChatGPT 登录。应用读取本机 `~/.codex/auth.json` 中已有的登录信息，不管理、刷新或写回登录文件；如果登录保存在系统凭据库里，当前版本无法读取。
 
 运行 `pnpm desktop`。右键 → **主题**可切换浅色、深色和跟随系统（默认深色），选择会自动保存。右键还可调整字号、不透明度、刷新间隔和显示哪些卡片。右下角可快速锁定窗口或触发刷新。Codex 的重置券一行显示最近一张券的到期提示和可用总数，悬浮可查看各券到期日；本周期内有券到期时，进度条上会出现菱形标记。**Codex 按天显示** 默认开启：周窗口按本地自然日切块（首尾两天不满 24h，块间画分隔线）并标出日期，今天所在的一块高亮；右键可关闭。额度请求由 Electron 主进程发出；Codex 自动跟随系统代理，GLM JSON 来源不使用系统代理。Windows 另提供绿色版压缩包（Release 页 `Quota-Deck-*-portable.zip`），解压出「Quota Deck」文件夹后直接运行其中的 exe，无需安装；本地打包命令 `pnpm pack:portable`。
 
 ## 数据与隐私
 
-认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。菜单中隐藏 GLM 和 Codex 卡片只改变显示，不停止已授权的查询；其他额外来源可在配置文件中设置 `visible: false` 来隐藏并停止请求。
+认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。菜单中隐藏 GLM 和 Codex 卡片只改变显示，不停止查询；其他额外来源可在配置文件中设置 `visible: false` 来隐藏并停止请求。
 
 布局和主题存放在 Electron 的用户数据目录 `quota-deck-community` 中。通过弹窗保存的 GLM Key 由系统加密，单独存放在同一用户数据目录，既不写入布局，也不回填到弹窗。系统加密不可用时不会降级为明文，请改用环境变量。`.env` 和构建产物不纳入 Git 或分发包；便携版也支持弹窗配置，或将 `.env` 放在 `resources/app/` 下。
 
-本地隔离测试可分别设置绝对路径 `QUOTA_DECK_USER_DATA_DIR`（应用数据）和 `QUOTA_DECK_HOME_DIR`（Codex 认证查找目录）。这两个设置不会阻止联网：配置凭据并授权后，应用仍会访问对应服务。不要为隔离测试修改 Windows 的 `USERPROFILE`，这可能导致系统目录解析失败。
+本地隔离测试可分别设置绝对路径 `QUOTA_DECK_USER_DATA_DIR`（应用数据）和 `QUOTA_DECK_HOME_DIR`（Codex 认证查找目录）。这两个设置不会阻止联网：配置凭据后，应用仍会访问对应服务。不要为隔离测试修改 Windows 的 `USERPROFILE`，这可能导致系统目录解析失败。
 
 Linux 源码运行时，由于无法确认异步加密是否使用安全密钥库，应用禁用 GLM Key 的本机加密读写，请改用 `GLM_API_KEY` 环境变量；已有加密文件不会删除或覆盖。
 
@@ -61,6 +61,6 @@ Codex 窗口优先使用接口提供的有效时长（最长 7 天）；时长�
 | `pnpm pack:desktop` | 构建 Windows 便携版，运行 `dist/desktop/Quota Deck.exe` |
 | `pnpm pack:installer` | 在原生 Windows 或 macOS 上构建当前架构的安装包，输出到 `dist/installers/` |
 
-想接入自己的额度来源？右键「额外供应商」可打开配置文件，编辑后刷新即可加载；内置 GLM 以相同的 JSON 映射和授权连接机制运行，可参考[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
+想接入自己的额度来源？右键「额外供应商」可打开配置文件，编辑后刷新即可加载；内置 GLM 以相同的 JSON 映射和连接机制运行，可参考[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
 
 [MIT License](LICENSE)

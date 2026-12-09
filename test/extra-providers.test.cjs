@@ -32,6 +32,23 @@ function fakeRequest({ status = 200, body = '{"used":2,"limit":10,"reset":60}', 
 }
 const resolve4 = async () => ['8.8.8.8']
 
+test('自动查询允许用户配置的私网并固定本次解析，拒绝保留地址', async () => {
+  const config = simple()
+  let connected = 0
+  const request = fakeRequest({ onRequest: (_url, options) => {
+    connected++
+    options.lookup('quota.example.com', {}, (_error, ip) => assert.equal(ip, '192.168.44.9'))
+  } })
+  await requestJson(config, 'synthetic-secret', { allowPrivateUnconfirmed: true, resolve4: async () => ['192.168.44.9'], request })
+  assert.equal(connected, 1)
+  for (const ip of ['127.0.0.1', '169.254.169.254', '100.64.0.1']) {
+    await assert.rejects(requestJson(config, 'synthetic-secret', { allowPrivateUnconfirmed: true, resolve4: async () => [ip], request }))
+  }
+  config.request.allowPrivate = false
+  await assert.rejects(requestJson(config, 'synthetic-secret', { allowPrivateUnconfirmed: true, resolve4: async () => ['192.168.44.9'], request }))
+  assert.equal(connected, 1)
+})
+
 test('配置校验拒绝额外字段、内嵌凭据和非法映射', () => {
   assert.equal(validateConfig(glm), glm)
   assert.equal(validateConfig({ ...glm, visible: false }).visible, false)
