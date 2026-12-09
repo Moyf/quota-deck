@@ -46,6 +46,7 @@ async function stageApp() {
     'glm-key-store.cjs',
     'extra-key-store.cjs',
     'extra-approval-store.cjs',
+    'extra-network-guard.cjs',
     'extra-request-identity.cjs',
     'glm-provider.cjs',
     'glm-example-versions.cjs',

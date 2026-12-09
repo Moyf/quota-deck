@@ -225,7 +225,7 @@ async function resolveAddresses(config, options = {}) {
   if (Array.isArray(addresses) && addresses.every(address => typeof address === 'string') && Array.isArray(options.approvedAddresses)) {
     const observed = [...new Set(addresses)].sort()
     if (observed.length !== options.approvedAddresses.length || observed.some((address, i) => address !== options.approvedAddresses[i])) {
-      throw Object.assign(new Error('域名解析地址已变化，请重新授权连接'), { code: 'EXTRA_DNS_CHANGED' })
+      throw Object.assign(new Error('域名解析地址已变化，请检查后重新配置 API'), { code: 'EXTRA_DNS_CHANGED' })
     }
   }
   const allowPrivate = config.request.allowPrivate !== false && (config.request.allowPrivate === true || options.allowPrivateForApproval === true)
@@ -237,8 +237,8 @@ async function requestJson(config, credential, options = {}) {
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
   const url = safeUrl(config.request.url, 'request.url')
   const signal = options.signal
-  const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: options.allowPrivateUnconfirmed === true || Array.isArray(options.approvedAddresses) })
-  if (addresses.some(privateV4) && !options.approvedAddresses && !options.allowPrivateUnconfirmed) throw new Error('内网地址需要先授权连接')
+  const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: Array.isArray(options.approvedAddresses) && options.allowPreviouslyApprovedPrivate === true })
+  if (addresses.some(privateV4) && !options.approvedAddresses) throw new Error('内网地址需要先建立网络绑定')
   const request = options.request || https.request
   return await new Promise((resolve, reject) => {
     let done = false
@@ -267,7 +267,7 @@ async function connectExtra(config, credential, confirm, transport = requestJson
   const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: true })
   if (!(await confirm({ domain: new URL(config.request.url).hostname, header: config.auth.header, addresses }))) return null
   if (options.signal?.aborted) throw new Error('授权已撤销')
-  const payload = await transport(config, credential, { ...options, approvedAddresses: addresses })
+  const payload = await transport(config, credential, { ...options, approvedAddresses: addresses, allowPreviouslyApprovedPrivate: true })
   if (options.signal?.aborted) throw new Error('授权已撤销')
   return mapResponse(config, payload)
 }
