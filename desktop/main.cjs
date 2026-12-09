@@ -106,7 +106,7 @@ function revokeExtra(id, { persist = true } = {}) {
   approvedExtras.delete(id)
   suspendedExtras.delete(id)
   pendingExtras.delete(id)
-  if (persist && persistentApprovals && !shutdownStarted) {
+  if (persist && persistentApprovals) {
     const job = approvalStore.clear(id)
     approvalRevocations.set(id, job)
     void job.then(() => approvalStorageFailures.delete(id), () => {
@@ -405,7 +405,7 @@ function appendHistory(records) {
 }
 
 async function refresh(context) {
-  if (refreshing) return
+  if (refreshing || shutdownStarted) return
   refreshing = true
   const sampleIntervalMs = intervalMinutes * 60000
   publish()
@@ -415,6 +415,7 @@ async function refresh(context) {
       fetchedAt = Date.now()
     } else {
       if (!smoke || context?.reloadExtra) await reloadExtraProviders()
+      if (shutdownStarted) return
       refreshExtra(glmConfig, context?.glmRequest)
       for (const config of extraProviders) refreshExtra(config, context?.extraRequest)
       const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory, skipGlm: true })
@@ -1757,6 +1758,7 @@ async function runSmoke() {
     const originalClear = approvalStore.clear
     const originalDialog = dialog.showMessageBox
     const originalQuit = app.quit
+    const originalExit = app.exit
     const originalShowInactive = win.showInactive
     let rejectClear, exitAttempts = 0, quitErrors = 0
     try {
@@ -1784,6 +1786,58 @@ async function runSmoke() {
     revokeExtra('fixture')
     await waitForRevocation('fixture')
     assert.equal(await approvalStore.consume('fixture'), null, 'retry after failure persists revocation')
+    const simulateQuitWithReload = async (duringQuit, reload = false) => {
+      const previousTail = extraReloadTail
+      const originalTrayDestroy = tray?.destroy
+      let release, exits = 0
+      const gate = new Promise(resolve => { release = resolve })
+      extraReloadTail = gate.then(async () => { if (reload) await loadExtraProviders() })
+      try {
+        app.quit = () => { exits++ }
+        app.exit = () => { exits++ }
+        dialog.showMessageBox = async () => ({ response: 0 })
+        win.showInactive = () => {}
+        if (tray) tray.destroy = () => {}
+        app.emit('before-quit', { preventDefault() {} })
+        assert.equal(shutdownStarted, true)
+        await duringQuit()
+        release()
+        const deadline = Date.now() + 5000
+        while (!quitting && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+        assert.equal(quitting, true, 'synthetic normal exit finishes')
+        assert.equal(exits, 1)
+      } finally {
+        release()
+        shutdownStarted = false
+        quitting = false
+        extraReloadTail = previousTail
+        app.quit = originalQuit
+        app.exit = originalExit
+        dialog.showMessageBox = originalDialog
+        win.showInactive = originalShowInactive
+        if (tray) tray.destroy = originalTrayDestroy
+      }
+    }
+    const grantForQuit = () => ({ config: extraProviders[0], credential: fixtureKey, identity: { config: delayedRecord.config, credential: delayedRecord.credential }, addresses: delayedRecord.addresses, controller: new AbortController() })
+    await approvalStore.save('fixture', delayedRecord)
+    approvedExtras.set('fixture', grantForQuit())
+    await simulateQuitWithReload(async () => { revokeExtra('fixture') })
+    assert.equal(await approvalStore.consume('fixture'), null, 'revocation initiated during quit is persisted')
+
+    await approvalStore.save('fixture', delayedRecord)
+    approvedExtras.set('fixture', grantForQuit())
+    await fs.writeFile(extraConfigFile, JSON.stringify([{ ...presentation, request: { ...presentation.request, url: 'https://other.example/usage' } }]))
+    await simulateQuitWithReload(async () => {}, true)
+    assert.equal(await approvalStore.consume('fixture'), null, 'sensitive reload during quit persists revocation')
+
+    extraProviders = [presentation]
+    await fs.writeFile(extraConfigFile, JSON.stringify([{ ...presentation, name: '修改后的显示名称' }]))
+    approvedExtras.set('fixture', grantForQuit())
+    await approvalStore.clear('fixture') // The in-flight refresh consumed the record.
+    await simulateQuitWithReload(async () => {}, true)
+    assert.deepEqual(await approvalStore.consume('fixture'), delayedRecord, 'presentation reload during quit retains authorization')
+    extraProviders = [presentation]
+    await fs.writeFile(extraConfigFile, JSON.stringify([presentation]))
     persistentApprovals = false
     verifyCredentials = true
     await confirmExtraProvider(extraProviders[0], allowSynthetic)
@@ -2534,19 +2588,29 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
-  const retainedApprovals = [...approvedExtras.entries()].map(([id, approval]) => ({ id, approval, revision: extraRevisions.get(id) || 0 }))
+  const retainedApprovals = [...approvedExtras.entries()].map(([id, approval]) => ({ id, approval, securityRevision: extraSecurityRevisions.get(id) || 0 }))
   const refreshJobs = [...extraRefreshes.values()].map(job => job.promise)
-  for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys()])) revokeExtra(id)
+  for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys()])) revokeExtra(id, { persist: false })
   stopGesture()
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
   const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail, ...approvalRestores]).then(async results => {
-    // A revocation may still be writing when quit starts. Check the actual
-    // jobs, not only the store's error-swallowing serialization tails.
-    results.push(...await Promise.allSettled([...approvalRevocations.values()]))
-    if (results.some(result => result.status === 'rejected') || approvalStorageFailures.size) throw new Error('授权状态未能保存')
-    return Promise.all(retainedApprovals.filter(({ id, approval, revision }) => !approval.dnsChanged && !extraConfigError && (extraRevisions.get(id) || 0) === revision + 1).map(({ id, approval }) => approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses })))
+    async function waitForAllRevocations() {
+      while (true) {
+        const jobs = [...approvalRevocations.entries()]
+        const outcomes = await Promise.allSettled(jobs.map(([, job]) => job))
+        if (outcomes.some(result => result.status === 'rejected') || approvalStorageFailures.size) throw new Error('授权撤销未能保存')
+        if (jobs.length === approvalRevocations.size && jobs.every(([id, job]) => approvalRevocations.get(id) === job)) return
+      }
+    }
+    if (results.some(result => result.status === 'rejected')) throw new Error('授权状态未能保存')
+    await waitForAllRevocations()
+    await Promise.all(retainedApprovals.map(({ id, approval, securityRevision }) => {
+      const current = () => !approval.dnsChanged && !extraConfigError && (extraSecurityRevisions.get(id) || 0) === securityRevision
+      return current() ? approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, current) : false
+    }))
+    await waitForAllRevocations()
   }) : Promise.resolve()
   void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(async results => {
     if (results[4].status === 'rejected') {
