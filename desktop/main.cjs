@@ -67,6 +67,7 @@ let keyDialogUrl
 let keyDialogProvider = null
 let keyDialogAutoConnect = null
 let smokeAutoConnectHooks = null
+let smokeQuitApprovalsHook = null
 let keySaving = false
 let tray
 let intervalMinutes = DEFAULT_INTERVAL
@@ -126,6 +127,14 @@ async function waitForRevocation(id) {
   if (!pending) return
   await pending
   if (approvalRevocations.get(id) === pending) approvalRevocations.delete(id)
+}
+async function waitForAllApprovalRevocations() {
+  while (true) {
+    const jobs = [...approvalRevocations.entries()]
+    const outcomes = await Promise.allSettled(jobs.map(([, job]) => job))
+    if (outcomes.some(result => result.status === 'rejected') || approvalStorageFailures.size) throw new Error('授权撤销未能保存')
+    if (jobs.length === approvalRevocations.size && jobs.every(([id, job]) => approvalRevocations.get(id) === job)) return
+  }
 }
 async function currentCredential(config) {
   if (config === glmConfig) {
@@ -1786,6 +1795,44 @@ async function runSmoke() {
     revokeExtra('fixture')
     await waitForRevocation('fixture')
     assert.equal(await approvalStore.consume('fixture'), null, 'retry after failure persists revocation')
+    // A revoke can arrive after approval saving has finished while layout is
+    // still being written. The final exit gate must inspect that late job too.
+    await approvalStore.save('fixture', delayedRecord)
+    approvedExtras.set('fixture', { config: extraProviders[0], credential: fixtureKey, identity: { config: delayedRecord.config, credential: delayedRecord.credential }, addresses: delayedRecord.addresses, controller: new AbortController() })
+    const priorSaving = saving
+    let releaseLayout, approvalsSettled, lateQuitErrors = 0, lateExits = 0
+    const approvalsReady = new Promise(resolve => { approvalsSettled = resolve })
+    saving = new Promise(resolve => { releaseLayout = resolve })
+    try {
+      smokeQuitApprovalsHook = approvalsSettled
+      dialog.showMessageBox = async () => { lateQuitErrors++; return { response: 0 } }
+      app.quit = () => { lateExits++ }
+      app.exit = () => { lateExits++ }
+      win.showInactive = () => {}
+      app.emit('before-quit', { preventDefault() {} })
+      await approvalsReady
+      approvalStore.clear = async () => { throw new Error('synthetic late revocation failure') }
+      revokeExtra('fixture')
+      await new Promise(resolve => setImmediate(resolve))
+      releaseLayout()
+      const deadline = Date.now() + 5000
+      while (shutdownStarted && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(shutdownStarted, false, 'late failed revoke blocks quit')
+      assert.equal(lateExits, 0)
+      assert.equal(lateQuitErrors, 1)
+    } finally {
+      releaseLayout()
+      saving = priorSaving
+      smokeQuitApprovalsHook = null
+      approvalStore.clear = originalClear
+      dialog.showMessageBox = originalDialog
+      app.quit = originalQuit
+      app.exit = originalExit
+      win.showInactive = originalShowInactive
+    }
+    revokeExtra('fixture')
+    await waitForRevocation('fixture')
+    assert.equal(await approvalStore.consume('fixture'), null, 'late failed revoke can be retried safely')
     const simulateQuitWithReload = async (duringQuit, reload = false) => {
       const previousTail = extraReloadTail
       const originalTrayDestroy = tray?.destroy
@@ -2596,24 +2643,21 @@ app.on('before-quit', (event) => {
   clearTimeout(refreshTimer)
   saveLayout()
   const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail, ...approvalRestores]).then(async results => {
-    async function waitForAllRevocations() {
-      while (true) {
-        const jobs = [...approvalRevocations.entries()]
-        const outcomes = await Promise.allSettled(jobs.map(([, job]) => job))
-        if (outcomes.some(result => result.status === 'rejected') || approvalStorageFailures.size) throw new Error('授权撤销未能保存')
-        if (jobs.length === approvalRevocations.size && jobs.every(([id, job]) => approvalRevocations.get(id) === job)) return
-      }
-    }
     if (results.some(result => result.status === 'rejected')) throw new Error('授权状态未能保存')
-    await waitForAllRevocations()
+    await waitForAllApprovalRevocations()
     await Promise.all(retainedApprovals.map(({ id, approval, securityRevision }) => {
       const current = () => !approval.dnsChanged && !extraConfigError && (extraSecurityRevisions.get(id) || 0) === securityRevision
       return current() ? approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, current) : false
     }))
-    await waitForAllRevocations()
+    await waitForAllApprovalRevocations()
   }) : Promise.resolve()
+  if (smoke && smokeQuitApprovalsHook) void saveApprovals.then(smokeQuitApprovalsHook, smokeQuitApprovalsHook)
   void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(async results => {
-    if (results[4].status === 'rejected') {
+    let approvalFailed = results[4].status === 'rejected'
+    if (!approvalFailed && persistentApprovals) {
+      try { await waitForAllApprovalRevocations() } catch { approvalFailed = true }
+    }
+    if (approvalFailed) {
       shutdownStarted = false
       publish()
       const options = { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' }
