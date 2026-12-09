@@ -20,6 +20,7 @@
   --card-border-hover: rgb(255 255 255 / 0.26);
   --chip: rgb(255 255 255 / 0.09);
   --track: rgb(255 255 255 / 0.13);
+  --bar-expected-tint: rgb(255 255 255 / 0.55);
   --bar-marker-outline: rgb(0 0 0 / 0.75);
   --shadow: rgb(0 0 0 / 0.45);
 }
@@ -38,6 +39,7 @@ body[data-theme='light'] {
   --card-border-hover: rgb(var(--ink-rgb) / 0.38);
   --chip: rgb(var(--ink-rgb) / 0.1);
   --track: rgb(var(--ink-rgb) / 0.14);
+  --bar-expected-tint: rgb(21 29 44 / 0.55);
   --bar-marker-outline: rgb(255 255 255 / 0.85);
   --shadow: rgb(21 29 44 / 0.23);
 }
@@ -289,7 +291,7 @@ body.gesture-active #surface {
   z-index: 1;
   width: 0;
   height: 100%;
-  background: rgb(var(--ink-rgb) / 0.22);
+  background: var(--bar-expected-tint);
   transition: width 400ms ease;
 }
 /* 进度条行：条本体在 .bar（overflow 负责圆角裁切），标记层是它的兄弟，可以比条更高。 */
