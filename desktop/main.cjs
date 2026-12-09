@@ -35,6 +35,7 @@ const { glmConfig, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreference
 const smoke = process.argv.includes('--smoke-test')
 const demo = smoke || process.argv.includes('--demo')
 let persistentApprovals = !smoke && process.platform !== 'linux'
+let verifyCredentials = !smoke
 app.setName(demo ? 'Quota Deck Demo' : 'Quota Deck')
 // smoke 的用户数据目录由启动脚本创建并在跑完后删除；直接运行且未指定时退回系统临时目录。
 const smokeUserData =
@@ -80,11 +81,14 @@ let displaySettingsReady = false
 let displaySettingsError = false
 const extraHistory = createExtraHistory()
 const approvedExtras = new Map()
+const suspendedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
+const extraSecurityRevisions = new Map()
 const approvalRevocations = new Map()
 const approvalStorageFailures = new Set()
+const approvalRestores = new Set()
 let extraReloadTail = Promise.resolve()
 let extraConfigTransition = false
 let extraConfigError = null
@@ -95,14 +99,22 @@ const knownConfig = config => config === glmConfig || extraProviders.includes(co
 function revokeExtra(id, { persist = true } = {}) {
   if (id !== 'glm') extraHistory.clear(id)
   extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
+  if (persist) extraSecurityRevisions.set(id, (extraSecurityRevisions.get(id) || 0) + 1)
   approvedExtras.get(id)?.controller.abort()
+  suspendedExtras.get(id)?.controller.abort()
   pendingExtras.get(id)?.controller.abort()
   approvedExtras.delete(id)
+  suspendedExtras.delete(id)
   pendingExtras.delete(id)
   if (persist && persistentApprovals && !shutdownStarted) {
     const job = approvalStore.clear(id)
     approvalRevocations.set(id, job)
-    void job.then(() => approvalStorageFailures.delete(id), () => { approvalStorageFailures.add(id); publish() })
+    void job.then(() => approvalStorageFailures.delete(id), () => {
+      const firstFailure = !approvalStorageFailures.has(id)
+      approvalStorageFailures.add(id)
+      publish()
+      if (firstFailure && win && !win.isDestroyed() && !shutdownStarted) void dialog.showMessageBox(win, { type: 'error', message: '无法保存授权撤销', detail: '本次运行已停止请求，但撤销未写入，重启后可能恢复旧授权。请先修复用户数据目录权限，再重试撤销。' })
+    })
   }
   if (!shutdownStarted && (id === 'glm' || extraProviders.some(config => config.id === id))) {
     providers[id] = { data: null, error: null, needsAuthorization: true }
@@ -326,10 +338,14 @@ function refreshExtra(config, transport = requestJson) {
   const sampleIntervalMs = intervalMinutes * 60000
   extraRefreshes.set(id, job)
   job.promise = (async () => {
+    let readyToRequest = false
     try {
-      if (persistentApprovals) {
-        await waitForRevocation(id)
-        await approvalStore.clear(id)
+      if (verifyCredentials || persistentApprovals) {
+        if (persistentApprovals) {
+          await waitForRevocation(id)
+          await approvalStore.clear(id)
+          approvalStorageFailures.delete(id)
+        }
         if (shutdownStarted || approvedExtras.get(id) !== approval) return
         let current
         try { current = await currentCredential(config) } catch {
@@ -344,11 +360,13 @@ function refreshExtra(config, transport = requestJson) {
         }
         if (shutdownStarted || approvedExtras.get(id) !== approval) return
       }
+      readyToRequest = true
       const mapped = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
       if (persistentApprovals) {
         const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && approvedExtras.get(id) === approval)
         if (!saved || shutdownStarted || approvedExtras.get(id) !== approval) return
+        approvalStorageFailures.delete(id)
       }
       const data = id === 'glm' ? adaptGlm(mapped) : mapped
       const dataAt = Date.now()
@@ -363,9 +381,11 @@ function refreshExtra(config, transport = requestJson) {
         return
       }
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
-      if (persistentApprovals) {
+      if (persistentApprovals && readyToRequest) {
         try { await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && approvedExtras.get(id) === approval) }
         catch { approvalStorageFailures.add(id) }
+      } else if (persistentApprovals) {
+        approvalStorageFailures.add(id)
       }
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
       providers[id] = { data: providers[id]?.data || null, dataAt: providers[id]?.dataAt || null, error: error.message }
@@ -525,17 +545,19 @@ async function loadExtraProviders() {
       if (old && JSON.stringify(old) === JSON.stringify(config)) { result.push(old); continue }
       if (old && requestIdentity(old) === requestIdentity(config)) {
         const id = config.id
-        const approval = approvedExtras.get(id)
+        const approval = approvedExtras.get(id) || suspendedExtras.get(id)
         const revision = (extraRevisions.get(id) || 0) + 1
         extraRevisions.set(id, revision)
         approval?.controller.abort()
         pendingExtras.get(id)?.controller.abort()
         pendingExtras.delete(id)
         approvedExtras.delete(id)
+        suspendedExtras.delete(id)
         extraHistory.clear(id)
         if (approval) {
           const replacement = { ...approval, config, controller: new AbortController() }
           if (config.visible !== false) approvedExtras.set(id, replacement)
+          else if (!persistentApprovals) suspendedExtras.set(id, replacement)
           if (persistentApprovals) await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => extraRevisions.get(id) === revision && !shutdownStarted)
         }
         providers[id] = { data: null, error: null, needsAuthorization: !approval }
@@ -553,7 +575,7 @@ async function loadExtraProviders() {
     extraProviders = result
     preferences = normalizePreferences(preferences, extraIds())
     extraConfigError = null
-    if (persistentApprovals && win) for (const config of extraProviders) {
+    if (persistentApprovals && win && !shutdownStarted) for (const config of extraProviders) {
       if (config.visible !== false && !approvedExtras.has(config.id) && !pendingExtras.has(config.id)) await restoreExtraApproval(config)
     }
     publish()
@@ -635,21 +657,37 @@ async function confirmExtraProvider(config, testHooks = {}) {
   }
 }
 
-async function restoreExtraApproval(config) {
+function restoreExtraApproval(config) {
+  const job = performRestoreExtraApproval(config)
+  approvalRestores.add(job)
+  void job.finally(() => approvalRestores.delete(job)).catch(() => {})
+  return job
+}
+async function performRestoreExtraApproval(config) {
   const id = providerId(config)
   const revision = extraRevisions.get(id)
+  const securityRevision = extraSecurityRevisions.get(id)
   if (config.visible === false || (id !== 'glm' && (extraConfigError || blockedExtraIds.has(id)))) return
+  let record
+  let installed = false
   try {
     await waitForRevocation(id)
-    const record = await approvalStore.consume(id)
+    record = await approvalStore.consume(id)
     if (!record || shutdownStarted || !knownConfig(config) || extraRevisions.get(id) !== revision) return
     const { credential, source } = await currentCredential(config)
     if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) return
     const identity = approvalIdentity(config, `${source}\0${credential}`)
     if (identity.config !== record.config || identity.credential !== record.credential || shutdownStarted || !knownConfig(config) || extraRevisions.get(id) !== revision) return
     approvedExtras.set(id, { config, credential, identity, addresses: record.addresses, controller: new AbortController() })
+    installed = true
   } catch {
     providers[id] = { data: null, error: '无法恢复已保存授权，请重新授权', needsAuthorization: true }
+  } finally {
+    // If a normal exit interrupts the initial read, preserve the consumed
+    // record; the next startup still checks identity and DNS before sending.
+    const latest = id === 'glm' ? glmConfig : extraProviders.find(item => item.id === id)
+    const presentationChanged = extraRevisions.get(id) !== revision && latest && requestIdentity(latest) === record?.config
+    if (record && !installed && extraSecurityRevisions.get(id) === securityRevision && (shutdownStarted || presentationChanged)) await approvalStore.save(id, record)
   }
 }
 
@@ -716,7 +754,7 @@ function menu() {
       { label: '撤销授权', click: async () => {
         const id = providerId(config)
         revokeExtra(id)
-        try { await waitForRevocation(id) } catch { await dialog.showMessageBox(win, { type: 'error', message: '无法保存授权撤销', detail: '本次运行已停止请求，但撤销尚未写入，重启后可能恢复旧授权。请先修复用户数据目录写入权限，再次撤销。' }) }
+        try { await waitForRevocation(id) } catch { /* revokeExtra reports the durable-write failure */ }
       } },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
@@ -1714,6 +1752,20 @@ async function runSmoke() {
     await restoreExtraApproval(extraProviders[0])
     assert.equal(approvedExtras.has('fixture'), false, 'DNS revocation survives restart')
     persistentApprovals = false
+    verifyCredentials = true
+    await confirmExtraProvider(extraProviders[0], allowSynthetic)
+    await fs.writeFile(extraConfigFile, JSON.stringify([{ ...presentation, visible: false }]))
+    await reloadExtraProviders()
+    assert.equal(approvedExtras.has('fixture'), false, 'session-only hidden source is paused')
+    await fs.writeFile(extraConfigFile, JSON.stringify([presentation]))
+    await reloadExtraProviders()
+    assert.ok(approvedExtras.has('fixture'), 'session-only hidden source retains consent when shown')
+    process.env.FIXTURE_KEY = 'different-synthetic-key'
+    let staleCredentialRequests = 0
+    await refreshExtra(extraProviders[0], async () => { staleCredentialRequests++; return { day: 1, week: 1 } })
+    assert.equal(staleCredentialRequests, 0, 'session-only mode checks current credential before requesting')
+    assert.equal(approvedExtras.has('fixture'), false)
+    verifyCredentials = false
     delete process.env.FIXTURE_KEY
     extraProviders = [extraFixture]
     await fs.writeFile(extraConfigFile, JSON.stringify(extraProviders))
@@ -2135,7 +2187,7 @@ async function runSmoke() {
     approvedExtras.set('fixture', visibleApproval)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     let hiddenRequests = 0
-    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
+    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return { day: 1, week: 2 } } })
     assert.equal(visibleApproval.controller.signal.aborted, true)
     assert.deepEqual(state().preferences.visible, ['glm'], 'a built-in card is temporarily visible')
     await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'glm'`)
@@ -2149,13 +2201,14 @@ async function runSmoke() {
     refreshExtra(extraProviders[0], async () => { hiddenRequests++; return {} })
     assert.equal(hiddenRequests, 0)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: true }] }))
-    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return {} } })
+    await refreshWithGlm({ ...stubContext, reloadExtra: true, extraRequest: async () => { hiddenRequests++; return { day: 1, week: 2 } } })
+    await extraRefreshes.get('fixture')?.promise
     assert.deepEqual(state().preferences.visible, ['fixture'], 'unhide restores the saved choice')
     await probeWhen(`p => p.dom.cardOrder.length === 1 && p.dom.cardOrder[0] === 'fixture'`)
     assert.deepEqual(preferences.visible, ['fixture'])
-    assert.equal(approvedExtras.has('fixture'), false)
+    assert.equal(approvedExtras.has('fixture'), true, 'unhide retains the previous authorization')
     assert.equal(state().extraProviders.find(item => item.id === 'fixture').display.balance, true, 'view override survives hiding and revocation')
-    assert.equal(hiddenRequests, 0)
+    assert.equal(hiddenRequests, 1, 'unhide resumes the previously authorized refresh')
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     await reloadExtraProviders()
     visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
@@ -2406,6 +2459,7 @@ async function start() {
   publish()
   if (!smoke) {
     if (!demo && persistentApprovals) for (const config of [glmConfig, ...extraProviders]) await restoreExtraApproval(config)
+    if (shutdownStarted) return
     show()
     scheduleNextRefresh()
     void refresh()
@@ -2454,8 +2508,19 @@ app.on('before-quit', (event) => {
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail]).then(() => Promise.all(retainedApprovals.filter(({ id, approval, revision }) => !approval.dnsChanged && !extraConfigError && (extraRevisions.get(id) || 0) === revision + 1).map(({ id, approval }) => approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses })))) : Promise.resolve()
-  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(() => {
+  const saveApprovals = persistentApprovals ? Promise.allSettled([...refreshJobs, extraReloadTail, ...approvalRestores]).then(results => {
+    if (results.some(result => result.status === 'rejected') || approvalStorageFailures.size) throw new Error('授权状态未能保存')
+    return Promise.all(retainedApprovals.filter(({ id, approval, revision }) => !approval.dnsChanged && !extraConfigError && (extraRevisions.get(id) || 0) === revision + 1).map(({ id, approval }) => approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses })))
+  }) : Promise.resolve()
+  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending()]).then(async results => {
+    if (results[4].status === 'rejected' && win && !win.isDestroyed()) {
+      shutdownStarted = false
+      publish()
+      show()
+      await dialog.showMessageBox(win, { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' })
+      scheduleNextRefresh()
+      return
+    }
     quitting = true
     tray?.destroy()
     if (smoke) app.exit(process.exitCode || 0)

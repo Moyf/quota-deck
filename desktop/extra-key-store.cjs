@@ -76,7 +76,7 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
       await fs.rename(temp, file)
     }
   }
-  async function readBound(config) {
+  async function readBound(config, { strictLegacy = false } = {}) {
       const current = await marker(config.id)
       if (!current?.token) return ''
       const text = await makeStore(encryptedPath(config.id, current.token), safeStorage).read()
@@ -88,6 +88,10 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
         // Upgrade only after the complete legacy identity has matched; the
         // encrypted file is atomically replaced by the underlying key store.
         await makeStore(encryptedPath(config.id, current.token), safeStorage).write(JSON.stringify({ version: 2, token: current.token, identity: identity(config), key: data.key }))
+      } else if (data.version === 1 && strictLegacy) {
+        const error = new Error('旧版密钥绑定需要原配置才能安全升级')
+        error.code = 'LEGACY_BINDING_UNVERIFIED'
+        throw error
       } else if (data.version !== 2 || data.identity !== identity(config)) return ''
       return data.key
   }
@@ -163,9 +167,10 @@ function createExtraKeyStore(dir, safeStorage, makeStore = createGlmKeyStore) {
               // Persist an observed change before recovery: cleanup may fail or be interrupted.
               if (old?.token && !old.invalidated) {
                 let matches = false
-                try { matches = active.has(id) && Boolean(await readBound(active.get(id))) }
+                try { matches = active.has(id) && Boolean(await readBound(active.get(id), { strictLegacy: true })) }
                 catch (error) {
                   if (error.code === 'EXTRA_KEY_MARKER_UNREADABLE') throw error
+                  if (error.code === 'LEGACY_BINDING_UNVERIFIED') { quarantined.add(id); unverified.add(id); return }
                   if (old.phase) await invalidate(id, old)
                   throw error
                 }
