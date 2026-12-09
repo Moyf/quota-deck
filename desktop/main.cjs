@@ -7,7 +7,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell, nativeTheme } = require('electron')
 const { fetchQuota } = require('../src/quota.cjs')
-const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra } = require('../src/extra-providers.cjs')
+const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra, privateV4 } = require('../src/extra-providers.cjs')
 const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const { createExtraKeyStore } = require('./extra-key-store.cjs')
@@ -310,6 +310,10 @@ function refreshExtra(config, transport = requestJson) {
       publish()
     } catch (error) {
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
+      if (error.code === 'EXTRA_DNS_CHANGED') {
+        revokeExtra(id)
+        return
+      }
       providers[id] = { data: providers[id]?.data || null, dataAt: providers[id]?.dataAt || null, error: error.message }
       publish()
     } finally {
@@ -523,7 +527,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
       const answer = await messageBox({
         type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
         message: `允许 ${id === 'glm' ? 'GLM Coding Plan' : config.name} 查询额度？`,
-        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
+        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}${addresses.some(privateV4) ? '\n包含私有网络地址，请确认该服务及网络可信。' : ''}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
       })
       return answer.response === 1 && (id === 'glm' || !extraConfigTransition) && pendingExtras.get(id) === approval && knownConfig(config)
     }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
@@ -1724,6 +1728,43 @@ async function runSmoke() {
     deferred[0]({ day: 99, week: 22 })
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(providers.fixture.data.windows[0].usedPercent, 31, 'stale approval cannot overwrite newer data')
+
+    // A late DNS-change error from an old approval must not revoke a new one.
+    let failOldRefresh
+    const oldJob = refreshExtra(extraFixture, () => new Promise((_, reject) => { failOldRefresh = reject }))
+    const confirmHooks = {
+      resolve4: async () => ['8.8.8.8'],
+      messageBox: async () => ({ response: 1 }),
+      transport: async () => ({ day: 14, week: 22 })
+    }
+    await confirmExtraProvider(extraFixture, confirmHooks)
+    const newApproval = approvedExtras.get('fixture')
+    failOldRefresh(Object.assign(new Error('synthetic address change'), { code: 'EXTRA_DNS_CHANGED' }))
+    await oldJob
+    assert.equal(approvedExtras.get('fixture'), newApproval, 'stale failure cannot revoke a newer approval')
+
+    const glmApprovalBeforeDnsChange = approvedExtras.get('glm')
+    const glmDataBeforeDnsChange = providers.glm
+    let dnsRequests = 0
+    const changedDns = (config, credential, options) => requestJson(config, credential, {
+      ...options, resolve4: async () => ['127.0.0.1'],
+      request: () => { dnsRequests++; throw new Error('unexpected request') }
+    })
+    await refreshExtra(extraFixture, changedDns)
+    assert.equal(dnsRequests, 0)
+    assert.equal(newApproval.controller.signal.aborted, true)
+    assert.equal(approvedExtras.has('fixture'), false, 'changed DNS revokes authorization')
+    assert.equal(providers.fixture.data, null, 'changed DNS clears the stale snapshot')
+    assert.equal(providers.fixture.needsAuthorization, true)
+    assert.equal(approvedExtras.get('glm'), glmApprovalBeforeDnsChange, 'another provider keeps its authorization')
+    assert.equal(providers.glm, glmDataBeforeDnsChange)
+    await refreshExtra(extraFixture, () => { dnsRequests++; throw new Error('unexpected request') })
+    assert.equal(dnsRequests, 0, 'restoring the old address does not restore authorization')
+    let reconsents = 0
+    await confirmExtraProvider(extraFixture, { ...confirmHooks, messageBox: async options => { if (options.type === 'warning') reconsents++; return { response: 1 } } })
+    assert.equal(reconsents, 1)
+    assert.ok(approvedExtras.has('fixture'), 'explicit confirmation grants a new approval')
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 14)
 
     // Exercise configuration reload and credential-save paths while DNS is stalled.
     let resolveDns
