@@ -426,7 +426,7 @@ function updateWindowMeta(node, now) {
 
 function providerNote(provider) {
   if (!provider) return { kind: 'pending', text: '等待数据…' }
-  if (provider.needsAuthorization) return { kind: 'error', text: '请先在右键-额外供应商中配置 API 并授权连接！' }
+  if (provider.needsAuthorization) return { kind: 'error', text: '请先在右键-额外供应商中配置 API。' }
   if (provider.error && !provider.data)
     return { kind: 'error', text: provider.error === '请在右键菜单配置 API Key'
       ? provider.error

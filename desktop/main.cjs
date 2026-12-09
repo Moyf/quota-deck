@@ -34,7 +34,7 @@ const { glmConfig, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreference
 
 const smoke = process.argv.includes('--smoke-test')
 const demo = smoke || process.argv.includes('--demo')
-let persistentApprovals = !smoke && process.platform !== 'linux'
+let persistentApprovals = false
 let verifyCredentials = !smoke
 app.setName(demo ? 'Quota Deck Demo' : 'Quota Deck')
 // smoke 的用户数据目录由启动脚本创建并在跑完后删除；直接运行且未指定时退回系统临时目录。
@@ -85,6 +85,8 @@ const approvedExtras = new Map()
 const suspendedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
+const automaticExtraRefreshes = new Map()
+const automaticCredentialIdentities = new Map()
 const extraRevisions = new Map()
 const extraSecurityRevisions = new Map()
 const approvalRevocations = new Map()
@@ -98,6 +100,9 @@ const extraIds = () => extraProviders.map(config => config.id)
 const providerId = config => config === glmConfig ? 'glm' : config.id
 const knownConfig = config => config === glmConfig || extraProviders.includes(config)
 function revokeExtra(id, { persist = true } = {}) {
+  automaticExtraRefreshes.get(id)?.controller.abort()
+  automaticExtraRefreshes.delete(id)
+  automaticCredentialIdentities.delete(id)
   if (id !== 'glm') extraHistory.clear(id)
   extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
   if (persist) extraSecurityRevisions.set(id, (extraSecurityRevisions.get(id) || 0) + 1)
@@ -336,6 +341,70 @@ function scheduleNextRefresh() {
   publish()
 }
 
+// Resolve credentials for each refresh and discard work superseded by a
+// configuration or key change. The transport pins DNS for each request.
+function refreshExtraAutomatically(config, transport = requestJson, readCredential = currentCredential) {
+  const id = providerId(config)
+  const savingThisKey = () => keySaving && keyDialogProvider && providerId(keyDialogProvider) === id
+  if (shutdownStarted || savingThisKey() || config.visible === false || !knownConfig(config) ||
+      (id !== 'glm' && (extraConfigError || extraConfigTransition || blockedExtraIds.has(id)))) return
+  const previous = automaticExtraRefreshes.get(id)
+  if (previous?.config === config) return previous.promise
+  previous?.controller.abort()
+  const job = { config, controller: new AbortController() }
+  const revision = extraRevisions.get(id)
+  const current = () => !shutdownStarted && !savingThisKey() && !job.controller.signal.aborted &&
+    automaticExtraRefreshes.get(id) === job && extraRevisions.get(id) === revision && knownConfig(config) &&
+    (id === 'glm' || (!extraConfigTransition && !extraConfigError && !blockedExtraIds.has(id)))
+  automaticExtraRefreshes.set(id, job)
+  job.promise = (async () => {
+    try {
+      let credential, source
+      try { ({ credential, source } = await readCredential(config)) }
+      catch {
+        if (current()) { providers[id] = { data: null, error: '无法读取本机保存的 API Key，请检查密钥配置' }; automaticCredentialIdentities.delete(id) }
+        throw new Error('无法读取本机保存的 API Key，请检查密钥配置')
+      }
+      if (!current()) return
+      if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
+        automaticCredentialIdentities.delete(id)
+        providers[id] = { data: null, error: '请在右键菜单配置 API Key' }
+        publish()
+        return
+      }
+      const identity = approvalIdentity(config, `${source}\0${credential}`).credential
+      if (automaticCredentialIdentities.has(id) && automaticCredentialIdentities.get(id) !== identity) {
+        providers[id] = { data: null, error: null }
+        extraHistory.clear(id)
+      }
+      automaticCredentialIdentities.set(id, identity)
+      const mapped = mapResponse(config, await transport(config, credential, {
+        signal: job.controller.signal, allowPrivateUnconfirmed: true
+      }))
+      if (!current()) return
+      const data = id === 'glm' ? adaptGlm(mapped) : mapped
+      const dataAt = Date.now()
+      providers[id] = { data, dataAt, error: null }
+      if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, data.windows, dataAt, intervalMinutes * 60000)
+      if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs: intervalMinutes * 60000, provider: id, data }])
+      if (current()) publish()
+    } catch (error) {
+      if (!current()) return
+      providers[id] = { data: providers[id]?.data || null, dataAt: providers[id]?.dataAt || null, error: error.message }
+      publish()
+    } finally {
+      if (automaticExtraRefreshes.get(id) === job) automaticExtraRefreshes.delete(id)
+      if (extraConfigTransition && !shutdownStarted && id !== 'glm') {
+        void extraReloadTail.then(() => {
+          const latest = extraProviders.find(item => item.id === id)
+          if (latest && !automaticExtraRefreshes.has(id)) void refreshExtraAutomatically(latest)
+        })
+      }
+    }
+  })()
+  return job.promise
+}
+
 // Extra providers never hold up built-in results or the next scheduled refresh.
 // Repeated refreshes share an in-flight request for the same approval; a new
 // approval may start immediately, but an older completion cannot replace it.
@@ -425,8 +494,13 @@ async function refresh(context) {
     } else {
       if (!smoke || context?.reloadExtra) await reloadExtraProviders()
       if (shutdownStarted) return
-      refreshExtra(glmConfig, context?.glmRequest)
-      for (const config of extraProviders) refreshExtra(config, context?.extraRequest)
+      if (smoke) {
+        refreshExtra(glmConfig, context?.glmRequest)
+        for (const config of extraProviders) refreshExtra(config, context?.extraRequest)
+      } else {
+        refreshExtraAutomatically(glmConfig)
+        for (const config of extraProviders) refreshExtraAutomatically(config)
+      }
       const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory, skipGlm: true })
       const now = Date.now()
       const records = []
@@ -555,6 +629,8 @@ async function loadExtraProviders() {
       if (old && JSON.stringify(old) === JSON.stringify(config)) { result.push(old); continue }
       if (old && requestIdentity(old) === requestIdentity(config)) {
         const id = config.id
+        automaticExtraRefreshes.get(id)?.controller.abort()
+        automaticExtraRefreshes.delete(id)
         const approval = approvedExtras.get(id) || suspendedExtras.get(id)
         const revision = (extraRevisions.get(id) || 0) + 1
         extraRevisions.set(id, revision)
@@ -760,12 +836,7 @@ function menu() {
     ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       ...(config !== glmConfig && blockedExtraIds.has(config.id) ? [{ label: '密钥绑定无法读取，配置未生效，请检查用户目录后刷新', enabled: false }] : []),
       { label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
-      { label: '授权并测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void confirmExtraProvider(config) },
-      { label: '撤销授权', click: async () => {
-        const id = providerId(config)
-        revokeExtra(id)
-        try { await waitForRevocation(id) } catch { /* revokeExtra reports the durable-write failure */ }
-      } },
+      { label: '测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void refreshExtraAutomatically(config) },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
         ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
@@ -950,7 +1021,8 @@ async function openGlmKeyDialog(extraConfig = null) {
   dialog.on('closed', () => {
     const config = keyDialogAutoConnect
     keyDialog = null; keyDialogProvider = null; keyDialogAutoConnect = null
-    if (config && (!smoke || smokeAutoConnectHooks)) void confirmExtraProvider(config, smokeAutoConnectHooks || {})
+    if (config && !smoke) void refreshExtraAutomatically(config)
+    else if (config && smokeAutoConnectHooks) void confirmExtraProvider(config, smokeAutoConnectHooks)
   })
   try {
     await dialog.loadFile(keyDialogFile, { query })
@@ -1970,7 +2042,7 @@ async function runSmoke() {
       const start = Date.now()
       const check = () => {
         const note = document.querySelector('[data-provider="fixture"] .note')
-        if (note && note.textContent === '请先在右键-额外供应商中配置 API 并授权连接！') return resolve()
+        if (note && note.textContent === '请先在右键-额外供应商中配置 API。') return resolve()
         if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
         setTimeout(check, 50)
       }
@@ -2176,7 +2248,7 @@ async function runSmoke() {
       assert.equal(extraProviders.find(item => item.id === 'fixture'), replacement, 'unreadable marker prevents accepting changed identity')
       assert.ok(extraProviders.some(item => item.id === 'independent'), 'other provider remains available')
       const fixtureMenu = menu().items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === replacement.name).submenu.items
-      assert.equal(fixtureMenu.find(item => item.label === '授权并测试连接').enabled, false)
+      assert.equal(fixtureMenu.find(item => item.label === '测试连接').enabled, false)
       assert.ok(fixtureMenu.some(item => item.label.includes('密钥绑定无法读取')))
       await confirmExtraProvider(replacement, { messageBox: async () => { throw new Error('unverified identity cannot request consent') } })
     } finally { fs.open = openBeforeReadFailure }
@@ -2248,7 +2320,7 @@ async function runSmoke() {
         const start = Date.now()
         const check = () => {
           const note = document.querySelector('[data-provider="fixture"] .note')
-          if (note && note.textContent === '请先在右键-额外供应商中配置 API 并授权连接！') return resolve()
+          if (note && note.textContent === '请先在右键-额外供应商中配置 API。') return resolve()
           if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
           setTimeout(check, 50)
         }
@@ -2391,6 +2463,34 @@ async function runSmoke() {
         else process.env.QUOTA_DECK_SMOKE_ONLY_KEY = previousEnv
       }
     }
+  }
+  {
+    await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [extraFixture] }))
+    await reloadExtraProviders()
+    const config = extraProviders[0]
+    const read = async () => ({ credential: 'synthetic-key', source: 'fixture' })
+    let calls = 0
+    const transport = async (_config, _key, options) => {
+      calls++
+      assert.equal(options.allowPrivateUnconfirmed, true)
+      return { day: 14, week: 22 }
+    }
+    await refreshExtraAutomatically(config, transport, read)
+    assert.equal(calls, 1, 'configured provider refreshes without confirmation')
+    assert.equal(providers.fixture.data.windows[0].usedPercent, 14)
+    await refreshExtraAutomatically(config, async () => { throw new Error('synthetic failure') }, read)
+    assert.equal(providers.fixture.error, 'synthetic failure', 'connection errors appear on the card')
+    let release
+    const pending = refreshExtraAutomatically(config, () => new Promise(resolve => { release = resolve }), read)
+    await new Promise(resolve => setImmediate(resolve))
+    revokeExtra('fixture')
+    release({ day: 99, week: 99 })
+    await pending
+    assert.equal(providers.fixture.data, null, 'a revoked request cannot publish stale data')
+    await refreshExtraAutomatically(config, transport, async () => ({ credential: '', source: 'fixture' }))
+    assert.match(providers.fixture.error, /配置 API Key/)
+    await refreshExtraAutomatically(config, transport, read)
+    assert.equal(calls, 2, 'refresh resumes after a credential is configured')
   }
   console.log('Quota Deck: layout and encrypted GLM key storage verified')
   if (failures.length) {
@@ -2637,7 +2737,7 @@ app.on('before-quit', (event) => {
   shutdownStarted = true
   const retainedApprovals = [...approvedExtras.entries()].map(([id, approval]) => ({ id, approval, securityRevision: extraSecurityRevisions.get(id) || 0 }))
   const refreshJobs = [...extraRefreshes.values()].map(job => job.promise)
-  for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys()])) revokeExtra(id, { persist: false })
+  for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys(), ...automaticExtraRefreshes.keys()])) revokeExtra(id, { persist: false })
   stopGesture()
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)

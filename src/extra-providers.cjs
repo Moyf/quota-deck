@@ -237,8 +237,8 @@ async function requestJson(config, credential, options = {}) {
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
   const url = safeUrl(config.request.url, 'request.url')
   const signal = options.signal
-  const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: Array.isArray(options.approvedAddresses) })
-  if (addresses.some(privateV4) && !options.approvedAddresses) throw new Error('内网地址需要先授权连接')
+  const addresses = await resolveAddresses(config, { ...options, allowPrivateForApproval: options.allowPrivateUnconfirmed === true || Array.isArray(options.approvedAddresses) })
+  if (addresses.some(privateV4) && !options.approvedAddresses && !options.allowPrivateUnconfirmed) throw new Error('内网地址需要先授权连接')
   const request = options.request || https.request
   return await new Promise((resolve, reject) => {
     let done = false
