@@ -90,6 +90,7 @@ const extraRefreshes = new Map()
 const automaticExtraRefreshes = new Map()
 const automaticCredentialIdentities = new Map()
 const manualExtraTests = new Set()
+const deferredExtraRefreshes = new Map()
 const extraRevisions = new Map()
 const extraSecurityRevisions = new Map()
 const approvalRevocations = new Map()
@@ -349,8 +350,12 @@ function scheduleNextRefresh() {
 function refreshExtraAutomatically(config, transport = requestJson, readCredential = currentCredential, resolve = resolveAddresses) {
   const id = providerId(config)
   const savingThisKey = () => keySaving && keyDialogProvider && providerId(keyDialogProvider) === id
-  if (shutdownStarted || savingThisKey() || manualExtraTests.has(id) || config.visible === false || !knownConfig(config) ||
-      (id !== 'glm' && (extraConfigError || extraConfigTransition || blockedExtraIds.has(id)))) return
+  if (shutdownStarted || savingThisKey() || config.visible === false || !knownConfig(config)) return
+  if (manualExtraTests.has(id)) {
+    deferredExtraRefreshes.set(id, { config, transport, readCredential, resolve, revision: extraRevisions.get(id) })
+    return
+  }
+  if (id !== 'glm' && (extraConfigError || extraConfigTransition || blockedExtraIds.has(id))) return
   const previous = automaticExtraRefreshes.get(id)
   if (previous?.config === config) return previous.promise
   previous?.controller.abort()
@@ -422,6 +427,8 @@ function testExtraConnection(config) {
   return (async () => {
     let candidate = config
     let resolving = false
+    let current = () => false
+    let shouldRefresh = false
     try {
       if (id !== 'glm') {
         await reloadExtraProviders()
@@ -431,21 +438,33 @@ function testExtraConnection(config) {
           keySaving || (id !== 'glm' && (extraConfigError || extraConfigTransition || blockedExtraIds.has(id)))) return
       revokeExtra(id, { persist: false })
       const revision = extraRevisions.get(id)
-      const current = () => !shutdownStarted && !keySaving && manualExtraTests.has(id) &&
+      current = () => !shutdownStarted && !keySaving && manualExtraTests.has(id) &&
         extraRevisions.get(id) === revision && knownConfig(candidate) &&
         (id === 'glm' || (!extraConfigError && !extraConfigTransition && !blockedExtraIds.has(id)))
       resolving = true
       const addresses = await resolveAddresses(candidate, { allowPrivateForApproval: id !== 'glm' })
       resolving = false
       if (!current() || !(await networkGuard.rebind(id, candidate, addresses, current)) || !current()) return
-      manualExtraTests.delete(id)
-      return refreshExtraAutomatically(candidate)
+      shouldRefresh = true
     } catch (error) {
-      if (!shutdownStarted && candidate && knownConfig(candidate)) {
+      if (current()) {
         providers[id] = { data: null, error: resolving ? error.message : '无法保存网络绑定，请检查用户数据目录权限' }
         publish()
       }
-    } finally { manualExtraTests.delete(id) }
+    } finally {
+      manualExtraTests.delete(id)
+      const deferred = deferredExtraRefreshes.get(id)
+      deferredExtraRefreshes.delete(id)
+      if (deferred && deferred.revision === extraRevisions.get(id)) {
+        const refreshDeferred = () => {
+          const latest = id === 'glm' ? glmConfig : extraProviders.find(item => item.id === id)
+          if (!latest || extraRevisions.get(id) !== deferred.revision || requestIdentity(latest) !== requestIdentity(deferred.config)) return
+          return refreshExtraAutomatically(latest, deferred.transport, deferred.readCredential, deferred.resolve)
+        }
+        return id !== 'glm' && extraConfigTransition ? extraReloadTail.then(refreshDeferred) : refreshDeferred()
+      }
+      if (shouldRefresh) return refreshExtraAutomatically(candidate)
+    }
   })()
 }
 
