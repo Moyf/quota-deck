@@ -163,8 +163,8 @@ async function fetchJson(ctx, url, headers) {
     throw new Error('网络请求失败')
   }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403)
-      throw new Error(`认证失败（HTTP ${response.status}，key 无效或过期）`)
+    if (response.status === 401) throw new Error('认证失败（HTTP 401）')
+    if (response.status === 403) throw new Error('访问被拒绝（HTTP 403），请检查账号权限或网络环境')
     throw new Error(`HTTP ${response.status}`)
   }
   try {
