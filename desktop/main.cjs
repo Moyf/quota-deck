@@ -11,6 +11,7 @@ const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra, priv
 const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
 const { createExtraKeyStore } = require('./extra-key-store.cjs')
+const { createExtraApprovalStore, approvalIdentity } = require('./extra-approval-store.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
@@ -46,6 +47,7 @@ const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json
 const displayStore = createExtraDisplayStore(path.join(app.getPath('userData'), 'extra-provider-views.json'))
 const glmKeyStore = createGlmKeyStore(path.join(app.getPath('userData'), 'glm-key.enc'), safeStorage)
 const extraKeyStore = createExtraKeyStore(app.getPath('userData'), safeStorage)
+const approvalStore = createExtraApprovalStore(app.getPath('userData'), safeStorage)
 const historyScopeStore = createHistoryScopeStore(path.join(app.getPath('userData'), 'history-scope.enc'), safeStorage)
 const keyDialogFile = path.join(__dirname, 'glm-key.html')
 const iconDir = path.join(__dirname, '..', 'assets')
@@ -79,6 +81,7 @@ const approvedExtras = new Map()
 const pendingExtras = new Map()
 const extraRefreshes = new Map()
 const extraRevisions = new Map()
+const approvalRevocations = new Map()
 let extraReloadTail = Promise.resolve()
 let extraConfigTransition = false
 let extraConfigError = null
@@ -86,17 +89,38 @@ let duplicateGlmExample = false
 const extraIds = () => extraProviders.map(config => config.id)
 const providerId = config => config === glmConfig ? 'glm' : config.id
 const knownConfig = config => config === glmConfig || extraProviders.includes(config)
-function revokeExtra(id) {
+function revokeExtra(id, { persist = true } = {}) {
   if (id !== 'glm') extraHistory.clear(id)
   extraRevisions.set(id, (extraRevisions.get(id) || 0) + 1)
   approvedExtras.get(id)?.controller.abort()
   pendingExtras.get(id)?.controller.abort()
   approvedExtras.delete(id)
   pendingExtras.delete(id)
+  if (persist && !smoke && !shutdownStarted) {
+    const job = approvalStore.clear(id)
+    approvalRevocations.set(id, job)
+    void job.catch(() => {})
+  }
   if (!shutdownStarted && (id === 'glm' || extraProviders.some(config => config.id === id))) {
     providers[id] = { data: null, error: null, needsAuthorization: true }
     publish()
   }
+}
+async function waitForRevocation(id) {
+  const pending = approvalRevocations.get(id)
+  if (!pending) return
+  await pending
+  if (approvalRevocations.get(id) === pending) approvalRevocations.delete(id)
+}
+async function currentCredential(config) {
+  if (config === glmConfig) {
+    const result = await loadGlmCredential({ env: process.env, readStored: glmKeyStore.read, readFile: file => fs.readFile(file, 'utf8'), projectDir: path.resolve(__dirname, '..') })
+    return { credential: result.key, source: result.source }
+  }
+  let credential = process.env[config.auth.env]
+  let source = `环境变量 ${config.auth.env}`
+  if (!credential) { credential = await extraKeyStore.read(config); source = '本机加密保存的 API Key' }
+  return { credential, source }
 }
 let refreshing = false
 let refreshAfterCurrent = false
@@ -300,8 +324,29 @@ function refreshExtra(config, transport = requestJson) {
   extraRefreshes.set(id, job)
   job.promise = (async () => {
     try {
+      if (!smoke) {
+        await waitForRevocation(id)
+        await approvalStore.clear(id)
+        if (shutdownStarted || approvedExtras.get(id) !== approval) return
+        let current
+        try { current = await currentCredential(config) } catch {
+          revokeExtra(id)
+          await waitForRevocation(id)
+          return
+        }
+        if (typeof current.credential !== 'string' || approvalIdentity(config, `${current.source}\0${current.credential}`).credential !== approval.identity.credential) {
+          revokeExtra(id)
+          await waitForRevocation(id)
+          return
+        }
+        if (shutdownStarted || approvedExtras.get(id) !== approval) return
+      }
       const mapped = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
+      if (!smoke) {
+        const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && approvedExtras.get(id) === approval)
+        if (!saved || shutdownStarted || approvedExtras.get(id) !== approval) return
+      }
       const data = id === 'glm' ? adaptGlm(mapped) : mapped
       const dataAt = Date.now()
       providers[id] = { data, dataAt, error: null }
@@ -455,7 +500,10 @@ async function loadExtraProviders() {
     const nextById = new Map(next.map(config => [config.id, config]))
     for (const old of extraProviders) {
       const candidate = nextById.get(old.id)
-      if (!candidate || JSON.stringify(old) !== JSON.stringify(candidate)) revokeExtra(old.id)
+      if (!candidate || JSON.stringify(old) !== JSON.stringify(candidate)) {
+        revokeExtra(old.id)
+        await waitForRevocation(old.id)
+      }
     }
     const blocked = await extraKeyStore.reconcile(next)
     blockedExtraIds = blocked
@@ -465,12 +513,12 @@ async function loadExtraProviders() {
       const old = previous.get(config.id)
       previous.delete(config.id)
       if (old && JSON.stringify(old) === JSON.stringify(config)) return old
-      revokeExtra(config.id)
+      revokeExtra(config.id, { persist: false })
       providers[config.id] = { data: null, error: null, needsAuthorization: true }
       return config
     })
     for (const [id, old] of previous) {
-      revokeExtra(id)
+      revokeExtra(id, { persist: false })
       if (blocked.has(id)) result.push(old)
       else delete providers[id]
     }
@@ -496,6 +544,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
   let credential
   let source
   try {
+    await waitForRevocation(id)
     if (id === 'glm') {
       const result = await loadGlmCredential({ env: testHooks.env || process.env, readStored: testHooks.readStored || glmKeyStore.read,
         readFile: testHooks.readFile || (file => fs.readFile(file, 'utf8')), projectDir: path.resolve(__dirname, '..') })
@@ -518,7 +567,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
     return
   }
   const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
-  const approval = { config, credential, controller: new AbortController() }
+  const approval = { config, credential, identity: approvalIdentity(config, `${source}\0${credential}`), controller: new AbortController() }
   const sampleIntervalMs = intervalMinutes * 60000
   pendingExtras.set(id, approval)
   try {
@@ -527,12 +576,16 @@ async function confirmExtraProvider(config, testHooks = {}) {
       const answer = await messageBox({
         type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
         message: `允许 ${id === 'glm' ? 'GLM Coding Plan' : config.name} 查询额度？`,
-        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}${addresses.some(privateV4) ? '\n包含私有网络地址，请确认该服务及网络可信。' : ''}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。本次运行后续刷新也会访问该域名。`
+        detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}${addresses.some(privateV4) ? '\n包含私有网络地址，请确认该服务及网络可信。' : ''}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。授权会加密保存，重启后仍会向确认过的地址发送请求；配置、密钥或地址发生变化须重新授权。`
       })
       return answer.response === 1 && (id === 'glm' || !extraConfigTransition) && pendingExtras.get(id) === approval && knownConfig(config)
     }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
     if (pendingExtras.get(id) !== approval) return
     if (!data) { revokeExtra(id); return }
+    if (!smoke) {
+      const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && pendingExtras.get(id) === approval && knownConfig(config))
+      if (!saved || pendingExtras.get(id) !== approval) return
+    }
     pendingExtras.delete(id)
     approvedExtras.set(id, approval)
     const displayData = id === 'glm' ? adaptGlm(data) : data
@@ -548,6 +601,24 @@ async function confirmExtraProvider(config, testHooks = {}) {
     providers[id] = { data: null, error: error.message }
     publish()
     await messageBox({ type: 'error', message: '连接或映射测试失败', detail: error.message })
+  }
+}
+
+async function restoreExtraApproval(config) {
+  const id = providerId(config)
+  const revision = extraRevisions.get(id)
+  if (config.visible === false || (id !== 'glm' && (extraConfigError || blockedExtraIds.has(id)))) return
+  try {
+    await waitForRevocation(id)
+    const record = await approvalStore.consume(id)
+    if (!record || shutdownStarted || !knownConfig(config) || extraRevisions.get(id) !== revision) return
+    const { credential, source } = await currentCredential(config)
+    if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) return
+    const identity = approvalIdentity(config, `${source}\0${credential}`)
+    if (identity.config !== record.config || identity.credential !== record.credential || shutdownStarted || !knownConfig(config) || extraRevisions.get(id) !== revision) return
+    approvedExtras.set(id, { config, credential, identity, addresses: record.addresses, controller: new AbortController() })
+  } catch {
+    providers[id] = { data: null, error: '无法恢复已保存授权，请重新授权', needsAuthorization: true }
   }
 }
 
@@ -581,10 +652,41 @@ function menu() {
   return Menu.buildFromTemplate([
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { label: '立即刷新', click: refreshNow },
+    {
+      label: '刷新间隔',
+      submenu: INTERVAL_CHOICES.map((minutes) => ({
+        label: `${minutes} 分钟`,
+        type: 'radio',
+        checked: intervalMinutes === minutes,
+        click: () => setIntervalMinutes(minutes)
+      }))
+    },
+    { type: 'separator' },
+    {
+      label: '显示供应商',
+      submenu: [...PROVIDER_IDS, ...extraIds()].map((id) => ({
+        label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
+        type: 'checkbox',
+        checked: effectiveVisible(preferences.visible, extraProviders).includes(id),
+        enabled: !extraProviders.some(config => config.id === id && config.visible === false),
+        click: () => toggleProviderVisibility(id)
+      }))
+    },
+    {
+      label: 'Codex', submenu: [
+        { label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
+        { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) }
+      ]
+    },
     ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       ...(config !== glmConfig && blockedExtraIds.has(config.id) ? [{ label: '密钥绑定无法读取，配置未生效，请检查用户目录后刷新', enabled: false }] : []),
       { label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
       { label: '授权并测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void confirmExtraProvider(config) },
+      { label: '撤销授权', click: async () => {
+        const id = providerId(config)
+        revokeExtra(id)
+        try { await waitForRevocation(id) } catch { await dialog.showMessageBox(win, { type: 'error', message: '无法保存授权撤销', detail: '请检查用户数据目录的写入权限。' }) }
+      } },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
         ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
@@ -595,15 +697,6 @@ function menu() {
         { label: '恢复视图默认设置', enabled: displaySettingsReady && Object.hasOwn(displayOverrides, config.id), click: () => void updateExtraDisplay(config.id, null) }
       ])
     ] }))] }] : []),
-    {
-      label: '刷新间隔',
-      submenu: INTERVAL_CHOICES.map((minutes) => ({
-        label: `${minutes} 分钟`,
-        type: 'radio',
-        checked: intervalMinutes === minutes,
-        click: () => setIntervalMinutes(minutes)
-      }))
-    },
     { type: 'separator' },
     { label: '外观和显示', submenu: [
     {
@@ -634,7 +727,6 @@ function menu() {
       }))
     },
     ] },
-    { type: 'separator' },
     ...[
       ['balanceChart', '余额趋势图', 'showForecast', '显示预测线'],
       ['rateChart', '消耗速率图', 'showRecommended', '显示推荐速率线']
@@ -668,22 +760,6 @@ function menu() {
         }] : [])
       ]
     })),
-    {
-      label: 'Codex', submenu: [
-        { label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
-        { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) }
-      ]
-    },
-    {
-      label: '显示供应商',
-      submenu: [...PROVIDER_IDS.filter(id => id !== 'codex'), ...extraIds()].map((id) => ({
-        label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
-        type: 'checkbox',
-        checked: effectiveVisible(preferences.visible, extraProviders).includes(id),
-        enabled: !extraProviders.some(config => config.id === id && config.visible === false),
-        click: () => toggleProviderVisibility(id)
-      }))
-    },
     { label: '窗口', submenu: [
     {
       label: '锁定位置和大小',
@@ -1176,6 +1252,17 @@ async function runSmoke() {
   await probeWhen(`p => !document.querySelector('[data-kind="balance"]') && document.querySelector('[data-kind="rate"]')`)
   chartMenu('消耗速率图')[3].click()
   await probeWhen(`p => !document.querySelector('.history-chart')`)
+  assert.deepEqual(menu().items.slice(1, 12).map(item => item.type === 'separator' ? '|' : item.label), [
+    '立即刷新', '刷新间隔', '|', '显示供应商', 'Codex', '额外供应商', '|', '外观和显示', '余额趋势图', '消耗速率图', '窗口'
+  ], 'main menu order')
+  const visibleCodex = () => menu().items.find(item => item.label === '显示供应商').submenu.items.find(item => item.label === 'OpenAI Codex')
+  assert.equal(visibleCodex().checked, true)
+  visibleCodex().click()
+  assert.equal(preferences.visible.includes('codex'), false)
+  assert.equal(visibleCodex().checked, false)
+  assert.equal(normalizePreferences(preferences, extraIds()).visible.includes('codex'), false, 'hidden Codex preference survives reload')
+  visibleCodex().click()
+  assert.equal(visibleCodex().checked, true)
   const codexMenu = menu().items.find(item => item.label === 'Codex').submenu.items
   assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示'])
   assert.equal(codexMenu[1].checked, preferences.codexDaily)
@@ -1989,9 +2076,9 @@ async function runSmoke() {
     assert.equal(hiddenRequests, 0)
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: false }] }))
     await reloadExtraProviders()
-    menu().items.find(item => item.label === 'Codex').submenu.items.find(item => item.label === '显示').click()
+    visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
     assert.deepEqual(state().preferences.visible, ['codex'])
-    menu().items.find(item => item.label === 'Codex').submenu.items.find(item => item.label === '显示').click()
+    visibilityMenu().find(item => item.label === 'OpenAI Codex').click()
     assert.deepEqual(state().preferences.visible, ['codex'], 'hidden selections cannot satisfy the minimum')
     await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [{ ...extraFixture, visible: true }] }))
     await reloadExtraProviders()
@@ -2161,6 +2248,7 @@ async function start() {
       const extraConfig = keyDialogProvider
       if (extraConfig && (!knownConfig(extraConfig) || (extraConfig !== glmConfig && (extraConfigTransition || extraConfigError || blockedExtraIds.has(extraConfig.id))))) throw new Error('供应商配置正在更新或已变更，请重新打开 API 配置窗口')
       if (extraConfig) revokeExtra(providerId(extraConfig))
+      if (extraConfig) await waitForRevocation(providerId(extraConfig))
       if (extraConfig && extraConfig !== glmConfig) await extraKeyStore.write(extraConfig, key)
       else await glmKeyStore.write(key)
       if (extraConfig) {
@@ -2235,6 +2323,7 @@ async function start() {
   await win.loadFile(path.join(__dirname, 'index.html'))
   publish()
   if (!smoke) {
+    if (!demo) for (const config of [glmConfig, ...extraProviders]) await restoreExtraApproval(config)
     show()
     scheduleNextRefresh()
     void refresh()
@@ -2281,7 +2370,7 @@ app.on('before-quit', (event) => {
   clearTimeout(saveTimer)
   clearTimeout(refreshTimer)
   saveLayout()
-  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending()]).then(() => {
+  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), approvalStore.pending()]).then(() => {
     quitting = true
     tray?.destroy()
     if (smoke) app.exit(process.exitCode || 0)
