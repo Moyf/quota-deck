@@ -22,13 +22,14 @@ function harness() {
     config, AbortController, Map, Date, Promise,
     shutdownStarted: false, keySaving: false, keyDialogProvider: null,
     extraConfigError: null, extraConfigTransition: false, blockedExtraIds: new Set(),
-    automaticExtraRefreshes: new Map(), automaticCredentialIdentities: new Map(), extraRevisions: new Map(), manualExtraTests: new Set(),
+    automaticExtraRefreshes: new Map(), automaticCredentialIdentities: new Map(), extraRevisions: new Map(), manualExtraTests: new Set(), deferredExtraRefreshes: new Map(),
     extraProviders: [config], providers: {}, intervalMinutes: 5, displayOverrides: {},
     providerId: value => value.id, knownConfig: value => value === config,
     currentCredential: async () => ({ credential: 'synthetic-key', source: 'fixture' }),
     process: { platform: 'linux' }, resolveAddresses: async () => ['8.8.8.8'],
     networkGuard: { check: async () => true }, approvalStore: { read: async () => null },
     approvalIdentity: (_config, value) => ({ credential: value }),
+    requestIdentity: value => JSON.stringify(value),
     requestJson: async () => ({ used: 10 }), mapResponse: (_config, payload) => ({ windows: [{ usedPercent: payload.used }] }),
     effectiveDisplay: () => ({ balance: false, rate: false }), extraHistory: { clear() {}, add() {} },
     publish() {}, appendHistory: async () => {}, extraReloadTail: Promise.resolve()
@@ -132,6 +133,49 @@ test('测试连接期间配置失效会中止绑定并阻止并发自动请求',
   await pending
   assert.equal(requests, 0)
 })
+
+for (const dnsFails of [false, true]) {
+  test(`保存密钥与测试连接重叠后只使用新密钥刷新一次（旧 DNS ${dnsFails ? '失败' : '完成'}）`, async () => {
+    const h = harness()
+    h.config.id = 'glm'
+    h.glmConfig = h.config
+    h.adaptGlm = value => value
+    h.revokeExtra = id => {
+      h.automaticExtraRefreshes.get(id)?.controller.abort()
+      h.automaticExtraRefreshes.delete(id)
+      h.extraRevisions.set(id, (h.extraRevisions.get(id) || 0) + 1)
+    }
+    let releaseDns, rejectDns, dnsStarted, calls = 0, secret = 'old-key'
+    const started = new Promise(resolve => { dnsStarted = resolve })
+    h.resolveAddresses = () => {
+      if (++calls === 1) return new Promise((resolve, reject) => { releaseDns = resolve; rejectDns = reject; dnsStarted() })
+      return Promise.resolve(['8.8.8.8'])
+    }
+    h.networkGuard.rebind = async () => true
+    const sent = [], published = []
+    h.currentCredential = async () => ({ credential: secret, source: 'fixture' })
+    h.requestJson = async (_config, credential) => { sent.push(credential); return { used: 7 } }
+    h.publish = () => published.push(h.providers.glm?.error)
+    const manual = h.testExtraConnection(h.config)
+    await started
+    h.keySaving = true
+    h.keyDialogProvider = h.config
+    h.revokeExtra('glm')
+    secret = 'new-key'
+    h.providers.glm = { data: null, error: null }
+    h.keySaving = false
+    h.keyDialogProvider = null
+    assert.equal(h.refreshExtraAutomatically(h.config), undefined)
+    assert.equal(h.refreshExtraAutomatically(h.config), undefined)
+    if (dnsFails) rejectDns(new Error('synthetic old DNS failure'))
+    else releaseDns(['8.8.8.8'])
+    await manual
+    assert.deepEqual(sent, ['new-key'])
+    assert.equal(h.providers.glm.error, null)
+    assert.equal(published.includes('synthetic old DNS failure'), false)
+    assert.equal(h.deferredExtraRefreshes.size, 0)
+  })
+}
 
 test('较早测试结束不会解除后一次测试的并发保护', async () => {
   const h = harness()
