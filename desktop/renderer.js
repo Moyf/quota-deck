@@ -100,7 +100,7 @@ function providerSummary(provider) {
 
 // 所有 API 派生文本（level、planType、error）都经 textContent 写入，
 // 不使用 innerHTML，来源数据无法注入标记。
-function historyChart(kind, height, series, renderTime = Date.now()) {
+function historyChart(kind, height, series, codex, renderTime = Date.now()) {
   const balance = kind === 'balance'
   const label = balance ? '余额' : '消耗'
   const unit = balance ? '%' : ' % / h'
@@ -120,7 +120,7 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
     return predict ? format.predictedRates(series.rateProfile, now, series.end, latestBalance[1])
       : [[now, rate], [series.end, rate]]
   }
-  const dailyMode = balance ? 'off' : (prefs().dailyUsageMode ?? 'off')
+  const dailyMode = balance || !codex ? 'off' : (prefs().dailyUsageMode ?? 'off')
   const days = dailyMode === 'off' ? [] : format.dailyUsage(series.balance, series.start, series.end)
   const dailyRate = dailyMode === 'rate'
   const dailyRateMax = dailyRate ? days.reduce((top, day) => Math.max(top, Math.ceil(day.rate)), 1) : 1
@@ -189,7 +189,7 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
         return
       }
       if (points.some(point => point[1] > max)) {
-        section.replaceWith(historyChart(kind, height, series, now))
+        section.replaceWith(historyChart(kind, height, series, codex, now))
         return
       }
       guide.removeAttribute('display')
@@ -325,13 +325,13 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
   return section
 }
 
-function addHistoryCharts(parent, series, showDates, kinds) {
+function addHistoryCharts(parent, series, showDates, kinds, codex = false) {
   if (!series || !(series.end > series.start)) return
   let shown = false
   for (const kind of ['balance', 'rate']) {
     if (kinds && !kinds[kind]) continue
     const height = prefs()[kind + 'Chart']
-    if (height && height !== 'off') { parent.append(historyChart(kind, height, series)); shown = true }
+    if (height && height !== 'off') { parent.append(historyChart(kind, height, series, codex)); shown = true }
   }
   if (showDates && shown) {
     const dates = el('div', 'chart-dates')
@@ -349,7 +349,7 @@ function windowBlock(win, now, options = {}) {
       node.append(el('div', 'note', '缺少当前窗口的时间信息，无法定位上周用量'))
       return node
     }
-    addHistoryCharts(node, series, false)
+    addHistoryCharts(node, series, false, undefined, true)
     // Both charts are off by default. Show observed consumption without overriding the preference.
     if (prefs().balanceChart === 'off' && prefs().rateChart === 'off') {
       const observed = format.dailyUsage(series.balance, series.start, series.end)
@@ -404,7 +404,7 @@ function windowBlock(win, now, options = {}) {
     row.append(el('div', 'bar-resets'))
   const meta = el('div', 'window-meta')
   node.append(head)
-  addHistoryCharts(node, options.series, !daily, options.chartKinds)
+  addHistoryCharts(node, options.series, !daily, options.chartKinds, options.codex)
   node.append(row, meta)
   if (daily) node.insertBefore(el('div', 'bar-days'), meta)
   updateWindowMeta(node, now)
@@ -543,7 +543,7 @@ function updateCardBody(card, provider, now) {
           const period = el('div', 'history-period')
           period.dataset.resetAt = series.end
           period.dataset.periodMs = series.end - series.start
-          addHistoryCharts(period, series, true)
+          addHistoryCharts(period, series, true, undefined, true)
           updateTimeProgress(period, now)
           body.append(period)
         }
@@ -571,7 +571,7 @@ function updateCardBody(card, provider, now) {
     const expiries = Array.isArray(data.creditExpiries) ? data.creditExpiries : []
     for (const win of data.windows || [])
       body.append(windowBlock(win, now, {
-        daily: prefs().codexDaily, creditExpiries: expiries,
+        codex: true, daily: prefs().codexDaily, creditExpiries: expiries,
         series: state.charts?.find(series => series.id === win.id)
       }))
     if (Number.isFinite(data.credits)) {

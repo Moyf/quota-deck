@@ -1479,6 +1479,12 @@ async function runSmoke() {
   dailyItems()[1].click()
   await probeWhen(`p => document.querySelector('[data-kind="rate"] .chart-daily-bar') &&
     !document.querySelector('[data-kind="balance"] .chart-daily-bar')`)
+  assert.equal(await win.webContents.executeJavaScript(`(() => {
+    const series = state.charts.find(chart => chart.balance.some(run => run.length > 1))
+    const extra = windowBlock({ label: 'Extra', usedPercent: 30 }, Date.now(),
+      { series, chartKinds: { rate: true, balance: true } })
+    return Boolean(extra.querySelector('[data-kind="rate"]')) && !extra.querySelector('.chart-daily-bar')
+  })()`), true, 'Codex daily mode does not change extra provider rate charts')
   dailyItems()[2].click()
   await probeWhen(`p => document.querySelector('.chart-daily-bar')?.dataset.tooltip.includes('% / h')`)
   dailyItems()[0].click()

@@ -237,6 +237,20 @@ test('上周使用当前轴起点之前的固定七天，边界不混入本期',
   }
 })
 
+test('上周每日累计不跨配额窗口，即使下一期余额更低；容忍重置时刻一秒偏差', () => {
+  const h = 3600000, periodMs = 5 * h, r = Date.UTC(2026, 11, 5, 12)
+  const win = { id: 'primary_window', periodMs, resetAt: r + 2 * periodMs }
+  const points = [[-90000, 53, r - 1000], [-30000, 50, r],
+    [30000, 40, r + periodMs], [90000, 36, r + periodMs]]
+    .map(([offset, x, resetAt]) => ({ ...win, t: r + offset, x, resetAt, interval: 60000 }))
+  const series = buildSeries(points, win, false, true)
+  assert.deepEqual(series.balance.map(run => run.map(([, x]) => x)), [[53, 50], [40, 36]])
+  const { dailyUsage } = require('../desktop/quota-format.js')
+  const days = dailyUsage(series.balance, series.start, series.end)
+  assert.equal(days.reduce((total, day) => total + day.used, 0), 7)
+  assert.equal(days.reduce((total, day) => total + day.observedMs, 0), 120000)
+})
+
 test('上周视图缺少真实周期时不生成日期轴', () => {
   for (const window of [{ resetAt: null, periodMs: 3600000 }, { resetAt: Date.now(), periodMs: null }]) {
     const series = buildSeries([], { ...window, id: 'primary_window' }, false, true)
