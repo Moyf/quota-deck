@@ -40,6 +40,7 @@ async function stageApp() {
     await fs.copyFile(path.join(root, 'assets', icon), path.join(output, 'assets', icon))
   for (const file of [
     'main.cjs',
+    'diagnostics.cjs',
     'preload.cjs',
     'preferences.cjs',
     'bounded-key-file.cjs',

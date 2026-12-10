@@ -45,6 +45,12 @@ const smokeUserData =
 // Smoke and demo never read the real Codex home.
 const { configurePaths } = require('./startup-paths.cjs')
 const isolatedHome = configurePaths(app, { smoke, demo, env: process.env, smokeUserData })
+const { createDiagnostics, errorDetails } = require('./diagnostics.cjs')
+const diagnostics = createDiagnostics(app.getPath('userData'))
+const diagnosticSources = ['main.cjs', 'renderer.js', 'preload.cjs', 'glm-key-preload.cjs', 'glm-key.js']
+  .map(file => path.join(__dirname, file))
+  .concat(['quota.cjs', 'extra-providers.cjs'].map(file => path.join(__dirname, '..', 'src', file)))
+const diagnosticUrls = new Map(diagnosticSources.map(file => [pathToFileURL(file).href, path.basename(file)]))
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json')
@@ -548,9 +554,11 @@ function appendHistory(records) {
 async function refresh(context) {
   if (refreshing || shutdownStarted) return
   refreshing = true
+  const startedAt = Date.now()
+  diagnostics.write('refresh-start')
   const sampleIntervalMs = intervalMinutes * 60000
-  publish()
   try {
+    publish()
     if (demo && !smoke) {
       providers = demoQuota()
       fetchedAt = Date.now()
@@ -600,6 +608,12 @@ async function refresh(context) {
       console.log(
         `[refresh] glm=${providers.glm?.error || 'ok'} codex=${providers.codex?.error || 'ok'}`
       )
+    diagnostics.write('refresh-complete', {
+      elapsedMs: Date.now() - startedAt, rssMiB: Math.round(process.memoryUsage.rss() / 1048576)
+    })
+  } catch (error) {
+    diagnostics.write('refresh-failed', errorDetails(error, diagnosticSources), true)
+    throw error
   } finally {
     refreshing = false
     if (refreshAfterCurrent && !shutdownStarted) {
@@ -1022,7 +1036,15 @@ function menu() {
         win.hide()
       }
     },
-    { label: '退出', click: () => app.quit() }
+    { label: '打开诊断日志目录', click: () => {
+      void shell.openPath(diagnostics.directory).then(error => {
+        if (error) return dialog.showMessageBox({ type: 'warning', message: '无法打开诊断日志目录', detail: diagnostics.directory })
+      }).catch(() => {})
+    } },
+    { label: '退出', click: () => {
+      diagnostics.write('tray-quit')
+      app.quit()
+    } }
   ])
 }
 
@@ -1070,6 +1092,7 @@ async function openGlmKeyDialog(extraConfig = null) {
       session: session.fromPartition('glm-key-dialog')
     }
   })
+  observeWindow(dialog, 'key-dialog')
   keyDialog = dialog
   keyDialogProvider = extraConfig
   const query = { theme: activeTheme, ...(extraConfig ? { extra: '1' } : {}) }
@@ -2564,6 +2587,36 @@ async function runSmoke() {
   } else console.log('Quota Deck smoke passed')
 }
 
+function observeWindow(window, surface) {
+  const contents = window.webContents
+  let lastRendererError
+  let lastRendererErrorAt = 0
+  contents.on('console-message', (event, level, _message, line, sourceId) => {
+    const details = typeof event?.level === 'string' ? event : null
+    const severity = details?.level ?? level
+    if (severity !== 'error' && severity !== 3) return
+    const source = diagnosticUrls.get(details?.sourceId ?? sourceId)
+    const lineNumber = source ? (details?.lineNumber ?? line) : undefined
+    const now = Date.now()
+    // Avoid writing every frame if a renderer enters an error loop.
+    if (now - lastRendererErrorAt < 10000) return
+    const fingerprint = source + ':' + lineNumber
+    if (fingerprint === lastRendererError && now - lastRendererErrorAt < 60000) return
+    diagnostics.write('renderer-error', { surface, source, line: lineNumber })
+    lastRendererError = fingerprint
+    lastRendererErrorAt = now
+  })
+  contents.on('render-process-gone', (_event, details) =>
+    diagnostics.write('renderer-exit', { surface, reason: details.reason, exitCode: details.exitCode }, true))
+  contents.on('did-fail-load', (_event, code, _description, _url, isMain) => {
+    if (isMain && code !== -3) diagnostics.write('page-load-failed', { surface, exitCode: code }, true)
+  })
+  contents.on('preload-error', (_event, _path, error) =>
+    diagnostics.write('preload-failed', { surface, ...errorDetails(error, diagnosticSources) }, true))
+  window.on('unresponsive', () => diagnostics.write('renderer-unresponsive', { surface }, true))
+  window.on('responsive', () => diagnostics.write('renderer-responsive', { surface }))
+}
+
 async function start() {
   let saved = null
   if (!demo || smoke) {
@@ -2615,23 +2668,12 @@ async function start() {
   // 新任务栏会重新登记所有可见窗口（托盘图标由 Chromium 自行恢复），所以定期重申，
   // 让托盘始终是唯一入口。
   win.on('show', maintainWindowFlags)
+  win.on('show', () => diagnostics.write('window-shown'))
+  win.on('hide', () => diagnostics.write('window-hidden'))
   setInterval(maintainWindowFlags, TASKBAR_REASSERT_MS).unref()
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event) => event.preventDefault())
-  // 渲染进程的警告／错误与崩溃原因进主进程日志，便于真实模式排障。
-  win.webContents.on('console-message', (event) => {
-    const level = event?.level ?? event?.sender?.level
-    const message = event?.message ?? event?.sender?.message
-    // 0/1 是 info 与 warning，2/3 是 error 与 warning（旧签名）。
-    if ((Number.isFinite(level) && level >= 2) || String(message).includes('Uncaught'))
-      console.log(`[renderer] ${message}`)
-  })
-  win.webContents.on('render-process-gone', (_event, details) =>
-    console.error(`renderer gone: ${details.reason}`)
-  )
-  win.webContents.on('did-fail-load', (_event, code, description, url, isMain) => {
-    if (isMain) console.error(`load failed ${code} ${description} ${url}`)
-  })
+  observeWindow(win, 'widget')
   win.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) =>
     callback(false)
   )
@@ -2756,6 +2798,7 @@ async function start() {
     tray.on('right-click', () => menu().popup())
   }
   await win.loadFile(path.join(__dirname, 'index.html'))
+  diagnostics.write('ready')
   publish()
   if (!smoke) {
     if (!demo && persistentApprovals) for (const config of [glmConfig, ...extraProviders]) await restoreExtraApproval(config)
@@ -2780,6 +2823,17 @@ async function start() {
 
 if (!smoke && !app.requestSingleInstanceLock()) app.quit()
 else {
+  diagnostics.start({
+    mode: smoke ? 'smoke' : demo ? 'demo' : 'app',
+    appVersion: app.getVersion(), electronVersion: process.versions.electron,
+    platform: process.platform, arch: process.arch
+  })
+  // Use the monitor, not an exception handler that changes fatal-error behavior.
+  process.on('uncaughtExceptionMonitor', (error, origin) =>
+    diagnostics.write('main-uncaught', { origin, ...errorDetails(error, diagnosticSources) }, true))
+  app.on('child-process-gone', (_event, details) =>
+    diagnostics.write('child-exit', { type: details.type, reason: details.reason, exitCode: details.exitCode, systemErrorCode: details.systemErrorCode }, true))
+  app.once('quit', (_event, exitCode) => diagnostics.finish(process.exitCode || exitCode))
   app.on('second-instance', () => {
     if (win) show()
   })
@@ -2787,6 +2841,7 @@ else {
     .whenReady()
     .then(start)
     .catch((error) => {
+      diagnostics.write('startup-failed', errorDetails(error, diagnosticSources), true)
       console.error('Quota Deck failed to start. Check the Electron runtime.')
       if (smoke) console.error(error)
       process.exitCode = 1
@@ -2801,6 +2856,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  diagnostics.write('quit-requested')
   const retainedApprovals = [...approvedExtras.entries()].map(([id, approval]) => ({ id, approval, securityRevision: extraSecurityRevisions.get(id) || 0 }))
   const refreshJobs = [...extraRefreshes.values()].map(job => job.promise)
   for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys(), ...automaticExtraRefreshes.keys()])) revokeExtra(id, { persist: false })
@@ -2824,6 +2880,7 @@ app.on('before-quit', (event) => {
       try { await waitForAllApprovalRevocations() } catch { approvalFailed = true }
     }
     if (approvalFailed) {
+      diagnostics.write('quit-blocked')
       shutdownStarted = false
       publish()
       const options = { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' }
