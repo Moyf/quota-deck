@@ -1,5 +1,11 @@
 # Quota Deck
 
+![Quota Deck 桌面挂件：雪山湖景上显示 Codex 和 GLM 的额度卡片](assets/readme-banner.webp)
+
+[![最新版本](https://img.shields.io/github/v/release/Moyf/quota-deck)](https://github.com/Moyf/quota-deck/releases/latest)
+[![桌面打包](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml/badge.svg?branch=main)](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml)
+[![MIT 许可证](https://img.shields.io/github/license/Moyf/quota-deck)](LICENSE)
+
 透明置顶桌面挂件，显示 **GLM Coding Plan** 和 **OpenAI Codex** 的额度、重置倒计时和用量进度。当前界面为简体中文。
 
 ## 安装
@@ -62,5 +68,13 @@ Codex 窗口优先使用接口提供的有效时长（最长 7 天）；时长�
 | `pnpm pack:installer` | 在原生 Windows 或 macOS 上构建当前架构的安装包，输出到 `dist/installers/` |
 
 想接入自己的额度来源？右键「额外供应商」可打开配置文件，编辑后刷新即可加载；内置 GLM 以相同的 JSON 映射和连接机制运行，可参考[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
+
+## 贡献者
+
+| 头像 | GitHub ID |
+| :---: | --- |
+| <img src="https://avatars.githubusercontent.com/u/4013062?v=4&amp;s=88" alt="" width="44" height="44"> | [@Moyf](https://github.com/Moyf) |
+| <img src="https://avatars.githubusercontent.com/u/84430289?v=4&amp;s=88" alt="" width="44" height="44"> | [@hanekit](https://github.com/hanekit) |
+| <img src="https://avatars.githubusercontent.com/u/322080715?v=4&amp;s=88" alt="" width="44" height="44"> | [@jingkewsword](https://github.com/jingkewsword) |
 
 [MIT License](LICENSE)
