@@ -237,6 +237,15 @@ test('上周使用当前轴起点之前的固定七天，边界不混入本期',
   }
 })
 
+test('上周视图缺少真实周期时不生成日期轴', () => {
+  for (const window of [{ resetAt: null, periodMs: 3600000 }, { resetAt: Date.now(), periodMs: null }]) {
+    const series = buildSeries([], { ...window, id: 'primary_window' }, false, true)
+    assert.equal(series.start, null)
+    assert.equal(series.end, null)
+    assert.deepEqual(series.balance, [])
+  }
+})
+
 test('每日累计按本地零点拆分，缺测和重置不计为消耗', () => {
   const { dailyUsage } = require('../desktop/quota-format.js')
   const midnight = new Date(2026, 11, 5).getTime()

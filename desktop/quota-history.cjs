@@ -287,6 +287,12 @@ function consumptionProfile(samples, win) {
 }
 
 function buildSeries(samples, win, predictRate = false, lastWeek = false) {
+  // Missing boundaries must not be coerced to epoch zero in the historical view.
+  if (lastWeek && (!Number.isFinite(win.resetAt) || !(win.resetAt > 0) ||
+      !Number.isFinite(win.periodMs) || !(win.periodMs > 0))) {
+    return { id: win.id, start: null, end: null, lastWeek, balance: [], gaps: [], resets: [],
+      rate: [], forecastRate: null, rateProfile: null }
+  }
   const end = lastWeek ? win.resetAt - win.periodMs : win.resetAt
   const start = end - (lastWeek ? WEEK_MS : win.periodMs)
   const balance = []

@@ -1490,6 +1490,14 @@ async function runSmoke() {
     return window?.querySelectorAll('.history-chart').length === 2 &&
       window.querySelector('.bar-days') && !window.querySelector('.bar-expected, .bar-fill, .chart-recommended')
   }`)
+  const chartPrefs = { balanceChart: preferences.balanceChart, rateChart: preferences.rateChart }
+  setPreferences({ balanceChart: 'off', rateChart: 'off' })
+  await probeWhen(`p => {
+    const section = document.querySelector('[data-provider="codex"] .window-last-week')
+    return section?.querySelector('.history-summary')?.textContent &&
+      !section.querySelector('.history-chart')
+  }`)
+  setPreferences(chartPrefs)
   lastWeekItem().click()
   await probeWhen(`p => !document.querySelector('.window-last-week') && document.querySelector('[data-provider="codex"] .bar-expected')`)
   chartMenu('余额趋势图')[3].click()

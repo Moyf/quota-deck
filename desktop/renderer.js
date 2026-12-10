@@ -345,7 +345,18 @@ function windowBlock(win, now, options = {}) {
     const series = options.series
     const node = el('div', 'window window-last-week')
     node.append(el('div', 'window-label', win.label + ' · 上周'))
+    if (!(series.end > series.start)) {
+      node.append(el('div', 'note', '缺少当前窗口的时间信息，无法定位上周用量'))
+      return node
+    }
     addHistoryCharts(node, series, false)
+    // Both charts are off by default. Show observed consumption without overriding the preference.
+    if (prefs().balanceChart === 'off' && prefs().rateChart === 'off') {
+      const observed = format.dailyUsage(series.balance, series.start, series.end)
+      node.append(el('div', 'history-summary', observed.length
+        ? '已记录消耗 ' + format.formatNumber(observed.reduce((sum, day) => sum + day.used, 0)) + '%'
+        : '上周暂无连续有效采样'))
+    }
     const bar = el('div', 'bar')
     const separators = el('div', 'bar-seps')
     const days = el('div', 'bar-days')

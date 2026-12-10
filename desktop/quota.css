@@ -20,7 +20,7 @@
   --card-border-hover: rgb(255 255 255 / 0.26);
   --chip: rgb(255 255 255 / 0.09);
   --track: rgb(255 255 255 / 0.13);
-  --bar-expected-tint: rgb(255 255 255 / 0.55);
+  --bar-expected-tint: rgb(255 255 255 / 0.43);
   --bar-marker-outline: rgb(0 0 0 / 0.75);
   --shadow: rgb(0 0 0 / 0.45);
 }
@@ -277,6 +277,7 @@ body.gesture-active #surface {
   background: var(--track);
   overflow: hidden;
 }
+.history-summary { color: var(--muted); }
 .window-last-week .bar { background: #36383b; }
 .bar-fill {
   height: 100%;
