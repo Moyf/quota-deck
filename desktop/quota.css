@@ -39,7 +39,7 @@ body[data-theme='light'] {
   --card-border-hover: rgb(var(--ink-rgb) / 0.38);
   --chip: rgb(var(--ink-rgb) / 0.1);
   --track: rgb(var(--ink-rgb) / 0.14);
-  --bar-expected-tint: rgb(21 29 44 / 0.55);
+  --bar-expected-tint: rgb(21 29 44 / 0.46);
   --bar-marker-outline: rgb(255 255 255 / 0.85);
   --shadow: rgb(21 29 44 / 0.23);
 }
