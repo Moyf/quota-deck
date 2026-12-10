@@ -286,14 +286,14 @@ function consumptionProfile(samples, win) {
   return profile
 }
 
-function buildSeries(samples, win, predictRate = false) {
-  const end = win.resetAt
-  const start = end - win.periodMs
+function buildSeries(samples, win, predictRate = false, lastWeek = false) {
+  const end = lastWeek ? win.resetAt - win.periodMs : win.resetAt
+  const start = end - (lastWeek ? WEEK_MS : win.periodMs)
   const balance = []
   let previous
   const gaps = []
   const resets = []
-  const points = samples.filter(p => p.id === win.id && p.periodMs === win.periodMs && p.t >= start && p.t <= end &&
+  const points = samples.filter(p => p.id === win.id && p.periodMs === win.periodMs && p.t >= start && (lastWeek ? p.t < end : p.t <= end) &&
     inSampleWindow(p.t, p.resetAt, p.periodMs))
     .sort((a, b) => a.t - b.t)
   for (const p of points) {
@@ -322,7 +322,7 @@ function buildSeries(samples, win, predictRate = false) {
     if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
   }
-  return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
+  return { id: win.id, start, end, lastWeek, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
     rateProfile: predictRate ? consumptionProfile(samples, win) : null }
 }
 

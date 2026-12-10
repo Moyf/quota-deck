@@ -224,6 +224,38 @@ test('消耗图对数坐标偏好默认关闭并可保存', () => {
   assert.equal(normalizePreferences(enabled).rateLogScale, true)
   assert.equal(applyPreferencesPatch(enabled, { rateLogScale: 'invalid' }).rateLogScale, true)
 })
+test('上周使用当前轴起点之前的固定七天，边界不混入本期', () => {
+  const h = 3600000, week = 168 * h, boundary = 4 * week + 17 * h
+  for (const periodMs of [week, 5 * h]) {
+    const win = { id: 'w', periodMs, resetAt: boundary + periodMs }
+    const times = [boundary - week - h, boundary - week, boundary - h, boundary, boundary + h]
+    const samples = times.map(t => ({ ...win, t, x: 80, interval: h, resetAt: t + h }))
+    const series = buildSeries(samples, win, false, true)
+    assert.equal(series.start, boundary - week)
+    assert.equal(series.end, boundary)
+    assert.deepEqual(series.balance.flat().map(([t]) => t), [boundary - week, boundary - h])
+  }
+})
+
+test('每日累计按本地零点拆分，缺测和重置不计为消耗', () => {
+  const { dailyUsage } = require('../desktop/quota-format.js')
+  const midnight = new Date(2026, 11, 5).getTime()
+  const m = 60000
+  const start = midnight - 30 * m
+  const end = midnight + 48 * 60 * m
+  const runs = [
+    [[start, 60], [midnight + 10 * m, 56]],
+    [[midnight + 70 * m, 50], [midnight + 75 * m, 49]],
+    [[midnight + 80 * m, 100], [midnight + 85 * m, 98]]
+  ]
+  const days = dailyUsage(runs, start, end)
+  assert.deepEqual(days.map(day => day.used), [3, 4])
+  assert.deepEqual(days.map(day => day.rate), [6, 12])
+  assert.equal(days[0].end, midnight)
+  assert.equal(days[1].observedEnd, midnight + 85 * m)
+  assert.deepEqual(dailyUsage([[[midnight, 50]]], start, end), [])
+})
+
 test('傅里叶曲线学习每日高峰，按非整日剩余时间分配额度', () => {
   const hour = 3600000
   const win = { id: 'week', periodMs: 168 * hour, resetAt: 168 * hour }

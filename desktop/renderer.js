@@ -110,7 +110,7 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
   section.dataset.height = height
   const caption = el('div', 'chart-caption')
   const latestBalance = series.balance.at(-1)?.at(-1)
-  const showRecommendation = !balance && prefs().showRecommended !== false && Boolean(latestBalance)
+  const showRecommendation = !series.lastWeek && !balance && prefs().showRecommended !== false && Boolean(latestBalance)
   const recommendation = now => showRecommendation && now < series.end && now >= series.start
     ? Math.max(0, latestBalance[1]) * 3600000 / (series.end - now) : null
   const predict = showRecommendation && prefs().predictRate
@@ -120,10 +120,14 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
     return predict ? format.predictedRates(series.rateProfile, now, series.end, latestBalance[1])
       : [[now, rate], [series.end, rate]]
   }
+  const dailyMode = balance ? 'off' : (prefs().dailyUsageMode ?? 'off')
+  const days = dailyMode === 'off' ? [] : format.dailyUsage(series.balance, series.start, series.end)
+  const dailyRate = dailyMode === 'rate'
+  const dailyRateMax = dailyRate ? days.reduce((top, day) => Math.max(top, Math.ceil(day.rate)), 1) : 1
   const initialGuide = guidePoints(renderTime)
   const max = balance ? 100 : runs.reduce((top, run) =>
     run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top),
-    initialGuide.reduce((top, point) => Math.max(top, Math.ceil(point[1])), 1))
+    initialGuide.reduce((top, point) => Math.max(top, Math.ceil(point[1])), dailyRateMax))
   const scale = `0–${max}${unit}`
   const value = el('span', 'chart-value', scale)
   caption.append(el('span', '', label), value)
@@ -134,6 +138,27 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
   const px = t => 1000 * (t - series.start) / (series.end - series.start)
   const logarithmic = !balance && prefs().rateLogScale === true
   const py = v => 97 - 94 * (logarithmic ? Math.log1p(Math.max(0, v)) / Math.log1p(max) : v / max)
+  if (dailyMode !== 'off') {
+    const ceiling = Math.max(100, ...days.map(day => Math.ceil(day.used)))
+    const edges = []
+    const lastSample = latestBalance?.[0]
+    for (const day of days) {
+      const top = dailyRate ? py(day.rate) : 97 - 94 * day.used / ceiling
+      const right = Math.min(day.end, lastSample)
+      const label = day.label + ' 已记录消耗 ' + format.formatNumber(day.used) + '%'
+        + (dailyRate ? ' · 日均速率 ' + format.formatNumber(day.rate) + ' % / h' : '')
+      const bar = svgEl('rect', 'chart-daily-bar', {
+        x: px(day.start), y: top, width: px(right) - px(day.start), height: 97 - top,
+        role: 'img', 'aria-label': label
+      })
+      bar.dataset.tooltip = label
+      svg.append(bar)
+      edges.push('M' + px(day.start) + ' ' + py(0) + ' V' + top + ' H' + px(right) + ' V' + py(0))
+    }
+    if (edges.length) svg.append(svgEl('path', 'chart-daily-edge', {
+      d: edges.join(' '), 'vector-effect': 'non-scaling-stroke', 'aria-hidden': 'true'
+    }))
+  }
   svg.append(svgEl('path', 'chart-zero', { d: 'M0 ' + py(0) + ' H1000', 'vector-effect': 'non-scaling-stroke' }))
   const guideHit = svgEl('path', 'chart-guide-hit', { 'vector-effect': 'non-scaling-stroke' })
   if (showRecommendation) {
@@ -179,7 +204,7 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
     }
     section.updateRecommendation(renderTime)
   }
-  if (balance && prefs().showForecast !== false && latestBalance && Number.isFinite(series.forecastRate)) {
+  if (!series.lastWeek && balance && prefs().showForecast !== false && latestBalance && Number.isFinite(series.forecastRate)) {
     const forecast = svgEl('path', 'chart-forecast', {
       'vector-effect': 'non-scaling-stroke', role: 'img'
     })
@@ -223,7 +248,7 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
     section.updateForecast(renderTime)
   }
   const latest = runs.at(-1)?.at(-1)
-  if (latest) {
+  if (latest && !series.lastWeek) {
     plot.dataset.sampleTime = latest[0]
     plot.style.setProperty('--chart-now-top', py(latest[1]) + '%')
     plot.style.setProperty('--chart-zero', py(0) + '%')
@@ -278,7 +303,8 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
     })
     plot.addEventListener('pointerleave', () => { value.textContent = scale })
   } else {
-    plot.append(el('span', 'chart-empty', balance ? '暂无连续有效采样' : '需连续有效采样满 30 分钟'))
+    const empty = series.lastWeek && !latestBalance ? '上周暂无记录' : balance ? '暂无连续有效采样' : '需连续有效采样满 30 分钟'
+    plot.append(el('span', 'chart-empty', empty))
   }
   if (balance) {
     for (const reset of series.resets) {
@@ -315,6 +341,29 @@ function addHistoryCharts(parent, series, showDates, kinds) {
 }
 
 function windowBlock(win, now, options = {}) {
+  if (options.series?.lastWeek) {
+    const series = options.series
+    const node = el('div', 'window window-last-week')
+    node.append(el('div', 'window-label', win.label + ' · 上周'))
+    addHistoryCharts(node, series, false)
+    const bar = el('div', 'bar')
+    const separators = el('div', 'bar-seps')
+    const days = el('div', 'bar-days')
+    const duration = series.end - series.start
+    for (const day of format.daySegments(series.end, duration)) {
+      if (day.start > series.start) {
+        const separator = el('span', 'bar-sep')
+        separator.style.left = (day.start - series.start) / duration * 100 + '%'
+        separators.append(separator)
+      }
+      const label = el('span', 'bar-day', day.label)
+      label.style.flex = '0 0 ' + (day.end - day.start) / duration * 100 + '%'
+      days.append(label)
+    }
+    bar.append(separators)
+    node.append(bar, days)
+    return node
+  }
   const node = el('div', 'window')
   node.dataset.level = format.levelForUsed(win.usedPercent)
   node.dataset.resetAt = Number.isFinite(win.resetAt) ? String(win.resetAt) : ''
@@ -476,6 +525,10 @@ function updateCardBody(card, provider, now) {
     if (note.kind !== 'stale') {
       if (card.dataset.provider === 'codex') {
         for (const series of state.charts || []) {
+          if (series.lastWeek) {
+            body.append(windowBlock({ label: 'Codex' }, now, { series }))
+            continue
+          }
           const period = el('div', 'history-period')
           period.dataset.resetAt = series.end
           period.dataset.periodMs = series.end - series.start
