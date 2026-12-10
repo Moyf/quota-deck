@@ -20,7 +20,7 @@
 
 ## 快速开始
 
-1. 安装并登录 [Codex CLI](https://developers.openai.com/codex/cli/)，再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
+1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
 2. 如需同时显示 **GLM Coding Plan**，右键 →「额外供应商 → GLM Coding Plan → 配置 API」保存 Key。环境变量 `GLM_API_KEY` 优先；Linux 源码运行请使用环境变量。
 3. 右键调整主题、字号、卡片透明度和刷新间隔。右下角可锁定窗口或立即刷新。
 
