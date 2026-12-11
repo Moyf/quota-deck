@@ -752,7 +752,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 Tooltip::new(text).build(window, cx)
             })
             .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
-                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), history_boundaries(span, now()), projected))
+                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), Self::history_boundaries(span, now()), projected))
     }
     fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };

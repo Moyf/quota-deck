@@ -1,7 +1,7 @@
 name: Quota Deck GPUI
 on:
   push:
-    branches: ['integration/rust-gpui', 'feat/rust-forecast']
+    branches: ['integration/rust-gpui']
     paths: ['gpui-desktop/**', 'rust-core/**', 'rust-forecast/**', '.github/workflows/quota-deck-gpui.yml']
 
 permissions:
