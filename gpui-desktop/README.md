@@ -41,7 +41,7 @@ cargo run --locked -- --fixture-test
 
 右键菜单或独立设置的「Codex 消耗预测」里选择关闭、简单（默认，沿用原来略起伏的虚线）、均分或复杂。用同一份旧版计算源生成消耗图的折线，蓝色实测速率仍由 #2 的 Rust 计算，和金线共用纵轴；绿色余额预测、供应商推荐线、历史文件不变。历史不足或没有有效模式时退回均摊。显示线在运行中按分钟重算，不保存预测结果，不请求网络。仅取一个本地设置键 `rateForecastMode`（若 GPUI 未保存设置，先尝试沿用原版已有设置）；不写原版配置。
 
-`forecast/{format,history}.js` 锁定自 [Web 四档分支的 81426a9](https://github.com/jingkewsword/quota-deck/commit/81426a9653c136611c9646ec3ebd986c635acedf)，移除 Node 文件读取后只跑原计算。内嵌 QuickJS 无 Node、WebView 或网络/文件绑定，运行有时间和内存上限，绘图使用 GPUI。共享 Rust 后端只在传给显示层的现有采样中保留已验证的计划标签及 5 小时封顶标记；JSONL 的写入不变。
+四档推荐线由 `../rust-forecast` 的纯 Rust 库计算，不内嵌 QuickJS，不需要 Node 或 WebView。只使用现有已按成员和工作区过滤的采样、计划标签及 5 小时封顶标记，不改 JSONL。蓝色实测与绿色余额逻辑独立，四档只控制当前周期的金线。独立算法测试：`cargo test --manifest-path ../rust-forecast/Cargo.toml --locked`。
 
 ## 集成分支
 

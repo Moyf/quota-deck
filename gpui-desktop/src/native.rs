@@ -1,7 +1,7 @@
 use crate::{
     chart_parity,
     chart_view,
-    forecast::{self, Mode, RatePlot},
+    forecast::{self, Mode, ModeLabel, RatePlot},
     history_model::{self, Span},
     interaction_model::WindowGesture,
     model::{self, Meter},

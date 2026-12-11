@@ -260,7 +260,7 @@ mod projection_tests {
         use crate::forecast::RatePlot;
         let mut guide = RatePlot {
             id: "secondary_window".into(), reset_at: 100, max: 1000.,
-            rates: vec![vec![[0.75, 0.8]]], guide: vec![[0.7, 0.03], [1., 0.]],
+            guide: vec![[0.7, 0.03], [1., 0.]],
             total: 0.,
         };
         let projected = chart.with_projection(&guide);

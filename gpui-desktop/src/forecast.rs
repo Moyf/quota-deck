@@ -1,33 +1,13 @@
-//! Draw data for the native rate plot; no storage, network, or UI in the predictor.
-use rquickjs::{Context, Function, Runtime};
-use serde::Deserialize;
-use serde_json::Value;
-use std::time::{Duration, Instant};
+//! Native UI adapter for the shared Rust predictor.
+pub use quota_deck_forecast::{Mode, RatePlot, calculate};
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Off,
-    #[default]
-    Simple,
-    Daily,
-    Complex,
+#[cfg(windows)]
+pub trait ModeLabel {
+    fn label(self) -> &'static str;
 }
-
-impl Mode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Simple, Self::Daily, Self::Complex];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Simple => "simple",
-            Self::Daily => "daily",
-            Self::Complex => "complex",
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn label(self) -> &'static str {
+#[cfg(windows)]
+impl ModeLabel for Mode {
+    fn label(self) -> &'static str {
         match self {
             Self::Off => "关闭预测",
             Self::Simple => "简单预测",
@@ -35,44 +15,6 @@ impl Mode {
             Self::Complex => "复杂预测",
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RatePlot {
-    pub id: String,
-    pub max: f64,
-    pub reset_at: u64,
-    #[cfg(test)]
-    pub rates: Vec<Vec<[f32; 2]>>,
-    pub guide: Vec<[f32; 2]>,
-    #[cfg(test)]
-    pub total: f64,
-}
-
-pub fn calculate(snapshot: &Value, mode: Mode, now: u64) -> Option<Vec<RatePlot>> {
-    let input = serde_json::to_string(snapshot).ok()?;
-    if input.len() > 20 * 1024 * 1024 {
-        return None;
-    }
-    let runtime = Runtime::new().ok()?;
-    runtime.set_memory_limit(160 * 1024 * 1024);
-    runtime.set_max_stack_size(512 * 1024);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-    let context = Context::full(&runtime).ok()?;
-    context.with(|ctx| {
-        ctx.eval::<(), _>(include_str!("../forecast/format.js"))
-            .ok()?;
-        ctx.eval::<(), _>(include_str!("../forecast/history.js"))
-            .ok()?;
-        ctx.eval::<(), _>(include_str!("../forecast/adapter.js"))
-            .ok()?;
-        let f: Function = ctx.globals().get("computeForecast").ok()?;
-        // Pass JSON as data in function arguments; never concatenate it into code.
-        let output: rquickjs::Value = f.call((input, mode.key(), now as f64)).ok()?;
-        let json = ctx.json_stringify(output).ok()??.to_string().ok()?;
-        serde_json::from_str(&json).ok()
-    })
 }
 
 #[cfg(test)]
@@ -88,7 +30,6 @@ mod tests {
         for mode in Mode::ALL {
             let plots = calculate(&demo, mode, NOW).expect("synthetic model");
             let week = plots.iter().find(|p| p.id == "secondary_window").unwrap();
-            assert!(!week.rates.is_empty());
             assert!(week.max >= 1.0);
             assert_eq!(week.guide.is_empty(), mode == Mode::Off);
             if mode != Mode::Off {
@@ -106,37 +47,6 @@ mod tests {
         demo["history"] = serde_json::json!([]);
         let p = calculate(&demo, Mode::Simple, NOW).unwrap();
         assert!(p.iter().all(|p| p.guide.is_empty()));
-    }
-
-    #[test]
-    fn daily_schedule_uses_one_future_peak_per_eligible_local_day() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            ctx.eval::<(), _>(include_str!("../forecast/format.js")).unwrap();
-            let passed = ctx.eval::<bool, _>(r#"
-                (() => {
-                    const at = (day, hour, minute = 0) =>
-                        new Date(2027, 0, day, hour, minute).getTime();
-                    const schedule = { dailySchedule: true, hour: 17, width: 2.5 };
-                    const rates = (from, to) => QuotaFormat.predictedRates(schedule, from, to, 30);
-                    const area = rows => rows.reduce((sum, [t, y], i) => i
-                        ? sum + (rows[i - 1][1] + y) * (t - rows[i - 1][0]) / 7200000 : sum, 0);
-                    const peaks = rows => rows.filter(([, y], i) =>
-                        i > 0 && i < rows.length - 1 && y > rows[i - 1][1] && y > rows[i + 1][1])
-                        .map(([t]) => t);
-                    const before = rates(at(12, 15), at(15, 10));
-                    const after = rates(at(12, 20), at(15, 10));
-                    return String(peaks(before)) === String([at(12, 17), at(13, 17), at(14, 17)]) &&
-                        String(peaks(after)) === String([at(13, 17), at(14, 17)]) &&
-                        Math.abs(area(after) - 30) < 1e-9 &&
-                        Math.abs(area(after.filter(([t]) => t < at(14, 0))) - 15) < 1e-9 &&
-                        rates(at(12, 20), at(13, 10)).length === 0 &&
-                        rates(at(12, 15), at(12, 17, 5)).length === 0;
-                })()
-            "#).unwrap();
-            assert!(passed);
-        });
     }
 
     #[test]
