@@ -306,21 +306,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             })
         });
         for item in &items {
-            if item.meta["display"]["balance"] != true {
-                continue;
-            }
-            let (Some(id), Some(t), Some(windows)) = (
-                item.meta["id"].as_str(),
-                item.provider["dataAt"].as_u64(),
-                item.provider["data"]["windows"].as_array(),
-            ) else {
-                continue;
-            };
-            let history = self.extra_history.entry(id.to_owned()).or_default();
-            history.push(serde_json::json!({"timestampMs":t,"sampleIntervalMs":self.shell.refresh_minutes * 60_000,"data":{"windows":windows}}));
-            if history.len() > 2016 {
-                history.remove(0);
-            }
+            model::record_supplier_sample(&mut self.extra_history, &item.meta, &item.provider, self.shell.refresh_minutes);
         }
         self.suppliers = items;
     }
