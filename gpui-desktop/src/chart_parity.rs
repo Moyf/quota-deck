@@ -153,7 +153,8 @@ pub fn hour_segments(reset_at: u64, period_ms: u64, now: u64) -> Vec<DaySegment>
 pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64, refresh_minutes: u64) -> Option<BalanceForecast> {
     let end = meter.reset_at?;
     let period = meter.period_ms?;
-    if !(DAY..=WEEK).contains(&period) { return None; }
+    let short = period == 5 * HOUR;
+    if !short && !(DAY..=WEEK).contains(&period) { return None; }
     let id = meter.id.as_deref()?;
     let start = end.checked_sub(period)?;
     let points = snapshot["history"].as_array()?.iter().filter_map(|r| {
@@ -162,6 +163,7 @@ pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64, refresh_minut
         let w = r["data"]["windows"].as_array()?.iter().find(|w|
             w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
         let reset = w["resetAt"].as_u64()?;
+        if short && reset != end { return None; }
         if t < reset.saturating_sub(period + 1000) || t > reset.saturating_add(1000) { return None; }
         let used = w["usedPercent"].as_f64().filter(|v| (0.0..=100.0).contains(v))?;
         Some((t, 100.0 - used))
@@ -170,8 +172,27 @@ pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64, refresh_minut
     forecast_points(points, now, start, end, interval.saturating_add(interval / 2))
 }
 
+/// Match the Electron balance forecast label, independent of consumption guidance.
+#[cfg(windows)]
+pub fn balance_forecast_label(forecast: BalanceForecast, start: u64, end: u64) -> Option<String> {
+    if let Some(at) = balance_depletion_time(forecast, start, end) {
+        Some(format!("预计 {} 耗尽", local_reset_label(at)?))
+    } else {
+        Some(format!("重置时预计剩余 {:.2}%", f64::from(forecast.to.1) * 100.))
+    }
+}
+
+fn balance_depletion_time(forecast: BalanceForecast, start: u64, end: u64) -> Option<u64> {
+    let duration = end.checked_sub(start)?;
+    forecast.depleted.then(|| start.saturating_add(
+        (duration as f64 * f64::from(forecast.to.0)).round() as u64))
+}
+
 fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, max_age: u64) -> Option<BalanceForecast> {
-    if !(start..end).contains(&now) || end - start < DAY { return None; }
+    if !(start..end).contains(&now) { return None; }
+    let period = end - start;
+    let short = period == 5 * HOUR;
+    let lookback = if short { HOUR } else if period >= DAY { DAY } else { return None; };
     points.sort_by_key(|p| p.0); // stable: the last row at a duplicate timestamp wins
     let mut run = Vec::<(u64, f64)>::new();
     for (i, &p) in points.iter().enumerate() {
@@ -181,15 +202,22 @@ fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, 
     }
     let (t, balance) = *run.last()?;
     if now.checked_sub(t)? > max_age { return None; }
-    let cutoff = t.checked_sub(DAY)?;
+    let cutoff = t.checked_sub(lookback)?;
     if cutoff < run.first()?.0 { return None; }
     let i = run.partition_point(|p| p.0 < cutoff);
+    if short {
+        // Use at least three distinct points covering the last hour. Unlike
+        // weekly interpolation, do not extrapolate short-window gaps.
+        let first = if run[i].0 == cutoff { i } else { i - 1 };
+        let tail = &run[first..];
+        if tail.len() < 3 || tail.windows(2).any(|p| p[1].0 - p[0].0 > max_age) { return None; }
+    }
     let (t1, b1) = run[i];
     let beginning = if t1 == cutoff { b1 } else {
         let (t0, b0) = run[i - 1];
         b0 + (b1 - b0) * (cutoff - t0) as f64 / (t1 - t0) as f64
     };
-    let rate_per_ms = ((beginning - balance) / DAY as f64).max(0.0);
+    let rate_per_ms = ((beginning - balance) / lookback as f64).max(0.0);
     let left_ms = (end - now) as f64;
     let until_empty = if rate_per_ms > 0.0 { balance / rate_per_ms } else { f64::INFINITY };
     let depleted = until_empty <= left_ms;
@@ -204,6 +232,14 @@ fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_label_distinguishes_depletion_from_remaining_at_reset() {
+        let forecast = BalanceForecast { from: (0.25, 0.5), to: (1., 0.25), depleted: false };
+        assert_eq!(balance_depletion_time(forecast, 0, DAY), None);
+        let forecast = BalanceForecast { to: (0.5, 0.), depleted: true, ..forecast };
+        assert_eq!(balance_depletion_time(forecast, HOUR, DAY + HOUR), Some(DAY / 2 + HOUR));
+    }
 
     #[test]
     fn day_labels_do_not_overlap_and_today_has_priority() {
@@ -245,7 +281,24 @@ mod tests {
     }
 
     #[test]
-    fn weekly_fixture_projects_but_short_window_does_not() {
+    fn short_forecast_stays_in_current_window_and_requires_continuity() {
+        let minute = HOUR / 60;
+        let start = 10 * HOUR;
+        let now = start + 2 * HOUR;
+        let end = start + 5 * HOUR;
+        let mut points: Vec<_> = (0..=12).map(|i| (now - HOUR + i * 5 * minute, 45. - i as f64 * 2.5)).collect();
+        let green = forecast_points(points.clone(), now, start, end, 8 * minute).unwrap();
+        assert!(green.depleted);
+        assert_eq!(green.to, (0.5, 0.));
+        assert!(forecast_points(points.clone(), now + 9 * minute, start, end, 8 * minute).is_none());
+        points.remove(6);
+        assert!(forecast_points(points.clone(), now, start, end, 8 * minute).is_none());
+        points.push((now, 70.));
+        assert!(forecast_points(points, now, start, end, 8 * minute).is_none());
+    }
+
+    #[test]
+    fn weekly_fixture_projects_and_insufficient_short_history_does_not() {
         let now = 1_800_000_000_000;
         let snapshot = crate::model::demo(now);
         let meters: Vec<_> = crate::model::meters(&snapshot["providers"]["codex"]["data"]).collect();

@@ -874,7 +874,8 @@ pub fn calculate_in<T: TimeZone>(
     tz: &T,
 ) -> Option<Vec<RatePlot>> {
     let now = i64::try_from(now).ok()?;
-    let data = &snapshot["providers"]["codex"]["data"];
+    let provider = &snapshot["providers"]["codex"];
+    let data = &provider["data"];
     let Some(windows) = data["windows"].as_array() else {
         return Some(vec![]);
     };
@@ -884,19 +885,28 @@ pub fn calculate_in<T: TimeZone>(
         samples(snapshot)
     };
     let mut result = vec![];
-    for win in windows.iter().filter_map(window) {
+    for (value, win) in windows.iter().filter_map(|v| Some((v, window(v)?))) {
         if win.reset < 0 {
             continue;
         }
         let start = win.start();
         let mut guide = vec![];
-        if mode != Mode::Off && (start..win.reset).contains(&now) {
+        if mode != Mode::Off && provider["stale"] != true && (start..win.reset).contains(&now) {
             let recent = rows.iter().rev().find(|s| {
                 s.window.id == win.id
                     && s.window.period == win.period
-                    && (start..=win.reset).contains(&s.t)
+                    && s.window.reset == win.reset
+                    && (start..=now).contains(&s.t)
             });
-            if let Some(last) = recent {
+            // Successful live replies are sufficient for a flat budget guide
+            // at rollover or when scoped history cannot be written. History
+            // still supplies the learned shape, never another cycle's balance.
+            let live = epoch(&provider["dataAt"])
+                .filter(|t| (start..=now).contains(t) && recent.is_none_or(|s| *t >= s.t))
+                .and_then(|_| value["usedPercent"].as_f64())
+                .filter(|used| (0. ..=100.).contains(used))
+                .map(|used| 100. - used);
+            if let Some(remaining) = live.or_else(|| recent.map(|s| s.remaining)) {
                 let profile = match mode {
                     Mode::Simple => simple(tz, &consumption(rows.iter().copied(), win, false))
                         .map(Profile::Harmonic),
@@ -905,7 +915,7 @@ pub fn calculate_in<T: TimeZone>(
                     }
                     Mode::Off => None,
                 };
-                guide = project(tz, profile, now, win.reset, last.remaining);
+                guide = project(tz, profile, now, win.reset, remaining);
             }
         }
         let total = area(&guide);

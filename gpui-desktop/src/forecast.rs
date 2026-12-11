@@ -50,6 +50,43 @@ mod tests {
     }
 
     #[test]
+    fn fresh_live_balance_can_draw_before_current_window_history() {
+        use serde_json::json;
+        const H: u64 = 3_600_000;
+        let mut demo = model::demo(NOW);
+        demo["providers"]["codex"]["dataAt"] = json!(NOW);
+        demo["history"] = json!([]);
+        for mode in [Mode::Simple, Mode::Daily, Mode::Complex] {
+            let plots = calculate(&demo, mode, NOW).unwrap();
+            for (id, remaining) in [("primary_window", 71.), ("secondary_window", 44.)] {
+                let plot = plots.iter().find(|p| p.id == id).unwrap();
+                assert_eq!(plot.guide.len(), 2);
+                assert!((plot.total - remaining).abs() < 1e-8);
+            }
+        }
+        let off = calculate(&demo, Mode::Off, NOW).unwrap();
+        assert!(off.iter().all(|p| p.guide.is_empty()));
+
+        demo["history"] = model::demo(NOW)["history"].clone();
+        demo["providers"]["codex"]["stale"] = json!(true);
+        let stale = calculate(&demo, Mode::Simple, NOW).unwrap();
+        assert!(stale.iter().all(|p| p.guide.is_empty()));
+
+        demo["providers"]["codex"]["stale"] = json!(false);
+        demo["history"] = json!([]);
+        demo["providers"]["codex"]["dataAt"] = json!(NOW - 5 * H);
+        let old_cycle = calculate(&demo, Mode::Simple, NOW).unwrap();
+        assert!(
+            old_cycle
+                .iter()
+                .find(|p| p.id == "primary_window")
+                .unwrap()
+                .guide
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn daily_peaks_track_local_time_and_preserve_remaining_mass() {
         use serde_json::json;
         const H: u64 = 3_600_000;
