@@ -47,6 +47,10 @@ cargo run --locked -- --fixture-test
 
 本分支的 Rust 路线只包含 `rust-core` 和原生 GPUI，参考界面另在 `reference/tauri`。独立的上游 Electron 源码保持不变。功能来源：核心 #1、GPUI #2、上周与每日实耗 #5、外观精修 #4、四档预测 #3。
 
+## Windows x64 便携构建
+
+在本目录执行 `cargo build --locked --release`，产物为 `target\release\quota-deck-gpui.exe`。可执行文件内嵌图标与 MIT 许可；分发不需要安装器或额外资源文件。GitHub Actions 上传该 EXE，不另做一层 ZIP；从 Actions 页面下载时，GitHub 仍可能把产物包成一层 ZIP。
+
 ## 单文件体积实验
 
 Windows x64 上，对提交 `1a77967` 的静态 VC 运行库 release 做了一次本机对照：常规 `opt-level = "s"` 为 20,932,608 字节；临时启用 Thin LTO 和单代码生成单元后为 19,058,176 字节。优化版的隔离合成数据启动检查通过，尚未完成真实数据、不同设备或性能对比；不能以启动通过代替界面验收。该实验未修改默认发布配置：
