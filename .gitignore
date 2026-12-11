@@ -6,3 +6,5 @@ dist/
 !.env.example
 *.pem
 *.key
+
+/rust-core/target/
