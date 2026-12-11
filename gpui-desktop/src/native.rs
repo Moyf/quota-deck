@@ -45,6 +45,13 @@ fn menu_item(deck: Entity<Deck>, action: QuickAction, label: String, checked: bo
     })
 }
 
+fn apply_theme(light: bool, cx: &mut App) {
+    Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+    Theme::update(cx, |theme| {
+        theme.colors.popover = rgb(if light { 0xf5f5f5 } else { 0x202124 }).into();
+    });
+}
+
 struct Deck {
     focus: FocusHandle,
     snapshot: Arc<Value>,
@@ -903,7 +910,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .on_click(|_, _, cx| cx.stop_propagation()))
             .on_click(cx.listener(move |deck, _, _, cx| {
                 if deck.gesture.moved() { return; }
-                if deck.shell.collapsed.contains(&key) { deck.auto_fit_pending = true; }
+                deck.auto_fit_pending = true;
                 windows_shell::toggle(&mut deck.shell.collapsed, &key);
                 deck.save_shell();
                 cx.notify();
@@ -1072,7 +1079,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     self.setting_button(id, label, self.light == light)
                         .on_click(cx.listener(move |s, _, settings, cx| {
                             s.light = light;
-                            Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+                            apply_theme(light, cx);
                             s.save_shell();
                             settings.refresh();
                             cx.notify();
@@ -1765,7 +1772,7 @@ pub fn run() {
                     } else {
                         windows_shell::Preferences::load()
                     };
-                    Theme::change(if shell.light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+                    apply_theme(shell.light, cx);
                     let mode = if smoke || fixture { Mode::default() } else {
                         settings_path().as_deref().and_then(read_mode)
                             .or_else(|| profile().ok().and_then(|p| read_mode(&p.join("layout.json"))))
