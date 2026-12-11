@@ -4940,6 +4940,7 @@ dependencies = [
  "image",
  "quota-deck-core",
  "quota-deck-forecast",
+ "quota-model",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4947,6 +4948,13 @@ dependencies = [
  "tokio",
  "tray-icon",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quota-model"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

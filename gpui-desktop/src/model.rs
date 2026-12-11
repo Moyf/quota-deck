@@ -1,13 +1,6 @@
 use serde_json::{Value, json};
 
-#[derive(Debug, PartialEq)]
-pub struct Meter {
-    pub label: String,
-    pub remaining: f64,
-    pub reset_at: Option<u64>,
-    pub id: Option<String>,
-    pub period_ms: Option<u64>,
-}
+pub use quota_model::Meter;
 
 pub struct PlotBreak {
     pub from: (f32, f32),

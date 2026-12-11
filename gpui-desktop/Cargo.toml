@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+quota-model = { path = "../quota-model" }
 quota-deck-core = { path = "../rust-core", default-features = false }
 serde_json = "1"
 quota-deck-forecast = { path = "../rust-forecast" }
