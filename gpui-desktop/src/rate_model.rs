@@ -56,12 +56,10 @@ pub fn chart_runs(samples: &[Vec<Sample>], span: Span, now: u64, show_recommenda
     let start = span.start;
     let end = span.end;
     let period = span.duration();
-    let runs: Vec<Vec<(u64, f64)>> = samples.iter()
-        .map(|run| run.iter().map(|sample| (sample.time, sample.remaining)).collect()).collect();
     let rates = measured_rates(samples);
-    let recommendation = runs.last().and_then(|run| run.last()).and_then(|p| {
+    let recommendation = samples.last().and_then(|run| run.last()).and_then(|p| {
         (show_recommendation && !span.previous && (start..end).contains(&now))
-            .then(|| (p.1.max(0.) * HOUR as f64 / (end - now) as f64, now))
+            .then(|| (p.remaining.max(0.) * HOUR as f64 / (end - now) as f64, now))
     });
     let max = rates.iter().flatten().fold(1.0_f64, |m, p| m.max(p.1.ceil()))
         .max(recommendation.map_or(1., |(value, _)| value.ceil()));

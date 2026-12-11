@@ -264,7 +264,16 @@ impl SettingsPanel {
                             if let Some(deck) = panel.deck.upgrade() { deck.update(cx, |deck, cx| deck.request_refresh(cx)); }
                         }
                     }
-                    Ok((Err(error), _)) => { panel.review = None; panel.status = error.into(); }
+                    Ok((Err(error), sources)) => {
+                        if let Ok(sources) = sources {
+                            if panel.selected.as_ref().is_some_and(|id| !sources.iter().any(|source| source["id"].as_str() == Some(id.as_str()))) {
+                                panel.selected = None;
+                            }
+                            panel.sources = sources;
+                        }
+                        panel.review = None;
+                        panel.status = error.into();
+                    }
                     Err(_) => { panel.review = None; panel.status = "供应商操作中止".into(); }
                 }
                 cx.notify();
