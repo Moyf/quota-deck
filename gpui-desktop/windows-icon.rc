@@ -1,0 +1,2 @@
+// The shell reads this icon group directly from the portable executable.
+1 ICON "../assets/icon.ico"
