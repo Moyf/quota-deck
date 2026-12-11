@@ -1,4 +1,4 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(any(windows, test))]
 mod chart_parity;
 #[cfg(windows)]
@@ -7,6 +7,8 @@ mod interaction_model;
 mod history_model;
 #[cfg(windows)]
 mod chart_view;
+#[cfg(any(windows, test))]
+mod forecast;
 #[cfg(any(windows, test))]
 mod model;
 #[cfg(any(windows, test))]

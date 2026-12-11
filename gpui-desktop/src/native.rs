@@ -1,9 +1,11 @@
 use crate::{
     chart_parity,
     chart_view,
+    forecast::{self, Mode, RatePlot},
+    history_model::{self, Span},
     interaction_model::WindowGesture,
     model::{self, Meter},
-    rate_model,
+    rate_model::{self, DailyUsageMode},
     status_model,
     windows_shell::{self, CardOpacity, ChartHeight, TrayAction},
 };
@@ -13,9 +15,10 @@ use gpui_kit::component::{Icon, menu::{ContextMenuExt, PopupMenuItem}, theme::{T
 use quota_deck_core::{extra_service::ExtraService, providers};
 use serde_json::Value;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
-    path::PathBuf,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -25,7 +28,7 @@ actions!(quota_deck, [LockWidget]);
 
 #[derive(Clone)]
 enum QuickAction {
-    Refresh, Interval(u64), Provider(String), Balance, RateGuide,
+    Refresh, Interval(u64), Provider(String), Balance, Backfill, RateGuide, RateLog, Footer, DailyUsage(DailyUsageMode), LastWeek, Predict(Mode),
     BalanceSize(Option<ChartHeight>), RateSize(Option<ChartHeight>), Dates, Settings, Pin, Lock, Hide, Quit,
 
 }
@@ -33,8 +36,8 @@ enum QuickAction {
 const LOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4M12 15v2"/></svg>"#;
 const UNLOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.9-1M12 15v2"/></svg>"#;
 const REFRESH_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6v4h-4M4 18v-4h4M4.9 9a7.5 7.5 0 0 1 12.4-2.2L20 10M4 14l2.7 3.2A7.5 7.5 0 0 0 19.1 15"/></svg>"#;
-const CREDIT_MARKER_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="currentColor" stroke="#111215" stroke-width="1.5" stroke-linejoin="round" d="M6 1.4 10.6 6 6 10.6 1.4 6Z"/></svg>"##;
-const SETTINGS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-1.9 3.29-.08-.02a1.65 1.65 0 0 0-1.74.62l-.05.07h-3.8l-.03-.08a1.65 1.65 0 0 0-1.52-1.03 1.65 1.65 0 0 0-1.52 1.03l-.03.08h-3.8l-.05-.07a1.65 1.65 0 0 0-1.74-.62l-.08.02-1.9-3.29.06-.06A1.65 1.65 0 0 0 1.9 15l-.08-.03v-3.8l.08-.03a1.65 1.65 0 0 0 1.03-1.52c0-.44-.17-.86-.47-1.17L2.4 8.4l1.9-3.29.08.02a1.65 1.65 0 0 0 1.74-.62l.05-.07h3.8l.03.08a1.65 1.65 0 0 0 3.04 0l.03-.08h3.8l.05.07a1.65 1.65 0 0 0 1.74.62l.08-.02 1.9 3.29-.06.06a1.65 1.65 0 0 0 .33 1.82l.08.03v3.8Z"/></svg>"#;
+const CREDIT_MARKER_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="#f5f6f7" stroke="#15191f" stroke-width="2" stroke-linejoin="round" d="M6 1.8 10.2 6 6 10.2 1.8 6Z"/></svg>"##;
+const SETTINGS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19.4 13.5a7.8 7.8 0 0 0 0-3l2-1.5-2-3.5-2.4 1a8 8 0 0 0-2.6-1.5L14 2.5h-4L9.6 5A8 8 0 0 0 7 6.5l-2.4-1-2 3.5 2 1.5a7.8 7.8 0 0 0 0 3l-2 1.5 2 3.5 2.4-1a8 8 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a8 8 0 0 0 2.6-1.5l2.4 1 2-3.5Z"/></svg>"#;
 
 fn menu_item(deck: Entity<Deck>, action: QuickAction, label: String, checked: bool, enabled: bool) -> PopupMenuItem {
     PopupMenuItem::new(label).checked(checked).disabled(!enabled).on_click(move |_, window, cx| {
@@ -44,7 +47,10 @@ fn menu_item(deck: Entity<Deck>, action: QuickAction, label: String, checked: bo
 
 struct Deck {
     focus: FocusHandle,
-    snapshot: Value,
+    snapshot: Arc<Value>,
+    mode: Mode,
+    forecast_revision: u64,
+    plots: Vec<RatePlot>,
     runtime: Option<tokio::runtime::Runtime>,
     shell: windows_shell::Preferences,
     tray: Option<tray_icon::TrayIcon>,
@@ -54,6 +60,18 @@ struct Deck {
     busy: bool,
     refresh_queued: bool,
     gesture: WindowGesture,
+    reorder_preview: Option<Vec<String>>,
+    reorder_dragged: Option<String>,
+    reorder_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    reorder_offsets: HashMap<String, f32>,
+    reorder_revision: u64,
+    reorder_start: Option<Point<Pixels>>,
+    reorder_pointer: Option<Point<Pixels>>,
+    reorder_origin: Option<Bounds<Pixels>>,
+    reorder_active: bool,
+    reorder_container: Rc<Cell<Option<Bounds<Pixels>>>>,
+    reorder_landing: Option<(String, f32)>,
+    chart_hover: Option<(String, String)>,
     next_refresh_at: Option<u64>,
     auto_fit_pending: bool,
     initial_fit_done: bool,
@@ -69,16 +87,6 @@ struct Deck {
 struct Supplier {
     meta: Value,
     provider: Value,
-}
-
-#[derive(Clone)]
-struct ProviderDrag { id: String, title: String }
-
-impl Render for ProviderDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(10.)).py(px(5.)).rounded(px(6.))
-            .bg(rgba(0x17191ee8)).text_color(rgb(0xf4f4f5)).child(self.title.clone())
-    }
 }
 
 async fn approved_sources(service: Arc<ExtraService>, profile: Option<PathBuf>) -> Vec<Supplier> {
@@ -143,18 +151,134 @@ fn profile() -> Result<PathBuf, &'static str> {
         None => p,
     })
 }
+fn settings_path() -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("APPDATA")?);
+    root.is_absolute().then(|| {
+        root.join("quota-deck-gpui")
+            .join("forecast-preferences.json")
+    })
+}
+
+fn read_mode(file: &Path) -> Option<Mode> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(65_537)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 65_536 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_value(value["rateForecastMode"].clone())
+        .or_else(|_| serde_json::from_value(value["preferences"]["rateForecastMode"].clone()))
+        .ok()
+        .or_else(|| (value["preferences"]["showRecommended"] == false).then_some(Mode::Off))
+}
+
+fn save_mode(file: &Path, mode: Mode) -> std::io::Result<()> {
+    let dir = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(
+        temp.as_file_mut(),
+        &serde_json::json!({"rateForecastMode":mode}),
+    )?;
+    temp.as_file_mut().flush()?;
+    temp.persist(file).map_err(|e| e.error)?;
+    Ok(())
+}
+
 impl Deck {
-    fn reorder_providers(&mut self, dragged: &str, target: &str, known: &[String]) {
-        if dragged == target { return; }
-        let mut order = self.shell.order.clone();
-        for id in known {
-            if !order.contains(id) { order.push(id.clone()); }
+    fn rebuild_forecast(&mut self, cx: &mut Context<Self>) {
+        self.forecast_revision = self.forecast_revision.wrapping_add(1);
+        if self.shell.show_last_week || !self.shell.rate_chart || self.mode == Mode::Off ||
+            !self.snapshot["history"].as_array().is_some_and(|rows| !rows.is_empty())
+        {
+            self.plots.clear();
+            return;
         }
-        let Some(source) = order.iter().position(|id| id == dragged) else { return };
-        let item = order.remove(source);
-        let Some(destination) = order.iter().position(|id| id == target) else { return };
-        order.insert(destination, item);
-        self.shell.order = order;
+        let revision = self.forecast_revision;
+        let snapshot = self.snapshot.clone();
+        let mode = self.mode;
+        let task = cx.background_executor().spawn(async move {
+            forecast::calculate(&snapshot, mode, now())
+        });
+        cx.spawn(async move |view, cx| {
+            let plots = task.await.unwrap_or_default();
+            let _ = view.update(cx, |view, cx| {
+                if view.forecast_revision == revision {
+                    view.plots = plots;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn start_forecast_clock(&self, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_secs(60)).await;
+                if view.update(cx, |view, cx| {
+                    if !view.busy { view.rebuild_forecast(cx); }
+                }).is_err() { break; }
+            }
+        }).detach();
+    }
+
+    fn change_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.mode == mode { return; }
+        self.mode = mode;
+        self.plots.clear();
+        self.rebuild_forecast(cx);
+        if !self.fixture && !self.smoke {
+            if let Some(path) = settings_path() {
+                if save_mode(&path, mode).is_err() {
+                    self.issue = Some("预测设置未能保存，本次运行仍可使用");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+
+fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
+    span.filter(|span| span.previous).map(|span|
+        chart_parity::day_segments(span.end, span.duration(), now).into_iter().map(|day| day.start).collect()
+    ).unwrap_or_default()
+}
+
+    fn preview_reorder(&mut self, dragged: &str, mouse_y: Pixels) -> bool {
+        let bounds = self.reorder_bounds.borrow();
+        let mut order = self.reorder_preview.clone().unwrap_or_else(|| {
+            let mut visible: Vec<_> = bounds.iter().map(|(id, rect)| (id.clone(), rect.top())).collect();
+            visible.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            visible.into_iter().map(|(id, _)| id).collect()
+        });
+        let previous = order.clone();
+        let Some(from) = order.iter().position(|id| id == dragged) else { return false };
+        order.remove(from);
+        let destination = order.iter().filter(|id| bounds.get(*id)
+            .is_some_and(|rect| mouse_y > rect.top() + rect.size.height * 0.5)).count();
+        order.insert(destination, dragged.to_owned());
+        self.reorder_dragged = Some(dragged.to_owned());
+        if order == previous { self.reorder_preview = Some(order); return false; }
+        let Some(top) = previous.iter().filter_map(|id| bounds.get(id).map(|rect| rect.top().as_f32()))
+            .min_by(|a, b| a.total_cmp(b)) else { return false };
+        let mut next_top = top;
+        let mut offsets = HashMap::new();
+        for id in &order {
+            if let Some(rect) = bounds.get(id) {
+                offsets.insert(id.clone(), rect.top().as_f32() - next_top);
+                next_top += rect.size.height.as_f32() + 14.;
+            }
+        }
+        drop(bounds);
+        self.reorder_offsets = offsets;
+        self.reorder_revision = self.reorder_revision.wrapping_add(1);
+        self.reorder_preview = Some(order);
+        true
     }
     fn set_refresh_interval(&mut self, minutes: u64) {
         if ![1, 5, 10, 30].contains(&minutes) { return; }
@@ -233,10 +357,13 @@ impl Deck {
                 match result {
                     Ok((snapshot, suppliers)) => {
                         this.apply_suppliers(suppliers);
-                        this.snapshot = snapshot;
+                        this.snapshot = Arc::new(snapshot);
+                        this.plots.clear();
+                        this.rebuild_forecast(cx);
                     }
                     Err(e) => this.issue = Some(e),
                 }
+                this.update_tray_tooltip();
                 if this.refresh_queued {
                     this.refresh_queued = false;
                     this.request_refresh(cx);
@@ -254,9 +381,26 @@ impl Deck {
         self.shell.light = self.light;
         self.shell.chart = self.chart;
         self.shell.show_balance_forecast = self.show_balance_forecast;
+        if let Some(tray) = &self.tray { windows_shell::update_tray_menu(tray, &self.shell); }
         if self.shell.save().is_err() {
             self.issue = Some("窗口设置未能保存");
         }
+    }
+    fn update_tray_tooltip(&self) {
+        let Some(tray) = &self.tray else { return };
+        let summarize = |id: &str, label: &str| {
+            let provider = &self.snapshot["providers"][id];
+            if provider.is_null() { return format!("{label} …"); }
+            if provider["error"].is_string() && provider["data"].is_null() { return format!("{label} 离线"); }
+            let data = &provider["data"];
+            let window = if id == "glm" { &data["tokenWindow"] } else { &data["windows"][0] };
+            let used = window["usedPercent"].as_f64().map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".into());
+            let reset = window["resetAt"].as_u64().map(|t| format!("，{}", status_model::reset_countdown(t, now()))).unwrap_or_default();
+            let stale = if provider["error"].is_string() { "（沿用旧数据）" } else { "" };
+            format!("{label} {used}{reset}{stale}")
+        };
+        let summary = format!("Quota Deck · {} · {}", summarize("glm", "GLM"), summarize("codex", "Codex"));
+        let _ = tray.set_tooltip(Some(summary));
     }
     fn start_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = windows_shell::topmost(window, self.shell.topmost);
@@ -264,9 +408,12 @@ impl Deck {
             let _ = windows_shell::set_resizable(window, false);
         }
         windows_shell::hide_frame_border(window);
+        windows_shell::hide_from_taskbar(window);
         match windows_shell::create_tray() {
             Ok((tray, mut events)) => {
                 self.tray = Some(tray);
+                if let Some(tray) = &self.tray { windows_shell::update_tray_menu(tray, &self.shell); }
+                self.update_tray_tooltip();
                 window.on_window_should_close(cx, |window, _| !windows_shell::hide(window));
                 cx.spawn_in(window, async move |this, cx| {
                     while let Some(action) = events.recv().await {
@@ -279,6 +426,29 @@ impl Deck {
                                     deck.request_refresh(cx);
                                 }
                                 TrayAction::Quit => cx.quit(),
+                                TrayAction::Command(command) => {
+                                    let height = |v| match v { "off" => Some(None), "low" => Some(Some(ChartHeight::Low)), "medium" => Some(Some(ChartHeight::Medium)), "high" => Some(Some(ChartHeight::High)), _ => None };
+                                    let action = match command.as_str() {
+                                        "qd.settings" => Some(QuickAction::Settings),
+                                        "qd.forecast" => Some(QuickAction::Balance),
+                                        "qd.backfill" => Some(QuickAction::Backfill),
+                                        "qd.guide" => Some(QuickAction::RateGuide),
+                                        "qd.log" => Some(QuickAction::RateLog),
+                                        "qd.pin" => Some(QuickAction::Pin),
+                                        "qd.lock" => Some(QuickAction::Lock),
+                                        "qd.footer" => Some(QuickAction::Footer),
+                                        "qd.dates" => Some(QuickAction::Dates),
+                                        "qd.daily.off" => Some(QuickAction::DailyUsage(DailyUsageMode::Off)),
+                                        "qd.daily.percent" => Some(QuickAction::DailyUsage(DailyUsageMode::Percent)),
+                                        "qd.daily.rate" => Some(QuickAction::DailyUsage(DailyUsageMode::Rate)),
+                                        s if s.starts_with("qd.interval.") => s[12..].parse().ok().map(QuickAction::Interval),
+                                        s if s.starts_with("qd.provider.") => Some(QuickAction::Provider(s[12..].to_owned())),
+                                        s if s.starts_with("qd.balance.") => height(&s[11..]).map(QuickAction::BalanceSize),
+                                        s if s.starts_with("qd.rate.") => height(&s[8..]).map(QuickAction::RateSize),
+                                        _ => None,
+                                    };
+                                    if let Some(action) = action { deck.apply_quick_action(action, window, cx); }
+                                }
                             })
                             .is_err()
                         {
@@ -406,6 +576,11 @@ impl Deck {
                     .w(px(1.)).h_full().bg(self.panel()));
             }
         }
+        if m.reset_at.zip(m.period_ms).is_some_and(|(end, period)| period > 0 && at >= end.saturating_sub(period) && at <= end) {
+            bar = bar.child(div().absolute().left(relative(elapsed)).ml(px(-2.))
+                .top(px(0.)).w(px(4.)).h_full().bg(rgba(0x15191fdd))
+                .child(div().ml(px(1.)).w(px(2.)).h_full().bg(rgb(0xf5f6f7))));
+        }
         // Measure each date in the actual font and available axis width. Draw
         // today's label first so a short boundary day cannot crowd it out.
         let labels = canvas(move |bounds: Bounds<Pixels>, window: &mut Window, _| {
@@ -457,84 +632,201 @@ impl Deck {
         timeline
     }
 
-    fn chart(&self, m: &Meter, at: u64) -> impl IntoElement {
-        let forecast = self.show_balance_forecast
+    fn chart(&self, m: &Meter, at: u64, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let span = Span::for_meter(m, previous);
+        let forecast = (self.show_balance_forecast && !previous)
             .then(|| chart_parity::balance_forecast(&self.snapshot, m, at, self.shell.refresh_minutes))
             .flatten();
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
-        let data = model::balance_chart(&self.snapshot, m);
+        let data = model::balance_chart_in(&self.snapshot, m, span);
         let empty = data.runs.is_empty();
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
+        let key = format!("balance-plot-{}", m.id.as_deref().unwrap_or("window"));
+        let caption = self.chart_hover.as_ref().filter(|(id, _)| id == &key).map(|(_, text)| text.clone()).unwrap_or_else(|| "0–100%".into());
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
-                .child("余额").child("0–100%"))
-            .child(div().relative().child(self.plot_with_hover("balance", m, data.runs, data.breaks, forecast,
-                self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels()))
+                .child("余额").child(caption))
+            .child(div().relative().child(self.plot_with_hover("balance", m, span, data.runs, data.breaks, forecast,
+                self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels(),
+                false, vec![], false, vec![], Vec::new(), cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
-                    .text_size(px(10.)).text_color(dim).child("暂无连续有效采样"))))
+                    .text_size(px(10.)).text_color(dim).child(if previous { "上周暂无记录" } else { "暂无连续有效采样" }))))
     }
 
     fn balance_plot(
         &self, series: Vec<Vec<(f32, f32)>>, forecast: Option<chart_parity::BalanceForecast>,
     ) -> impl IntoElement {
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
-        chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()))
+        let fallback = series.first().and_then(|run| run.first()).filter(|point| point.1 < 1.).map(|_| (0., 1.));
+        chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, fallback, self.shell.balance_backfill, Vec::new(), Vec::new())
     }
     fn plot_with_hover(
-        &self, kind: &'static str, meter: &Meter, series: Vec<Vec<(f32, f32)>>,
+        &self, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
         breaks: Vec<model::PlotBreak>, forecast: Option<chart_parity::BalanceForecast>,
-        tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32,
+        tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32, logarithmic: bool,
+        daily_bars: Vec<(f32, f32, f32)>, daily_percentage: bool, daily_labels: Vec<(f32, f32, f32, String)>, projected: Vec<(f32, f32)>, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = format!("{kind}-plot-{}", meter.id.as_deref().unwrap_or("window"));
-        let start = meter.reset_at.zip(meter.period_ms).and_then(|(end, period)| end.checked_sub(period));
-        let period = meter.period_ms;
         let shared = Rc::new(series);
-        let has_data = !shared.is_empty();
+        let estimated_start = if kind == "balance" && !span.is_some_and(|span| span.previous) {
+            shared.first().and_then(|run| run.first()).and_then(|&first| model::inferred_start(&self.snapshot, meter, first))
+        } else { None };
+        let now_marker = span.filter(|s| !s.previous).map(|s| (s.start, s.duration())).and_then(|(start, period)| {
+            let at = now();
+            let (sample_x, sample_y) = *shared.last()?.last()?;
+            let sampled_at = start.saturating_add((sample_x as f64 * period as f64) as u64);
+            let fresh = at >= sampled_at && at - sampled_at <= self.shell.refresh_minutes * 90_000;
+            (fresh && at >= start && at <= start.saturating_add(period))
+                .then_some((((at - start) as f64 / period as f64) as f32, sample_y))
+        });
         let hover_series = shared.clone();
+        let move_series = shared.clone();
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let measured = bounds.clone();
         let tooltip_bounds = bounds.clone();
+        let move_bounds = bounds.clone();
+        let move_id = id.clone();
+        let exit_id = id.clone();
+        let tooltip_guide = forecast;
+        let tooltip_projection = projected.clone();
+        let tooltip_bars = daily_bars.clone();
         div().id(SharedString::from(id)).relative()
             .on_prepaint(move |rect, _, _| measured.set(Some(rect)))
-            .when(has_data, |el| el.tooltip(move |window, cx| {
-                let text = tooltip_bounds.get().and_then(|rect| {
+            .on_mouse_move(cx.listener(move |deck, event: &MouseMoveEvent, _, cx| {
+                let caption = move_bounds.get().and_then(|rect| {
                     let width = rect.size.width.as_f32();
                     if width <= 0. { return None; }
+                    let x = (event.position.x - rect.left()).as_f32() / width;
+                    let (sample_x, sample_y) = chart_parity::nearest_in_runs(&move_series, x, 2. / width)?;
+                    let span = span?;
+                    let time = span.start.saturating_add((sample_x as f64 * span.duration() as f64) as u64);
+                    Some(format!("{} · {:.2}{unit}", chart_parity::local_reset_label(time)?, sample_y as f64 * value_scale))
+                });
+                let next = caption.map(|text| (move_id.clone(), text));
+                if deck.chart_hover != next { deck.chart_hover = next; cx.notify(); }
+            }))
+            .on_mouse_exit(cx.listener(move |deck, _: &MouseExitEvent, _, cx| {
+                if deck.chart_hover.as_ref().is_some_and(|(id, _)| id == &exit_id) { deck.chart_hover = None; cx.notify(); }
+            }))
+            .tooltip(move |window, cx| {
+                let text = tooltip_bounds.get().and_then(|rect| {
+                    let width = rect.size.width.as_f32();
+                    let height = rect.size.height.as_f32();
+                    if width <= 0. || height <= 0. { return None; }
                     let x = (window.mouse_position().x - rect.left()).as_f32() / width;
+                    let y = (window.mouse_position().y - rect.top()).as_f32();
+                    if let Some(guide) = tooltip_guide {
+                        let guide_y = if logarithmic { ((guide.from.1 as f64 * value_scale).max(0.).ln_1p() / value_scale.ln_1p()) as f32 } else { guide.from.1 };
+                        let screen_y = height * (0.94 - 0.88 * guide_y);
+                        if kind == "rate" && x >= guide.from.0 && x <= guide.to.0 && (y - screen_y).abs() <= 7. {
+                            return Some(format!("推荐速率 {:.2} % / 天（均摊）", guide.from.1 as f64 * value_scale * 24.));
+                        }
+                    }
+                    if let Some(point) = tooltip_projection.windows(2).find(|p| x >= p[0].0 && x <= p[1].0 && p[1].0 > p[0].0) {
+                        let fraction = (x - point[0].0) / (point[1].0 - point[0].0);
+                        let value = point[0].1 + (point[1].1 - point[0].1) * fraction;
+                        let visible = if logarithmic { ((value as f64 * value_scale).max(0.).ln_1p() / value_scale.ln_1p()) as f32 } else { value };
+                        if (y - height * (0.94 - 0.88 * visible)).abs() <= 7. {
+                            return Some(format!("预测消耗 {:.2} % / h", value as f64 * value_scale));
+                        }
+                    }
+                    for (i, (left, right, top)) in tooltip_bars.iter().enumerate() {
+                        let normalized = if logarithmic && !daily_percentage { ((*top as f64 * value_scale).max(0.).ln_1p() / value_scale.ln_1p()) as f32 } else { *top };
+                        if x >= *left && x <= *right && y >= height * (0.94 - 0.88 * normalized) && y <= height * 0.94 {
+                            if let Some((_, _, _, label)) = daily_labels.get(i) { return Some(label.clone()); }
+                        }
+                    }
                     let (sample_x, sample_y) = chart_parity::nearest_in_runs(&hover_series, x, 2. / width)?;
-                    let time = start?.saturating_add((sample_x as f64 * period? as f64) as u64);
+                    let span = span?;
+                    let time = span.start.saturating_add((sample_x as f64 * span.duration() as f64) as u64);
                     let label = chart_parity::local_reset_label(time)?;
                     Some(format!("{label} · {:.2}{unit}", sample_y as f64 * value_scale))
                 }).unwrap_or_else(|| "该位置没有连续采样".into());
                 Tooltip::new(text).build(window, cx)
-            }))
-            .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height)))
+            })
+            .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
+                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), history_boundaries(span, now()), projected))
     }
-    fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>) -> impl IntoElement {
+    fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
-        let series = match rows {
-            Some(rows) => rate_model::chart_rows(rows, meter, at, self.shell.show_recommended, false),
-            None => rate_model::chart(&self.snapshot, meter, at, self.shell.show_recommended),
-        };
-        let maximum = series.as_ref().map_or(1., |s| s.max_per_hour);
-        let (runs, guide) = match series {
-            Some(series) => {
-                let guide = series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
-                    from: (x, y), to: (1., y), depleted: false,
-                });
-                (series.runs, guide)
+        let codex = rows.is_none();
+        let rows = rows.or_else(|| self.snapshot["history"].as_array().map(Vec::as_slice)).unwrap_or_default();
+        let span = Span::for_meter(meter, previous);
+        let mode = if codex { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
+        let mut days = Vec::new();
+        let mut series = span.map(|span| {
+            let history = history_model::series_in(rows, meter, codex, span);
+            let mut series = rate_model::chart_runs(&history.runs, span, at, !codex && self.shell.show_recommended);
+            if mode != DailyUsageMode::Off {
+                days = rate_model::daily_usage(&history.runs, span,
+                    &chart_parity::day_segments(span.end, span.duration(), at));
+                if mode == DailyUsageMode::Rate { series.include_daily_rates(&days); }
             }
+            series
+        });
+        let mut projected = Vec::new();
+        if codex && !previous && self.mode != Mode::Off &&
+            meter.reset_at.is_some_and(|reset| at < reset)
+        {
+            if let (Some(series), Some(plot)) = (series.as_mut(), self.plots.iter().find(|plot|
+                Some(plot.id.as_str()) == meter.id.as_deref() && Some(plot.reset_at) == meter.reset_at))
+            {
+                projected = series.with_projection(plot);
+            }
+        }
+        let maximum = series.as_ref().map_or(1., |s| s.max_per_hour);
+        let percent = mode == DailyUsageMode::Percent;
+        let ceiling = if percent { days.iter().fold(100.0_f64, |max, day| max.max(day.used.ceil())) } else { maximum };
+        let labels: Vec<_> = days.iter().map(|day| {
+            let rate = if percent { String::new() } else { format!(" · {:.2} % / h", day.rate) };
+            let value = ((if percent { day.used } else { day.rate }) / ceiling).clamp(0., 1.) as f32;
+            (day.start, day.observed_end, value, format!("{} 已记录消耗 {:.2}%{}", day.date, day.used, rate))
+        }).collect();
+        let bars = labels.iter().map(|(start, end, value, _)| (*start, *end, *value)).collect();
+        let (runs, guide) = match series {
+            Some(series) => (series.runs, series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
+                from: (x, y), to: (1., y), depleted: false,
+            })),
             None => (Vec::new(), None),
         };
         let empty = runs.is_empty();
+        let key = format!("rate-plot-{}", meter.id.as_deref().unwrap_or("window"));
+        let caption = self.chart_hover.as_ref().filter(|(id, _)| id == &key).map(|(_, text)| text.clone()).unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
-                .child("消耗").child(format!("0–{maximum:.0}% / h")))
-            .child(div().relative().child(self.plot_with_hover("rate", meter, runs, Vec::new(), guide,
-                blue, dim.alpha(0.35), rgba(0xe5bd7273), maximum, "% / h", self.shell.rate_height.pixels()))
+                .child(if percent { "消耗 · 日累计（%）" } else { "消耗" })
+                .child(caption))
+            .child(div().relative().child(self.plot_with_hover("rate", meter, span, runs, Vec::new(), guide,
+                blue, dim.alpha(0.35), rgba(0xe5bd7273), maximum, "% / h", self.shell.rate_height.pixels(),
+                self.shell.rate_log_scale, bars, percent, labels, projected, cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
                     .text_size(px(10.)).text_color(dim).child("需连续有效采样满 30 分钟"))))
+    }
+
+    fn previous_window(&self, meter: &Meter, at: u64, cx: &mut Context<Self>) -> impl IntoElement {
+        let dim = self.muted();
+        let span = Span::for_meter(meter, true);
+        let mut block = div().flex().flex_col().gap(px(2.))
+            .child(div().text_size(px(12.)).child(format!("{} · 上周", meter.label)));
+        let Some(span) = span else {
+            return block.child(div().text_size(px(10.)).text_color(dim).child("缺少当前窗口时间，无法定位上周"));
+        };
+        if self.chart { block = block.child(self.chart(meter, at, true, cx)); }
+        if self.shell.rate_chart { block = block.child(self.rate_chart(meter, at, None, true, cx)); }
+        if !self.chart && !self.shell.rate_chart {
+            let rows = self.snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let history = history_model::series_in(rows, meter, true, span);
+            let days = rate_model::daily_usage(&history.runs, span, &chart_parity::day_segments(span.end, span.duration(), at));
+            let label = if days.is_empty() { "上周暂无连续有效采样".into() } else {
+                format!("已记录消耗 {:.2}%", days.iter().map(|day| day.used).sum::<f64>())
+            };
+            block = block.child(div().text_size(px(10.)).text_color(dim).child(label));
+        }
+        let start = chart_parity::local_reset_label(span.start).unwrap_or_default();
+        let end = chart_parity::local_reset_label(span.end).unwrap_or_default();
+        block.child(div().flex().justify_between().bg(rgba(0x565b6555)).px(px(3.)).text_size(px(10.))
+            .text_color(dim).child(start).child(end))
     }
     fn card(&self, title: &str) -> Div {
         self.card_frame().child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
@@ -558,34 +850,60 @@ impl Deck {
     ) -> Stateful<Div> {
         let collapsed = self.shell.collapsed.contains(id);
         let data = &provider["data"];
+        let used = model::meters(data).map(|m| 100. - m.remaining).next()
+            .or_else(|| data["tokenWindow"]["usedPercent"].as_f64());
         let summary = if collapsed {
-            let used = model::meters(data).map(|m| 100. - m.remaining).next()
-                .or_else(|| data["tokenWindow"]["usedPercent"].as_f64());
-            used.map(|n| format!("已用 {n:.0}%")).unwrap_or_else(|| {
-                if provider["error"].is_string() { "读取失败".into() } else { "暂无额度".into() }
+            used.map(|n| format!("{n:.0}%")).unwrap_or_else(|| {
+                if provider["error"].is_string() { "离线".into() } else { "暂无额度".into() }
             })
         } else {
             String::new()
         };
+        let summary_color = match used {
+            Some(n) if n >= 90. => rgb(0xff6568),
+            Some(n) if n >= 75. => rgb(0xeab308),
+            None if provider["error"].is_string() => rgb(0xd3b66f),
+            _ => self.green(),
+        };
+        let expiry_warning = collapsed && id == "codex" && data["credits"].as_f64().is_some_and(|n| n > 0.)
+            && status_model::credit_expiring_soon(&data["creditExpiries"], now());
         let badge = data["planType"].as_str().or_else(|| data["level"].as_str()).unwrap_or("");
         let key = id.to_owned();
-        let drag = ProviderDrag { id: id.to_owned(), title: title.to_owned() };
+        let drag_id = id.to_owned();
         div().id(SharedString::from(format!("provider-header-{id}")))
+            .group("provider-header").relative().pr(px(27.))
             .flex().items_center().justify_between().gap(px(5.)).cursor_pointer()
             .text_size(px(15.)).font_weight(FontWeight::SEMIBOLD)
             .child(div().flex().items_center().gap(px(6.)).child(title.to_owned())
                 .when(!badge.is_empty(), |el| el.child(div().px(px(5.)).py(px(1.))
-                    .rounded(px(5.)).bg(self.track()).text_size(px(10.))
+                    .rounded(px(10.)).border_1().border_color(self.track()).text_size(px(10.))
                     .text_color(self.muted()).child(badge.to_uppercase()))))
-            .child(div().flex().gap(px(6.)).items_center().text_size(px(11.)).text_color(self.muted())
-                .child(summary).child(if collapsed { "▸" } else { "▾" })
-                .child(div().id(SharedString::from(format!("reorder-{id}")))
-                    .px(px(4.)).cursor_move().text_color(self.muted()).child("⠿")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .on_drag(drag, |info: &ProviderDrag, _, _, cx| cx.new(|_| info.clone()))))
+            .child(div().flex().gap(px(6.)).items_center().text_size(px(15.)).text_color(summary_color)
+                .when(expiry_warning, |el| el.child(div().id("credit-expiry-warning").size(px(12.))
+                    .rounded_full().bg(rgba(0x66aeff30)).flex().items_center().justify_center()
+                    .tooltip(|window, cx| Tooltip::new("有重置券将在 24 小时内到期").build(window, cx))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x66aeff)))))
+                .child(summary).child(div().text_size(px(11.)).text_color(self.muted()).child(if collapsed { "▸" } else { "▾" })))
+            .child(div().id(SharedString::from(format!("reorder-{id}")))
+                    .absolute().right(px(0.)).top(px(-2.)).px(px(5.)).py(px(2.))
+                    .rounded(px(5.)).bg(self.track()).cursor_move().text_color(self.muted())
+                    .opacity(0.).group_hover("provider-header", |style| style.opacity(1.))
+                    .tooltip(|window, cx| Tooltip::new("拖动调整顺序").build(window, cx))
+                    .child("⠿")
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |deck, event: &MouseDownEvent, _, cx| {
+                        deck.reorder_offsets.clear();
+                        deck.reorder_landing = None;
+                        deck.reorder_origin = deck.reorder_bounds.borrow().get(&drag_id).copied();
+                        deck.reorder_dragged = Some(drag_id.clone());
+                        deck.reorder_start = Some(event.position);
+                        deck.reorder_pointer = Some(event.position);
+                        deck.reorder_active = false;
+                        cx.stop_propagation();
+                    }))
+                    .on_click(|_, _, cx| cx.stop_propagation()))
             .on_click(cx.listener(move |deck, _, _, cx| {
                 if deck.gesture.moved() { return; }
+                if deck.shell.collapsed.contains(&key) { deck.auto_fit_pending = true; }
                 windows_shell::toggle(&mut deck.shell.collapsed, &key);
                 deck.save_shell();
                 cx.notify();
@@ -613,7 +931,16 @@ impl Deck {
             QuickAction::Quit => { cx.quit(); return; }
             QuickAction::Provider(id) => windows_shell::toggle(&mut self.shell.hidden, &id),
             QuickAction::Balance => self.show_balance_forecast = !self.show_balance_forecast,
+            QuickAction::Backfill => self.shell.balance_backfill = !self.shell.balance_backfill,
+            QuickAction::Predict(mode) => self.change_mode(mode, cx),
             QuickAction::RateGuide => self.shell.show_recommended = !self.shell.show_recommended,
+            QuickAction::DailyUsage(mode) => self.shell.daily_usage_mode = mode,
+            QuickAction::LastWeek => {
+                self.shell.show_last_week = !self.shell.show_last_week;
+                self.rebuild_forecast(cx);
+            }
+            QuickAction::RateLog => self.shell.rate_log_scale = !self.shell.rate_log_scale,
+            QuickAction::Footer => self.shell.footer_floating = !self.shell.footer_floating,
             QuickAction::BalanceSize(height) => {
                 self.chart = height.is_some();
                 if let Some(height) = height { self.shell.balance_height = height; }
@@ -621,6 +948,7 @@ impl Deck {
             QuickAction::RateSize(height) => {
                 self.shell.rate_chart = height.is_some();
                 if let Some(height) = height { self.shell.rate_height = height; }
+                self.rebuild_forecast(cx);
             }
             QuickAction::Dates => self.shell.codex_daily = !self.shell.codex_daily,
             QuickAction::Pin => {
@@ -801,13 +1129,39 @@ impl Deck {
                 cx.notify();
             })),
         );
+        let backfill = div().child(self.setting_button("balance-backfill", if self.shell.balance_backfill { "显示" } else { "隐藏" }, self.shell.balance_backfill)
+            .on_click(cx.listener(|s, _, settings, cx| {
+                s.shell.balance_backfill = !s.shell.balance_backfill;
+                s.save_shell(); settings.refresh(); cx.notify();
+            })));
+        let daily_mode = div().children(DailyUsageMode::ALL.into_iter().enumerate().map(|(index, (mode, label))| {
+            self.setting_button(SharedString::from(format!("daily-use-{index}")), label, self.shell.daily_usage_mode == mode)
+                .on_click(cx.listener(move |deck, _, settings, cx| {
+                    deck.shell.daily_usage_mode = mode;
+                    deck.save_shell(); settings.refresh(); cx.notify();
+                }))
+        }));
+        let last_week = div().child(self.setting_button("previous-week", "显示上周用量", self.shell.show_last_week)
+            .on_click(cx.listener(|deck, _, settings, cx| {
+                deck.shell.show_last_week = !deck.shell.show_last_week;
+                deck.rebuild_forecast(cx);
+                deck.save_shell(); settings.refresh(); cx.notify();
+            })));
         let consumption = div().children(sizes.into_iter().enumerate().map(|(index, (label, height))| {
             let selected = height.map_or(!self.shell.rate_chart, |h| self.shell.rate_chart && self.shell.rate_height == h);
             self.setting_button(SharedString::from(format!("rate-size-{index}")), label, selected)
                 .on_click(cx.listener(move |s, _, settings, cx| {
                     s.shell.rate_chart = height.is_some();
                     if let Some(height) = height { s.shell.rate_height = height; }
+                    s.rebuild_forecast(cx);
                     s.save_shell(); settings.refresh(); cx.notify();
+                }))
+        }));
+        let forecast = div().children(Mode::ALL.into_iter().map(|mode| {
+            self.setting_button(mode.key(), mode.label(), self.mode == mode)
+                .on_click(cx.listener(move |deck, _, settings, cx| {
+                    deck.change_mode(mode, cx);
+                    settings.refresh();
                 }))
         }));
         let rate_guide = div().child(self.setting_button("rate-guide", "推荐线", self.shell.show_recommended)
@@ -844,15 +1198,26 @@ impl Deck {
                         }
                     })),
             );
+        let footer_mode = div().children([(true, "悬浮"), (false, "固定底部")].into_iter().map(|(floating, label)| {
+            self.setting_button(if floating { "footer-floating" } else { "footer-pinned" }, label, self.shell.footer_floating == floating)
+                .on_click(cx.listener(move |s, _, settings, cx| {
+                    s.shell.footer_floating = floating; s.save_shell(); settings.refresh(); cx.notify();
+                }))
+        }));
         self.card("额度与外观")
             .child(self.setting_row("主题", theme))
             .child(self.setting_row("卡片不透明度", opacity))
             .child(self.setting_row("刷新间隔", interval))
             .child(self.setting_row("余额趋势图", charts))
             .child(self.setting_row("余额预测线", balance))
+            .child(self.setting_row("回溯到 100%", backfill))
             .child(self.setting_row("消耗速率", consumption))
-            .child(self.setting_row("消耗推荐线", rate_guide))
+            .child(self.setting_row("Codex 消耗预测", forecast))
+            .child(self.setting_row("自定义供应商推荐线", rate_guide))
+            .child(self.setting_row("Codex 每日消耗量", daily_mode))
+            .child(self.setting_row("Codex 历史视图", last_week))
             .child(self.setting_row("窗口", desktop))
+            .child(self.setting_row("状态栏", footer_mode))
     }
 }
 struct SettingsPanel {
@@ -897,6 +1262,14 @@ impl Render for Deck {
             let days = chart_parity::day_segments(end, period, at);
             assert!(days.len() >= 7 && days.iter().filter(|day| day.today).count() == 1);
             assert!(chart_parity::balance_forecast(&self.snapshot, &meters[1], at, 5).is_some());
+            for mode in Mode::ALL {
+                let forecast = forecast::calculate(&self.snapshot, mode, at).expect("forecast fixture");
+                let mut rate = rate_model::chart(&self.snapshot, &meters[1], at, false).expect("native rate fixture");
+                let guide = forecast.iter().find(|plot| Some(plot.id.as_str()) == meters[1].id.as_deref())
+                    .expect("forecast for weekly window");
+                assert_eq!(Some(guide.reset_at), meters[1].reset_at);
+                assert_eq!(rate.with_projection(guide).is_empty(), mode == Mode::Off);
+            }
             cx.on_next_frame(window, |deck, window, cx| {
                 assert!(windows_shell::topmost(window, true));
                 assert!(windows_shell::is_topmost(window));
@@ -923,6 +1296,10 @@ impl Render for Deck {
             }
             let at = now();
             for m in model::meters(&codex["data"]) {
+                if self.shell.show_last_week {
+                    cd = cd.child(self.previous_window(&m, at, cx));
+                    continue;
+                }
                 let days = match (m.reset_at, m.period_ms) {
                     (Some(end), Some(period)) if period == 5 * 3_600_000 =>
                         chart_parity::hour_segments(end, period, at),
@@ -932,10 +1309,10 @@ impl Render for Deck {
                 };
                 cd = cd.child(self.meter_heading(&m, !days.is_empty()));
                 if self.chart {
-                    cd = cd.child(self.chart(&m, at));
+                    cd = cd.child(self.chart(&m, at, false, cx));
                 }
                 if self.shell.rate_chart {
-                    cd = cd.child(self.rate_chart(&m, at, None));
+                    cd = cd.child(self.rate_chart(&m, at, None, false, cx));
                 }
                 cd = cd.child(self.meter_calendar(&m, days, at, &codex["data"]["creditExpiries"]));
             }
@@ -946,8 +1323,9 @@ impl Render for Deck {
                 let details = status_model::credit_details(&codex["data"]["creditExpiries"],
                     n.max(0.) as usize, chart_parity::local_date_label);
                 cd = cd.child(div().id("codex-credits").flex().justify_between().gap(px(8.))
-                    .when(n > 0., |el| el.tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx)))
-                    .child(label).child(format!("共 {n} 张可用")));
+                    .child(label).child(div().id("codex-credit-details").when(n > 0., |el| el.underline()
+                        .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx)))
+                        .child(format!("共 {n} 张可用"))));
             }
             if let Some(n) = self.snapshot["historyNotice"].as_str() {
                 cd = cd.child(n.to_owned());
@@ -1015,7 +1393,7 @@ impl Render for Deck {
                     }
                     if self.shell.rate_chart && item.meta["display"]["rate"] == true {
                         if let Some(history) = item.meta["id"].as_str().and_then(|id| self.extra_history.get(id)) {
-                            card = card.child(self.rate_chart(&m, now(), Some(history)));
+                            card = card.child(self.rate_chart(&m, now(), Some(history), false, cx));
                         }
                     }
                 }
@@ -1047,6 +1425,7 @@ impl Render for Deck {
             }
         };
         let footer_height = measured_footer.clone();
+        let footer_floating = self.shell.footer_floating;
         let footer = div()
             .flex_none()
             .flex()
@@ -1057,6 +1436,7 @@ impl Render for Deck {
             .py(px(3.))
             .rounded(px(9.))
             .bg(self.footer_fill())
+            .when(footer_floating, |el| el.opacity(0.).group_hover("widget-resize", |style| style.opacity(1.)))
             .text_size(px(12.))
             .child(
                 div()
@@ -1088,6 +1468,7 @@ impl Render for Deck {
             .on_prepaint(move |bounds, _, _| footer_height.set(bounds.size.height.as_f32()))
             ;
         let mut card_content = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
@@ -1099,25 +1480,49 @@ impl Render for Deck {
         if show_codex { card_items.push(("codex".into(), cd.into_any_element())); }
         if show_glm { card_items.push(("glm".into(), gl.into_any_element())); }
         card_items.extend(custom);
-        card_items.sort_by_key(|(id, _)| self.shell.order.iter().position(|saved| saved == id).unwrap_or(usize::MAX));
-        let mut known = vec!["codex".to_owned(), "glm".to_owned()];
-        known.extend(self.suppliers.iter().filter_map(|item| item.meta["id"].as_str().map(str::to_owned)));
-        card_content = card_content.children(card_items.into_iter().map(|(id, card)| {
-            let target = id.clone();
-            let known = known.clone();
-            div().id(SharedString::from(format!("provider-drop-{id}")))
-                .on_drop(cx.listener(move |deck, drag: &ProviderDrag, _, cx| {
-                    deck.reorder_providers(&drag.id, &target, &known);
-                    deck.save_shell(); cx.notify();
-                })).child(card)
-        }));
+        self.reorder_bounds.borrow_mut().retain(|id, _| card_items.iter().any(|(visible, _)| visible == id));
+        let order = self.reorder_preview.as_ref().unwrap_or(&self.shell.order);
+        card_items.sort_by_key(|(id, _)| order.iter().position(|saved| saved == id).unwrap_or(usize::MAX));
+        let mut floating_card = None;
+        for (id, card) in card_items {
+            let measured_id = id.clone();
+            let measured_bounds = self.reorder_bounds.clone();
+            let offset = self.reorder_offsets.get(&id).copied().unwrap_or(0.);
+            let revision = self.reorder_revision;
+            let landing_x = self.reorder_landing.as_ref().filter(|(landed, _)| landed == &id).map_or(0., |(_, x)| *x);
+            let dragged = self.reorder_active && self.reorder_dragged.as_deref() == Some(id.as_str());
+            let content = if dragged {
+                if let (Some(origin), Some(start), Some(pointer), Some(container)) =
+                    (self.reorder_origin, self.reorder_start, self.reorder_pointer, self.reorder_container.get()) {
+                    floating_card = Some(div().absolute()
+                        .left(origin.left() - container.left() + pointer.x - start.x)
+                        .top(origin.top() - container.top() + pointer.y - start.y)
+                        .w(origin.size.width).child(card));
+                    div().h(origin.size.height).into_any_element()
+                } else { card }
+            } else { card };
+            let animated = div().relative().child(content);
+            card_content = card_content.child(div().id(SharedString::from(format!("provider-drop-{id}")))
+                .on_prepaint(move |rect, _, _| { measured_bounds.borrow_mut().insert(measured_id.clone(), rect); })
+                .child(animated.with_animation(
+                    SharedString::from(format!("provider-shift-{id}-{revision}")),
+                    Animation::new(Duration::from_millis(180)).with_easing(|t| 1. - (1. - t).powi(3)),
+                    move |el, progress| el.top(px(offset * (1. - progress))).left(px(landing_x * (1. - progress))),
+                )));
+        }
+        if let Some(card) = floating_card { card_content = card_content.child(card); }
         let footer_height = measured_footer.clone();
+        let measured_container = self.reorder_container.clone();
         let card_content = card_content.on_prepaint(move |bounds, window, _| {
+            measured_container.set(Some(bounds));
             if !auto_fit { return; }
             let content_height = bounds.size.height.as_f32();
             window.on_next_frame(move |window, cx| {
                 let footer = footer_height.get();
-                let desired = content_height + footer + 40.; // root, stack padding and gap
+                // The floating scroll container reserves 70 px below its viewport;
+                // include that reservation as well as its vertical padding so the
+                // last card is not clipped after expanding from a short window.
+                let desired = content_height + (footer + 44.).max(84.);
                 let max_height = window.display(cx).map(|display| display.visible_bounds().size.height.as_f32() * 0.75)
                     .unwrap_or(720.);
                 let min_height = (footer + 100.).min(max_height);
@@ -1125,7 +1530,9 @@ impl Render for Deck {
                 window.resize(size(window.viewport_size().width, px(height)));
             });
         });
-        let cards = div().id("quota-deck-scroll").flex().flex_col().flex_1().min_h(px(0.))
+        let cards = div().id("quota-deck-scroll").flex().flex_col().min_h(px(0.))
+            .when(!footer_floating, |el| el.flex_1())
+            .when(footer_floating, |el| el.flex_none().max_h((window.viewport_size().height - px(70.)).max(px(0.))))
             .overflow_y_scroll().px(px(10.)).py(px(7.)).child(card_content);
         let menu_deck = cx.entity();
         let mut menu_providers = vec![("codex".to_owned(), "Codex".to_owned()),
@@ -1138,14 +1545,20 @@ impl Render for Deck {
         let hidden = self.shell.hidden.clone();
         let visible = menu_providers.iter().filter(|(id, _)| !hidden.contains(id)).count();
         let daily = self.shell.codex_daily;
+        let show_last_week = self.shell.show_last_week;
         let chart = self.chart;
         let balance = self.show_balance_forecast;
+        let backfill = self.shell.balance_backfill;
         let balance_height = self.shell.balance_height;
         let rate_height = self.shell.rate_height;
         let rate_chart = self.shell.rate_chart;
         let rate_guide = self.shell.show_recommended;
+        let rate_log = self.shell.rate_log_scale;
+        let daily_usage = self.shell.daily_usage_mode;
+        let selected_mode = self.mode;
         let pinned = self.shell.topmost;
         let locked = self.shell.locked;
+        let floating_footer = self.shell.footer_floating;
         let busy = self.busy;
         let refresh_minutes = self.shell.refresh_minutes;
         let can_hide = self.tray.is_some();
@@ -1153,6 +1566,7 @@ impl Render for Deck {
         // cards and the status bar are the only background surfaces.
         div()
             .id("quota-widget")
+            .group("widget-resize")
             .key_context("QuotaDeck")
             .track_focus(&self.focus)
             .size_full()
@@ -1163,12 +1577,32 @@ impl Render for Deck {
             .text_size(px(15.))
             .text_color(self.ink())
             .relative()
+            .when(!locked, |root| root.border_2().border_dashed().border_color(gpui_kit::transparent_black())
+                .hover(|style| style.border_color(rgba(0x758496c0)))
+                .children([(true, true), (true, false), (false, true), (false, false)].into_iter().map(|(top, left)| {
+                    div().absolute().size(px(8.)).bg(rgba(0x758496dd)).border_1().border_color(rgba(0xffffff99)).invisible()
+                        .group_hover("widget-resize", |style| style.visible())
+                        .when(top, |el| el.top(px(0.))).when(!top, |el| el.bottom(px(0.)))
+                        .when(left, |el| el.left(px(0.))).when(!left, |el| el.right(px(0.)))
+                })))
             .child(cards)
             .child(footer)
             .on_mouse_down(MouseButton::Left, cx.listener(|deck, event: &MouseDownEvent, _, _| {
                 deck.gesture.press(event.position.x.as_f32(), event.position.y.as_f32(), deck.shell.locked);
             }))
             .on_mouse_move(cx.listener(|deck, event: &MouseMoveEvent, window, cx| {
+                if let (Some(id), Some(start)) = (deck.reorder_dragged.clone(), deck.reorder_start) {
+                    if event.dragging() {
+                        let distance = (event.position.x - start.x).as_f32().hypot((event.position.y - start.y).as_f32());
+                        if distance >= 4. || deck.reorder_active {
+                            deck.reorder_active = true;
+                            deck.reorder_pointer = Some(event.position);
+                            deck.preview_reorder(&id, event.position.y);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 if deck.gesture.movement(event.position.x.as_f32(), event.position.y.as_f32(), event.dragging())
                     && !windows_shell::begin_window_drag(window)
                 {
@@ -1176,7 +1610,34 @@ impl Render for Deck {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|deck, _: &MouseUpEvent, _, _| deck.gesture.release()))
+            .on_mouse_up(MouseButton::Left, cx.listener(|deck, event: &MouseUpEvent, _, cx| {
+                if deck.reorder_active {
+                    let valid = deck.reorder_bounds.borrow().values().any(|bounds| bounds.contains(&event.position));
+                    if valid {
+                        if let Some(mut order) = deck.reorder_preview.take() {
+                            for id in &deck.shell.order { if !order.contains(id) { order.push(id.clone()); } }
+                            deck.shell.order = order;
+                            deck.save_shell();
+                        }
+                        if let (Some(id), Some(origin), Some(start), Some(pointer)) =
+                            (deck.reorder_dragged.clone(), deck.reorder_origin, deck.reorder_start, deck.reorder_pointer) {
+                            if let Some(target) = deck.reorder_bounds.borrow().get(&id).copied() {
+                                let dy = (origin.top() + pointer.y - start.y - target.top()).as_f32();
+                                let dx = (origin.left() + pointer.x - start.x - target.left()).as_f32();
+                                deck.reorder_offsets.clear(); deck.reorder_offsets.insert(id.clone(), dy);
+                                deck.reorder_landing = Some((id, dx));
+                                deck.reorder_revision = deck.reorder_revision.wrapping_add(1);
+                            }
+                        }
+                    } else {
+                        deck.reorder_offsets.clear(); deck.reorder_landing = None;
+                    }
+                    cx.notify();
+                }
+                deck.reorder_preview = None; deck.reorder_dragged = None; deck.reorder_start = None;
+                deck.reorder_pointer = None; deck.reorder_origin = None; deck.reorder_active = false;
+                deck.gesture.release();
+            }))
             .on_action(cx.listener(|deck, _: &LockWidget, window, cx| {
                 if !deck.shell.locked {
                     if windows_shell::set_resizable(window, false) {
@@ -1203,16 +1664,20 @@ impl Render for Deck {
                         }
                     })
                     .separator()
-                    .submenu("显示供应商", window, cx, move |mut menu, _, _| {
+                    .submenu("显示供应商", window, cx, {
+                        let deck = menu_deck.clone();
+                        move |mut menu, _, _| {
                         for (id, name) in &providers {
                             let shown = !hidden.contains(id);
                             menu = menu.item(menu_item(deck.clone(), QuickAction::Provider(id.clone()), name.clone(), shown, !shown || visible > 1));
                         }
                         menu
+                        }
                     })
                     .submenu("Codex", window, cx, {
                         let deck = menu_deck.clone();
                         move |menu, _, _| menu.item(menu_item(deck.clone(), QuickAction::Dates, "按天显示".into(), daily, true))
+                            .item(menu_item(deck.clone(), QuickAction::LastWeek, "显示上周用量".into(), show_last_week, true))
                     })
                     .submenu("余额趋势图", window, cx, {
                         let deck = menu_deck.clone();
@@ -1223,17 +1688,36 @@ impl Render for Deck {
                                 menu = menu.item(menu_item(deck.clone(), QuickAction::BalanceSize(height), label.into(), checked, true));
                             }
                             menu.separator().item(menu_item(deck.clone(), QuickAction::Balance, "显示预测线".into(), balance, true))
+                                .item(menu_item(deck.clone(), QuickAction::Backfill, "回溯到 100%".into(), backfill, true))
                         }
                     })
                     .submenu("消耗速率图", window, cx, {
                         let deck = menu_deck.clone();
-                        move |mut menu, _, _| {
+                        move |mut menu, window, cx| {
                             for (label, height) in [("关闭", None), ("低", Some(ChartHeight::Low)),
                                 ("中", Some(ChartHeight::Medium)), ("高", Some(ChartHeight::High))] {
                                 let checked = if let Some(h) = height { rate_chart && rate_height == h } else { !rate_chart };
                                 menu = menu.item(menu_item(deck.clone(), QuickAction::RateSize(height), label.into(), checked, true));
                             }
-                            menu.separator().item(menu_item(deck.clone(), QuickAction::RateGuide, "显示推荐速率线".into(), rate_guide, true))
+                            let daily_deck = deck.clone();
+                            menu.separator().item(menu_item(deck.clone(), QuickAction::RateGuide, "显示自定义供应商推荐线".into(), rate_guide, true))
+                                .submenu("每日消耗量", window, cx, move |mut menu, _, _| {
+                                    for (label, mode) in [("关闭", DailyUsageMode::Off), ("开启（%）", DailyUsageMode::Percent), ("开启（% / h）", DailyUsageMode::Rate)] {
+                                        menu = menu.item(menu_item(daily_deck.clone(), QuickAction::DailyUsage(mode), label.into(), daily_usage == mode, true));
+                                    }
+                                    menu
+                                })
+                                .item(menu_item(deck.clone(), QuickAction::RateLog, "对数坐标".into(), rate_log, true))
+
+                        }
+                    })
+                    .submenu("Codex 消耗预测", window, cx, {
+                        let deck = menu_deck.clone();
+                        move |mut menu, _, _| {
+                            for mode in Mode::ALL {
+                                menu = menu.item(menu_item(deck.clone(), QuickAction::Predict(mode), mode.label().into(), selected_mode == mode, true));
+                            }
+                            menu
                         }
                     })
                     .submenu("窗口", window, cx, {
@@ -1241,6 +1725,7 @@ impl Render for Deck {
                         move |menu, _, _| menu
                             .item(menu_item(deck.clone(), QuickAction::Pin, "始终置顶".into(), pinned, true))
                             .item(menu_item(deck.clone(), QuickAction::Lock, "锁定位置和大小".into(), locked, true))
+                            .item(menu_item(deck.clone(), QuickAction::Footer, "状态栏悬浮显示".into(), floating_footer, true))
                     })
                     .separator()
                     .item(menu_item(menu_deck.clone(), QuickAction::Settings, "设置…".into(), false, true))
@@ -1281,11 +1766,19 @@ pub fn run() {
                         windows_shell::Preferences::load()
                     };
                     Theme::change(if shell.light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+                    let mode = if smoke || fixture { Mode::default() } else {
+                        settings_path().as_deref().and_then(read_mode)
+                            .or_else(|| profile().ok().and_then(|p| read_mode(&p.join("layout.json"))))
+                            .unwrap_or_else(|| if shell.show_recommended { Mode::default() } else { Mode::Off })
+                    };
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);
                     let mut view = Deck {
                         focus,
-                        snapshot: model::startup_snapshot(smoke || fixture, now()),
+                        snapshot: Arc::new(model::startup_snapshot(smoke || fixture, now())),
+                        mode,
+                        forecast_revision: 0,
+                        plots: Vec::new(),
                         runtime: None,
                         shell: shell.clone(),
                         tray: None,
@@ -1295,6 +1788,18 @@ pub fn run() {
                         busy: false,
                         refresh_queued: false,
                         gesture: WindowGesture::default(),
+                        reorder_preview: None,
+                        reorder_dragged: None,
+                        reorder_bounds: Rc::new(RefCell::new(HashMap::new())),
+                        reorder_offsets: HashMap::new(),
+                        reorder_revision: 0,
+                        reorder_start: None,
+                        reorder_pointer: None,
+                        reorder_origin: None,
+                        reorder_active: false,
+                        reorder_container: Rc::new(Cell::new(None)),
+                        reorder_landing: None,
+                        chart_hover: None,
                         next_refresh_at: None,
                         auto_fit_pending: smoke || fixture,
                         initial_fit_done: smoke || fixture,
@@ -1311,6 +1816,8 @@ pub fn run() {
                         view.request_refresh(cx);
                     }
                     view.start_shell(window, cx);
+                    if fixture { view.rebuild_forecast(cx); }
+                    if !smoke { view.start_forecast_clock(cx); }
                     view
                 })
             },
