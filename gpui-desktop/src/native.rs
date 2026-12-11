@@ -117,9 +117,9 @@ async fn approved_sources(service: Arc<ExtraService>, profile: Option<PathBuf>) 
                 };
                 if meta["saved"] != true {
                     let message = if meta["needsReview"] == true {
-                        "授权需要重新核对，请在 Rust 参考界面处理"
+                        "授权需要重新核对，请在设置中处理"
                     } else {
-                        "尚未授权，请在 Rust 参考界面配置"
+                        "尚未授权，请在设置中配置"
                     };
                     return Some(Supplier { meta, provider: serde_json::json!({"data":null,"error":message}) });
                 }
