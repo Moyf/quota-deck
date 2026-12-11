@@ -1,3 +1,4 @@
+mod settings;
 use crate::{
     chart_parity,
     chart_view,
@@ -12,6 +13,7 @@ use crate::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{Icon, menu::{ContextMenuExt, PopupMenuItem}, theme::{Theme, ThemeMode}, tooltip::Tooltip};
+use gpui_kit::component::input::InputState;
 use quota_deck_core::{extra_service::ExtraService, providers};
 use serde_json::Value;
 use std::{
@@ -85,7 +87,7 @@ struct Deck {
     light: bool,
     chart: bool,
     show_balance_forecast: bool,
-    settings_window: Option<WindowHandle<SettingsPanel>>,
+    settings_window: Option<WindowHandle<settings::SettingsPanel>>,
     settings_pending: bool,
     smoke: bool,
     fixture: bool,
@@ -115,9 +117,9 @@ async fn approved_sources(service: Arc<ExtraService>, profile: Option<PathBuf>) 
                 };
                 if meta["saved"] != true {
                     let message = if meta["needsReview"] == true {
-                        "授权需要重新核对，请在 Rust 参考界面处理"
+                        "授权需要重新核对，请在设置中处理"
                     } else {
-                        "尚未授权，请在 Rust 参考界面配置"
+                        "尚未授权，请在设置中配置"
                     };
                     return Some(Supplier { meta, provider: serde_json::json!({"data":null,"error":message}) });
                 }
@@ -306,21 +308,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             })
         });
         for item in &items {
-            if item.meta["display"]["balance"] != true {
-                continue;
-            }
-            let (Some(id), Some(t), Some(windows)) = (
-                item.meta["id"].as_str(),
-                item.provider["dataAt"].as_u64(),
-                item.provider["data"]["windows"].as_array(),
-            ) else {
-                continue;
-            };
-            let history = self.extra_history.entry(id.to_owned()).or_default();
-            history.push(serde_json::json!({"timestampMs":t,"sampleIntervalMs":self.shell.refresh_minutes * 60_000,"data":{"windows":windows}}));
-            if history.len() > 2016 {
-                history.remove(0);
-            }
+            model::record_supplier_sample(&mut self.extra_history, &item.meta, &item.provider, self.shell.refresh_minutes);
         }
         self.suppliers = items;
     }
@@ -994,23 +982,36 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let main = window.window_handle();
         let display_id = window.display(cx).map(|display| display.id());
         let pinned = self.shell.topmost;
+        let extras = self.extras.clone();
+        let fixture = self.fixture;
         let owner = cx.entity();
         // Finish the main-window event before constructing or reading the settings view.
         App::defer(cx, move |app| {
             let deck = owner.downgrade();
-            let bounds = Bounds::centered(display_id, size(px(440.), px(365.)), app);
+            let bounds = Bounds::centered(display_id, size(px(500.), px(620.)), app);
             let opening = app.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     display_id,
-                    window_min_size: Some(size(px(350.), px(285.))),
+                    titlebar: Some(TitlebarOptions { appears_transparent: true, ..Default::default() }),
+                    window_min_size: Some(size(px(320.), px(285.))),
                     ..Default::default()
                 },
                 move |window, cx| {
                     window.set_window_title("Quota Deck 设置");
                     // Keep settings above the pinned widget without changing its pin preference.
                     if pinned { let _ = windows_shell::topmost(window, true); }
-                    cx.new(|_| SettingsPanel { deck, main })
+                    let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("输入 API Key，不回填"));
+                    let sources = if fixture {
+                        Ok(vec![serde_json::json!({"id":"fixture","name":"合成供应商","url":"https://fixture.invalid/quota","revision":"fixture-revision","saved":false})])
+                    } else { profile().and_then(|path| extras.list(&path)) };
+                    let (sources, status) = match sources {
+                        Ok(sources) => (sources, String::new()),
+                        Err(error) => (Vec::new(), error.to_owned()),
+                    };
+                    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok();
+                    cx.new(|_| settings::SettingsPanel { deck, main, extras, key, sources, selected: None,
+                        review: None, status, pending: false, runtime, fixture })
                 },
             );
             app.spawn(async move |cx| {
@@ -1044,10 +1045,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .px(px(7.))
-            .py(px(3.))
-            .rounded(px(6.))
+            .py(px(5.))
+            .rounded(px(7.))
             .border_1()
             .border_color(if selected { self.green() } else { self.track() })
+            .bg(if selected { self.green().opacity(0.12) } else { self.track().opacity(0.35) })
             .text_color(if selected { self.green() } else { self.ink() })
             .hover(move |style| style.bg(hover))
             .child(label)
@@ -1061,196 +1063,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .hover(move |style| style.bg(hover))
             .child(Icon::default().data(icon).size(px(16.)))
     }
-    fn setting_row(&self, label: &'static str, values: Div) -> Div {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(6.))
-            .child(div().text_color(self.muted()).child(label))
-            .child(values.flex().flex_wrap().gap(px(4.)))
-    }
-    fn settings(&self, main: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
-        let theme = div().children(
-            [("theme-dark", "深色", false), ("theme-light", "浅色", true)]
-                .into_iter()
-                .map(|(id, label, light)| {
-                    self.setting_button(id, label, self.light == light)
-                        .on_click(cx.listener(move |s, _, settings, cx| {
-                            s.light = light;
-                            apply_theme(light, cx);
-                            s.save_shell();
-                            settings.refresh();
-                            cx.notify();
-                        }))
-                }),
-        );
-        let opacity = div().children(
-            [("opacity-faint", "40%", CardOpacity::Faint), ("opacity-light", "60%", CardOpacity::Light),
-             ("opacity-medium", "82%", CardOpacity::Medium), ("opacity-high", "90%", CardOpacity::High),
-             ("opacity-solid", "100%", CardOpacity::Solid)]
-                .into_iter()
-                .map(|(id, label, opacity)| {
-                    self.setting_button(id, label, self.shell.card_opacity == opacity)
-                        .on_click(cx.listener(move |s, _, settings, cx| {
-                            s.shell.card_opacity = opacity;
-                            s.save_shell();
-                            settings.refresh();
-                            cx.notify();
-                        }))
-                }),
-        );
-        let interval = div().children(
-            [("interval-1", "1 分钟", 1), ("interval-5", "5 分钟", 5),
-             ("interval-10", "10 分钟", 10), ("interval-30", "30 分钟", 30)]
-                .into_iter().map(|(id, label, minutes)| {
-                    self.setting_button(id, label, self.shell.refresh_minutes == minutes)
-                        .on_click(cx.listener(move |deck, _, settings, cx| {
-                            deck.set_refresh_interval(minutes);
-                            deck.save_shell(); settings.refresh(); cx.notify();
-                        }))
-                }),
-        );
-        let sizes = [("关闭", None), ("低", Some(ChartHeight::Low)),
-            ("中", Some(ChartHeight::Medium)), ("高", Some(ChartHeight::High))];
-        let charts = div().children(sizes.into_iter().enumerate().map(|(index, (label, height))| {
-            let selected = height.map_or(!self.chart, |h| self.chart && self.shell.balance_height == h);
-            self.setting_button(SharedString::from(format!("balance-size-{index}")), label, selected)
-                .on_click(cx.listener(move |s, _, settings, cx| {
-                    s.chart = height.is_some();
-                    if let Some(height) = height { s.shell.balance_height = height; }
-                    s.save_shell(); settings.refresh(); cx.notify();
-                }))
-        }));
-        let balance = div().child(
-            self.setting_button(
-                "balance-forecast",
-                if self.show_balance_forecast { "显示" } else { "隐藏" },
-                self.show_balance_forecast,
-            )
-            .on_click(cx.listener(|s, _, settings, cx| {
-                s.show_balance_forecast = !s.show_balance_forecast;
-                s.save_shell();
-                settings.refresh();
-                cx.notify();
-            })),
-        );
-        let backfill = div().child(self.setting_button("balance-backfill", if self.shell.balance_backfill { "显示" } else { "隐藏" }, self.shell.balance_backfill)
-            .on_click(cx.listener(|s, _, settings, cx| {
-                s.shell.balance_backfill = !s.shell.balance_backfill;
-                s.save_shell(); settings.refresh(); cx.notify();
-            })));
-        let daily_mode = div().children(DailyUsageMode::ALL.into_iter().enumerate().map(|(index, (mode, label))| {
-            self.setting_button(SharedString::from(format!("daily-use-{index}")), label, self.shell.daily_usage_mode == mode)
-                .on_click(cx.listener(move |deck, _, settings, cx| {
-                    deck.shell.daily_usage_mode = mode;
-                    deck.save_shell(); settings.refresh(); cx.notify();
-                }))
-        }));
-        let last_week = div().child(self.setting_button("previous-week", "显示上周用量", self.shell.show_last_week)
-            .on_click(cx.listener(|deck, _, settings, cx| {
-                deck.shell.show_last_week = !deck.shell.show_last_week;
-                deck.rebuild_forecast(cx);
-                deck.save_shell(); settings.refresh(); cx.notify();
-            })));
-        let consumption = div().children(sizes.into_iter().enumerate().map(|(index, (label, height))| {
-            let selected = height.map_or(!self.shell.rate_chart, |h| self.shell.rate_chart && self.shell.rate_height == h);
-            self.setting_button(SharedString::from(format!("rate-size-{index}")), label, selected)
-                .on_click(cx.listener(move |s, _, settings, cx| {
-                    s.shell.rate_chart = height.is_some();
-                    if let Some(height) = height { s.shell.rate_height = height; }
-                    s.rebuild_forecast(cx);
-                    s.save_shell(); settings.refresh(); cx.notify();
-                }))
-        }));
-        let forecast = div().children(Mode::ALL.into_iter().map(|mode| {
-            self.setting_button(mode.key(), mode.label(), self.mode == mode)
-                .on_click(cx.listener(move |deck, _, settings, cx| {
-                    deck.change_mode(mode, cx);
-                    settings.refresh();
-                }))
-        }));
-        let rate_guide = div().child(self.setting_button("rate-guide", "推荐线", self.shell.show_recommended)
-                .on_click(cx.listener(|s, _, settings, cx| {
-                    s.shell.show_recommended = !s.shell.show_recommended;
-                    s.save_shell(); settings.refresh(); cx.notify();
-                })));
-        let desktop = div()
-            .child(
-                self.setting_button("pin", if self.shell.topmost { "已置顶" } else { "置顶" }, self.shell.topmost)
-                    .on_click(cx.listener(move |deck, _, settings, cx| {
-                        let next = !deck.shell.topmost;
-                        if main.update(cx, |_, window, _| windows_shell::topmost(window, next)).unwrap_or(false) {
-                            deck.shell.topmost = next;
-                            let _ = windows_shell::topmost(settings, next);
-                            deck.save_shell();
-                        } else {
-                            deck.issue = Some("无法切换置顶");
-                        }
-                        settings.refresh();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                self.setting_button("hide", if self.tray.is_some() { "收起到托盘" } else { "退出" }, false)
-                    .on_click(cx.listener(move |deck, _, settings, cx| {
-                        if deck.tray.is_none() {
-                            cx.quit();
-                        } else if main.update(cx, |_, window, _| windows_shell::hide(window)).unwrap_or(false) {
-                            settings.remove_window();
-                        } else {
-                            deck.issue = Some("无法收起主挂件");
-                            cx.notify();
-                        }
-                    })),
-            );
-        let footer_mode = div().children([(true, "悬浮"), (false, "固定底部")].into_iter().map(|(floating, label)| {
-            self.setting_button(if floating { "footer-floating" } else { "footer-pinned" }, label, self.shell.footer_floating == floating)
-                .on_click(cx.listener(move |s, _, settings, cx| {
-                    s.shell.footer_floating = floating; s.save_shell(); settings.refresh(); cx.notify();
-                }))
-        }));
-        self.card("额度与外观")
-            .child(self.setting_row("主题", theme))
-            .child(self.setting_row("卡片不透明度", opacity))
-            .child(self.setting_row("刷新间隔", interval))
-            .child(self.setting_row("余额趋势图", charts))
-            .child(self.setting_row("余额预测线", balance))
-            .child(self.setting_row("回溯到 100%", backfill))
-            .child(self.setting_row("消耗速率", consumption))
-            .child(self.setting_row("Codex 消耗预测", forecast))
-            .child(self.setting_row("自定义供应商推荐线", rate_guide))
-            .child(self.setting_row("Codex 每日消耗量", daily_mode))
-            .child(self.setting_row("Codex 历史视图", last_week))
-            .child(self.setting_row("窗口", desktop))
-            .child(self.setting_row("状态栏", footer_mode))
-    }
-}
-struct SettingsPanel {
-    deck: WeakEntity<Deck>,
-    main: AnyWindowHandle,
-}
-impl Render for SettingsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main = self.main;
-        let Some(deck) = self.deck.upgrade() else {
-            return div().id("quota-deck-settings").child("Quota Deck 未运行");
-        };
-        let (card, bg, ink, accent) = deck.update(cx, |deck, cx| {
-            (deck.settings(main, cx),
-             if deck.light { rgb(0xeef2f7) } else { rgb(0x181b22) },
-             deck.ink(), deck.green())
-        });
-        div().id("quota-deck-settings").size_full().overflow_y_scroll()
-            .flex().flex_col().gap(px(12.)).p(px(16.)).bg(bg).text_color(ink)
-            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
-                .child("Quota Deck"))
-            .child(div().flex().gap(px(4.)).children((0..3).map(|n| {
-                div().h(px(3.)).w(px(18. - 4. * n as f32)).rounded(px(2.)).bg(accent)
-            })))
-            .child(card)
-    }
+
 }
 
 impl Render for Deck {

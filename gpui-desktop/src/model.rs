@@ -2,6 +2,18 @@ use serde_json::{Value, json};
 
 pub use quota_model::Meter;
 
+/// Keep one in-memory sample per refresh when either supplier chart is enabled.
+pub fn record_supplier_sample(history: &mut std::collections::HashMap<String, Vec<Value>>, meta: &Value, provider: &Value, refresh_minutes: u64) {
+    if meta["display"]["balance"] != true && meta["display"]["rate"] != true { return; }
+    let (Some(id), Some(t), Some(windows)) = (
+        meta["id"].as_str(), provider["dataAt"].as_u64(), provider["data"]["windows"].as_array(),
+    ) else { return };
+    let rows = history.entry(id.to_owned()).or_default();
+    rows.push(json!({"timestampMs":t,"sampleIntervalMs":refresh_minutes * 60_000,"data":{"windows":windows}}));
+    if rows.len() > 2016 { rows.remove(0); }
+}
+
+
 pub struct PlotBreak {
     pub from: (f32, f32),
     pub to: (f32, f32),
@@ -135,6 +147,30 @@ pub fn demo(now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supplier_rate_only_collects_one_sample_and_plots_measured_rate() {
+        let reset = 18_000_000u64;
+        let meter = Meter { label: "Quota".into(), remaining: 80., reset_at: Some(reset),
+            id: Some("primary".into()), period_ms: Some(reset) };
+        let mut history = std::collections::HashMap::new();
+        let mut meta = json!({"id":"example","display":{"balance":false,"rate":true}});
+        for i in 0..10u64 {
+            let provider = json!({"dataAt":3_600_000+i*300_000,"data":{"windows":[{
+                "id":"primary","periodMs":reset,"resetAt":reset,"usedPercent":i*2}]}});
+            record_supplier_sample(&mut history, &meta, &provider, 5);
+        }
+        assert_eq!(meta["display"]["balance"], false);
+        let rows = &history["example"];
+        assert_eq!(rows.len(), 10);
+        assert!(!crate::rate_model::chart_rows(rows, &meter, 6_300_000, false, false).unwrap().runs.is_empty());
+        meta["display"]["balance"] = json!(true);
+        let provider = json!({"dataAt":6_600_000,"data":{"windows":[{"id":"primary"}]}});
+        record_supplier_sample(&mut history, &meta, &provider, 5);
+        assert_eq!(history["example"].len(), 11);
+        meta["display"] = json!({"balance":false,"rate":false});
+        record_supplier_sample(&mut history, &meta, &provider, 5);
+        assert_eq!(history["example"].len(), 11);
+    }
     #[test]
     fn starting_estimate_falls_back_to_period_start_when_slope_is_missing() {
         let meter = Meter { label: "5h".into(), remaining: 53., reset_at: Some(18_000_000),
