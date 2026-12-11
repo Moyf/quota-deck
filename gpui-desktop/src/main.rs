@@ -1,0 +1,27 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#[cfg(any(windows, test))]
+mod chart_parity;
+#[cfg(windows)]
+mod interaction_model;
+#[cfg(any(windows, test))]
+mod history_model;
+#[cfg(windows)]
+mod chart_view;
+#[cfg(any(windows, test))]
+mod model;
+#[cfg(any(windows, test))]
+mod rate_model;
+#[cfg(any(windows, test))]
+mod status_model;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod windows_shell;
+#[cfg(windows)]
+fn main() {
+    native::run();
+}
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Quota Deck GPUI currently targets Windows.");
+}
