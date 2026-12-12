@@ -1,10 +1,10 @@
 name: Quota Deck core
 on:
   push:
-    branches: ['integration/rust-gpui', 'refactor/rust-core']
+    branches: [main, 'integration/rust-gpui']
     paths: ['rust-core/**', '.github/workflows/quota-deck-core.yml']
   pull_request:
-    branches: ['integration/rust-gpui']
+    branches: [main, 'integration/rust-gpui']
     paths: ['rust-core/**', '.github/workflows/quota-deck-core.yml']
 
 permissions:
