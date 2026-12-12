@@ -815,7 +815,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let bars = labels.iter().map(|(start, end, value, _)| (*start, *end, *value)).collect();
         let (runs, guide) = match series {
             Some(series) => (series.runs, series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
-                from: (x, y), to: (1., y), depleted: false,
+                from: (x, y), to: (1., y), depleted: false, preliminary: false,
             })),
             None => (Vec::new(), None),
         };

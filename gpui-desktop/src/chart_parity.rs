@@ -37,6 +37,7 @@ pub struct BalanceForecast {
     pub from: (f32, f32),
     pub to: (f32, f32),
     pub depleted: bool,
+    pub preliminary: bool,
 }
 
 /// Display-only extrapolation of the first observed decline, bounded by the
@@ -163,20 +164,31 @@ pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64, refresh_minut
         let w = r["data"]["windows"].as_array()?.iter().find(|w|
             w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
         let reset = w["resetAt"].as_u64()?;
-        if short && reset != end { return None; }
+        // A weekly reset can drift by one second. Never borrow the previous
+        // cycle's last point to qualify a newly reset window for an early line.
+        if (short && reset != end) || (period == WEEK && reset.abs_diff(end) > 1_000) {
+            return None;
+        }
         if t < reset.saturating_sub(period + 1000) || t > reset.saturating_add(1000) { return None; }
         let used = w["usedPercent"].as_f64().filter(|v| (0.0..=100.0).contains(v))?;
-        Some((t, 100.0 - used))
+        Some(BalanceSample {
+            time: t,
+            balance: 100.0 - used,
+            interval: r["sampleIntervalMs"].as_u64().unwrap_or(300_000).min(HOUR),
+        })
     }).collect();
     let interval = refresh_minutes.clamp(1, 30).saturating_mul(60_000);
     forecast_points(points, now, start, end, interval.saturating_add(interval / 2))
 }
 
-/// Match the Electron balance forecast label, independent of consumption guidance.
+/// Only the hover label distinguishes a short weekly estimate.
 #[cfg(windows)]
 pub fn balance_forecast_label(forecast: BalanceForecast, start: u64, end: u64) -> Option<String> {
     if let Some(at) = balance_depletion_time(forecast, start, end) {
-        Some(format!("预计 {} 耗尽", local_reset_label(at)?))
+        let prefix = if forecast.preliminary { "初估" } else { "预计" };
+        Some(format!("{prefix} {} 耗尽", local_reset_label(at)?))
+    } else if forecast.preliminary {
+        Some(format!("初估重置时剩余 {:.1}%", f64::from(forecast.to.1) * 100.))
     } else {
         Some(format!("重置时预计剩余 {:.2}%", f64::from(forecast.to.1) * 100.))
     }
@@ -188,34 +200,82 @@ fn balance_depletion_time(forecast: BalanceForecast, start: u64, end: u64) -> Op
         (duration as f64 * f64::from(forecast.to.0)).round() as u64))
 }
 
-fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, max_age: u64) -> Option<BalanceForecast> {
+#[derive(Clone, Copy)]
+struct BalanceSample {
+    time: u64,
+    balance: f64,
+    interval: u64,
+}
+
+/// Short histories need distributed usage. Gaps count towards elapsed time,
+/// but cannot establish either observation coverage or a measured decline.
+fn weekly_lookback(run: &[BalanceSample]) -> Option<u64> {
+    let first = run.first()?;
+    let last = run.last()?;
+    let span = last.time - first.time;
+    if span >= 12 * HOUR {
+        return Some(span.min(DAY));
+    }
+    if span < 4 * HOUR || first.balance <= last.balance {
+        return None;
+    }
+
+    let mut observed_ms = 0;
+    let mut observed_drop = 0.;
+    let mut first_drop = None;
+    let mut last_drop = 0;
+    for pair in run.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let elapsed = b.time - a.time;
+        if elapsed > b.interval + b.interval / 2 {
+            continue;
+        }
+        observed_ms += elapsed;
+        if b.balance < a.balance {
+            first_drop.get_or_insert(b.time);
+            last_drop = b.time;
+            observed_drop += a.balance - b.balance;
+        }
+    }
+    let distributed = last_drop - first_drop? >= span / 3;
+    (distributed && observed_ms * 2 >= span && observed_drop * 2. >= first.balance - last.balance)
+        .then_some(span)
+}
+
+fn forecast_points(mut points: Vec<BalanceSample>, now: u64, start: u64, end: u64, max_age: u64) -> Option<BalanceForecast> {
     if !(start..end).contains(&now) { return None; }
     let period = end - start;
-    let short = period == 5 * HOUR;
-    let lookback = if short { HOUR } else if period >= DAY { DAY } else { return None; };
-    points.sort_by_key(|p| p.0); // stable: the last row at a duplicate timestamp wins
-    let mut run = Vec::<(u64, f64)>::new();
-    for (i, &p) in points.iter().enumerate() {
-        if points.get(i + 1).is_some_and(|next| next.0 == p.0) { continue; }
-        if run.last().is_some_and(|last| p.1 > last.1) { run.clear(); }
-        run.push(p);
-    }
-    let (t, balance) = *run.last()?;
+    points.sort_by_key(|p| p.time); // stable: the last row at a duplicate timestamp wins
+    points.dedup_by(|later, earlier| {
+        if later.time != earlier.time { return false; }
+        *earlier = *later;
+        true
+    });
+    let run_start = points.windows(2).rposition(|p| p[1].balance > p[0].balance)
+        .map_or(0, |i| i + 1);
+    let run = &points[run_start..];
+    let &BalanceSample { time: t, balance, .. } = run.last()?;
     if now.checked_sub(t)? > max_age { return None; }
+    let lookback = match period {
+        WEEK => weekly_lookback(run)?,
+        DAY..=WEEK => DAY,
+        p if p == 5 * HOUR => HOUR,
+        _ => return None,
+    };
     let cutoff = t.checked_sub(lookback)?;
-    if cutoff < run.first()?.0 { return None; }
-    let i = run.partition_point(|p| p.0 < cutoff);
-    if short {
-        // Use at least three distinct points covering the last hour. Unlike
-        // weekly interpolation, do not extrapolate short-window gaps.
-        let first = if run[i].0 == cutoff { i } else { i - 1 };
+    if cutoff < run.first()?.time { return None; }
+    let i = run.partition_point(|p| p.time < cutoff);
+    if period == 5 * HOUR {
+        // Preserve the one-hour continuous rule for the five-hour meter.
+        let first = if run[i].time == cutoff { i } else { i - 1 };
         let tail = &run[first..];
-        if tail.len() < 3 || tail.windows(2).any(|p| p[1].0 - p[0].0 > max_age) { return None; }
+        if tail.len() < 3 || tail.windows(2).any(|p| p[1].time - p[0].time > max_age) { return None; }
     }
-    let (t1, b1) = run[i];
-    let beginning = if t1 == cutoff { b1 } else {
-        let (t0, b0) = run[i - 1];
-        b0 + (b1 - b0) * (cutoff - t0) as f64 / (t1 - t0) as f64
+    let right = run[i];
+    let beginning = if right.time == cutoff { right.balance } else {
+        let left = run[i - 1];
+        let fraction = (cutoff - left.time) as f64 / (right.time - left.time) as f64;
+        left.balance + (right.balance - left.balance) * fraction
     };
     let rate_per_ms = ((beginning - balance) / lookback as f64).max(0.0);
     let left_ms = (end - now) as f64;
@@ -226,16 +286,24 @@ fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, 
     let x0 = (now - start) as f64 / span;
     let y1 = if depleted { 0.0 } else { (balance - horizon * rate_per_ms).max(0.0) };
     Some(BalanceForecast { from: (x0 as f32, (balance / 100.0) as f32),
-        to: ((x0 + horizon / span) as f32, (y1 / 100.0) as f32), depleted })
+        to: ((x0 + horizon / span) as f32, (y1 / 100.0) as f32), depleted,
+        preliminary: period == WEEK && lookback < DAY })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn project(points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, max_age: u64) -> Option<BalanceForecast> {
+        let samples = points.into_iter().map(|(time, balance)| BalanceSample {
+            time, balance, interval: HOUR,
+        }).collect();
+        forecast_points(samples, now, start, end, max_age)
+    }
+
     #[test]
     fn balance_label_distinguishes_depletion_from_remaining_at_reset() {
-        let forecast = BalanceForecast { from: (0.25, 0.5), to: (1., 0.25), depleted: false };
+        let forecast = BalanceForecast { from: (0.25, 0.5), to: (1., 0.25), depleted: false, preliminary: false };
         assert_eq!(balance_depletion_time(forecast, 0, DAY), None);
         let forecast = BalanceForecast { to: (0.5, 0.), depleted: true, ..forecast };
         assert_eq!(balance_depletion_time(forecast, HOUR, DAY + HOUR), Some(DAY / 2 + HOUR));
@@ -263,7 +331,7 @@ mod tests {
     #[test]
     fn forecast_interpolates_over_gaps_and_stops_at_depletion() {
         let now = 3 * DAY;
-        let guide = forecast_points(vec![(now - 25 * HOUR, 60.0), (now - 23 * HOUR, 55.0),
+        let guide = project(vec![(now - 25 * HOUR, 60.0), (now - 23 * HOUR, 55.0),
             (now, 5.0)], now, 0, 5 * DAY, 450_000).unwrap();
         assert!(guide.depleted);
         assert_eq!(guide.from.1, 0.05);
@@ -274,9 +342,9 @@ mod tests {
     #[test]
     fn forecast_suppressed_after_balance_increase_or_when_stale() {
         let now = 3 * DAY;
-        assert!(forecast_points(vec![(now - DAY, 50.0), (now - HOUR, 40.0), (now, 60.0)],
+        assert!(project(vec![(now - DAY, 50.0), (now - HOUR, 40.0), (now, 60.0)],
             now, 0, 5 * DAY, 450_000).is_none());
-        assert!(forecast_points(vec![(now - 2 * DAY, 50.0), (now - 450_001, 40.0)],
+        assert!(project(vec![(now - 2 * DAY, 50.0), (now - 450_001, 40.0)],
             now, 0, 5 * DAY, 450_000).is_none());
     }
 
@@ -287,14 +355,87 @@ mod tests {
         let now = start + 2 * HOUR;
         let end = start + 5 * HOUR;
         let mut points: Vec<_> = (0..=12).map(|i| (now - HOUR + i * 5 * minute, 45. - i as f64 * 2.5)).collect();
-        let green = forecast_points(points.clone(), now, start, end, 8 * minute).unwrap();
+        let green = project(points.clone(), now, start, end, 8 * minute).unwrap();
         assert!(green.depleted);
         assert_eq!(green.to, (0.5, 0.));
-        assert!(forecast_points(points.clone(), now + 9 * minute, start, end, 8 * minute).is_none());
+        assert!(project(points.clone(), now + 9 * minute, start, end, 8 * minute).is_none());
         points.remove(6);
-        assert!(forecast_points(points.clone(), now, start, end, 8 * minute).is_none());
+        assert!(project(points.clone(), now, start, end, 8 * minute).is_none());
         points.push((now, 70.));
-        assert!(forecast_points(points, now, start, end, 8 * minute).is_none());
+        assert!(project(points, now, start, end, 8 * minute).is_none());
+    }
+
+    #[test]
+    fn weekly_replay_uses_elapsed_time_until_the_full_day_is_available() {
+        let mut steady = Vec::new();
+        for hour in 0..=24 {
+            let now = hour * HOUR;
+            steady.push((now, 80. - hour as f64));
+            let line = project(steady.clone(), now, 0, WEEK, 450_000);
+            if hour < 4 {
+                assert!(line.is_none());
+                continue;
+            }
+            let line = line.unwrap();
+            assert_eq!(line.preliminary, hour < 24);
+            assert!(line.depleted);
+            assert!((line.to.0 - 80. / 168.).abs() < 1e-6);
+        }
+        // At hour 25 the first hour has rolled out, including its large drop.
+        let rows = vec![(0, 100.), (2 * HOUR, 84.), (25 * HOUR, 80.)];
+        let line = project(rows, 25 * HOUR, 0, WEEK, 450_000).unwrap();
+        assert!(!line.preliminary && !line.depleted);
+        // Interpolated balance at hour 1 is 92%, hence 0.5 pp/h for 143h.
+        assert!((line.to.1 - 0.085).abs() < 1e-6);
+    }
+
+    #[test]
+    fn short_weekly_estimates_require_observed_distributed_use() {
+        let at = 8 * HOUR;
+        let burst = (0..=8).map(|i| (i * HOUR, if i < 4 { 90. } else { 60. })).collect();
+        assert!(project(burst, at, 0, WEEK, 450_000).is_none());
+        let sparse = vec![(0, 90.), (HOUR, 85.), (7 * HOUR, 85.), (at, 80.)];
+        assert!(project(sparse, at, 0, WEEK, 450_000).is_none());
+        let gap = |after| vec![(0, 90.), (HOUR, 89.), (2 * HOUR, 88.),
+                               (6 * HOUR, after), (7 * HOUR, after - 1.), (at, after - 2.)];
+        assert!(project(gap(60.), at, 0, WEEK, 450_000).is_none());
+        let line = project(gap(86.), at, 0, WEEK, 450_000).unwrap();
+        assert!(line.preliminary);
+        assert!((line.to.0 - 120. / 168.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn half_day_allows_gaps_but_never_crosses_a_recovery_or_uses_stale_data() {
+        let now = WEEK - 2 * HOUR;
+        let rows = vec![(now - 12 * HOUR, 90.), (now, 50.), (now, 66.)];
+        let line = project(rows.clone(), now, 0, WEEK, 450_000).unwrap();
+        assert!(line.preliminary && !line.depleted);
+        assert!((line.to.1 - 0.62).abs() < 1e-6);
+        #[cfg(windows)]
+        assert_eq!(balance_forecast_label(line, 0, WEEK).unwrap(), "初估重置时剩余 62.0%");
+        assert!(project(rows.clone(), now + 450_001, 0, WEEK, 450_000).is_none());
+        assert!(project(rows.clone(), WEEK, 0, WEEK, 450_000).is_none());
+        let mut recovered = rows;
+        recovered.push((now - HOUR, 40.));
+        assert!(project(recovered, now, 0, WEEK, 450_000).is_none());
+    }
+
+    #[test]
+    fn weekly_estimates_respect_reset_tolerance_and_recorded_sampling_intervals() {
+        let now = 6 * HOUR;
+        let meter = Meter { id: Some("weekly".into()), label: "Week".into(), remaining: 84.,
+            period_ms: Some(WEEK), reset_at: Some(WEEK) };
+        let snapshot = |drift: u64, interval: u64| {
+            let rows: Vec<_> = (0..=6).map(|i| serde_json::json!({
+                "provider": "codex", "timestampMs": i * HOUR, "sampleIntervalMs": interval,
+                "data": {"windows": [{"id": "weekly", "periodMs": WEEK, "usedPercent": 10 + i,
+                    "resetAt": if i < 3 { WEEK - drift } else { WEEK }}]}
+            })).collect();
+            serde_json::json!({"history": rows})
+        };
+        assert!(balance_forecast(&snapshot(1_000, HOUR), &meter, now, 5).unwrap().preliminary);
+        assert!(balance_forecast(&snapshot(1_001, HOUR), &meter, now, 5).is_none());
+        assert!(balance_forecast(&snapshot(0, 300_000), &meter, now, 5).is_none());
     }
 
     #[test]
