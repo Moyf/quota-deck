@@ -1,8 +1,27 @@
 name: Quota Deck GPUI
 on:
   push:
-    branches: ['integration/rust-gpui']
-    paths: ['gpui-desktop/**', 'assets/icon.ico', 'LICENSE', 'rust-core/**', 'rust-forecast/**', 'quota-model/**', '.github/workflows/quota-deck-gpui.yml']
+    branches: [main, 'integration/rust-gpui']
+    paths:
+      - 'gpui-desktop/**'
+      - 'rust-core/**'
+      - 'quota-model/**'
+      - 'rust-forecast/**'
+      - 'assets/icon.ico'
+      - 'assets/icon.png'
+      - 'LICENSE'
+      - '.github/workflows/quota-deck-gpui.yml'
+  pull_request:
+    branches: [main, 'integration/rust-gpui']
+    paths:
+      - 'gpui-desktop/**'
+      - 'rust-core/**'
+      - 'quota-model/**'
+      - 'rust-forecast/**'
+      - 'assets/icon.ico'
+      - 'assets/icon.png'
+      - 'LICENSE'
+      - '.github/workflows/quota-deck-gpui.yml'
 
 permissions:
   contents: read
@@ -68,6 +87,7 @@ jobs:
         run: |
           $exe = Resolve-Path 'target/release/quota-deck-gpui.exe'
           $scratch = Join-Path $env:RUNNER_TEMP ('qd-gpui-smoke-' + [guid]::NewGuid())
+          $env:APPDATA = Join-Path $scratch 'roaming'
           $env:CODEX_HOME = $scratch
           $env:QUOTA_DECK_USER_DATA_DIR = $scratch
           Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
@@ -76,6 +96,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "GPUI smoke failed: $($p.ExitCode)" }
           if (Test-Path $scratch) { throw 'Demo unexpectedly wrote to the profile' }
       - name: Upload the single portable executable
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: quota-deck-gpui-win-x64
