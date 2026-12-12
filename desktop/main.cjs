@@ -903,7 +903,7 @@ function appearanceMenu(id, label, presets) {
   return { id, label, submenu }
 }
 
-function menuTemplate() {
+function menuTemplate({ forSettings = false } = {}) {
   return [
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
     { id: 'refresh', label: '立即刷新', click: refreshNow },
@@ -1032,7 +1032,7 @@ function menuTemplate() {
     ] },
     ...(extraConfigError ? [{ label: `额外供应商配置：${extraConfigError}`, enabled: false }] : []),
     ...(blockedExtraIds.size ? [{ label: '部分额外供应商的密钥绑定无法读取，相关配置未生效，请检查用户数据目录', enabled: false }] : []),
-    ...diagnosticsItems(),
+    ...(forSettings ? [] : diagnosticsItems()),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
     ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
     ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
@@ -1102,7 +1102,7 @@ function settingsModel(actions = new Map()) {
     })
   }
   return {
-    theme: resolvedTheme(), refreshing, items: describe(menuTemplate()),
+    theme: resolvedTheme(), refreshing, items: describe(menuTemplate({ forSettings: true })),
     page: settingsView.page, chartPage: settingsView.chartPage,
     statuses: Object.fromEntries([...PROVIDER_IDS, ...extraIds()].map(id => [id, providerStatus(id, providers[id])])),
     version: require('../package.json').version, repositoryUrl,
@@ -1458,6 +1458,20 @@ async function runSettingsSmoke() {
   assert.equal(providerStatus('codex', { data: {}, dataAt: Date.now(), error: '请求超时' }).text, '请求超时')
   assert.equal(providerStatus('glm', { error: 'synthetic secret' }).text.includes('secret'), false)
   assert.equal(providerStatus('codex', { data: {}, dataAt: Date.now() }).kind, 'ok')
+  const savedProviders = providers
+  try {
+    providers = {
+      ...providers,
+      glm: { error: 'HTTP 401 synthetic-endpoint-fragment' },
+      codex: { error: '请求超时 synthetic-provider-detail' }
+    }
+    const model = settingsModel()
+    assert.equal(model.statuses.glm.text, '认证失败')
+    assert.equal(model.statuses.codex.text, '请求超时')
+    assert.doesNotMatch(JSON.stringify(model), /synthetic-endpoint-fragment|synthetic-provider-detail/)
+  } finally {
+    providers = savedProviders
+  }
   assert.equal(await query('document.querySelectorAll("main [role=switch]").length'), 2)
   const statusPreview = settingsModel()
   const dataAt = new Date(2026, 0, 10, 14, 57).getTime()

@@ -370,9 +370,9 @@ test('同时段曲线学习每日高峰，按非整日剩余时间分配额度',
 test('半衰期按观测时间衰减，回看窗口裁掉较早记录', () => {
   const hour = 60 * minute
   const window = { ...win, periodMs: 168 * hour, resetAt: 168 * hour }
-  // 两段相隔 3 天的同一时刻，旧段速率 3，新段速率 0。
-  const samples = [[0, 100], [1, 97], [72, 90], [73, 90]].map(([h, x]) =>
-    ({ ...window, t: h * hour, x, interval: hour }))
+  // 两个相隔 3 天的 12 小时有效时段，旧段速率 3，新段速率 0。
+  const samples = [0, 72].flatMap(start => Array.from({ length: 13 }, (_, i) =>
+    ({ ...window, t: (start + i) * hour, x: start ? 60 : 100 - 3 * i, interval: hour })))
   const fit = options => buildSeries(samples, window, true, false, options).rateProfile
   assert.ok(Math.abs(rateAtHour(fit({ halfLifeDays: 3 }), 0.5) - 1) < 1e-9)
   assert.ok(Math.abs(rateAtHour(fit({ halfLifeDays: 1 }), 0.5) - 1 / 3) < 1e-9)
@@ -404,6 +404,27 @@ test('预测排除断档、余额回升和不同周期边界的余额差', () =>
   const samples = [[0, 50], [1, 50], [25, 10], [26, 100], [27, 80]].map(([h, x]) =>
     ({ ...window, t: h * hour, x, interval: hour }))
   samples.at(-1).resetAt += hour
+  assert.equal(buildSeries(samples, window, true).rateProfile, null)
+})
+
+test('余额预测不把前一周期的最后一个点算入新周期', () => {
+  const hour = 3600000
+  const current = { ...win, periodMs: 5 * hour, resetAt: 10 * hour }
+  const samples = [
+    { ...current, resetAt: 5 * hour, t: 5 * hour, x: 89, interval: 5 * minute },
+    { ...current, t: 5 * hour + 5 * minute, x: 87, interval: 5 * minute }
+  ]
+  assert.equal(buildSeries(samples, current).forecastRate, null)
+  samples.push({ ...current, resetAt: current.resetAt + 1000, t: 5 * hour + 10 * minute,
+    x: 86, interval: 5 * minute })
+  assert.equal(buildSeries(samples, current).forecastRate, 12)
+})
+
+test('跨天不等于有效观测一天：只有五分钟实际观测时回退均摊', () => {
+  const hour = 3600000
+  const window = { ...win, periodMs: 168 * hour, resetAt: 168 * hour }
+  const samples = [[0, 99], [5 * minute, 98], [27 * hour, 87]].map(([t, x]) =>
+    ({ ...window, t, x, interval: 5 * minute }))
   assert.equal(buildSeries(samples, window, true).rateProfile, null)
 })
 

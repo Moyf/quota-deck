@@ -190,6 +190,7 @@ function consumptionProfile(samples, win, tuning) {
   const used = new Float64Array(count)
   const hours = new Float64Array(count)
   let previous
+  let observedMs = 0
   for (const sample of samples) {
     if (sample.id !== win.id || sample.periodMs !== win.periodMs) continue
     const prior = previous
@@ -199,7 +200,9 @@ function consumptionProfile(samples, win, tuning) {
     if (!Number.isSafeInteger(sample.interval) || sample.interval <= 0 ||
         sample.interval > MAX_INTERVAL_MS || dt <= 0 || dt > sample.interval * tuning.gapFactor ||
         sample.x > prior.x || Math.abs(sample.resetAt - prior.resetAt) > WINDOW_TOLERANCE_MS) continue
-    for (let t = Math.max(prior.t, cutoff); t < sample.t;) {
+    const from = Math.max(prior.t, cutoff)
+    observedMs += sample.t - from
+    for (let t = from; t < sample.t;) {
       const end = Math.min(sample.t, (Math.floor(t / slotMs) + 1) * slotMs)
       const mid = (t + end) / 2
       const clock = new Date(mid)
@@ -213,7 +216,8 @@ function consumptionProfile(samples, win, tuning) {
   }
 
   const total = used.reduce((sum, value) => sum + value, 0)
-  if (!(total > 0)) return null
+  // 离线时段和重置边界不计入有效观测。沿用旧版至少 24 小时实测的门槛。
+  if (observedMs < dayMs || !(total > 0)) return null
   const mean = total / hours.reduce((sum, value) => sum + value, 0)
   // 环形距离使午夜两侧相邻。附近没有观测的时段回退到全局均值。
   const kernel = Array.from({ length: count }, (_, i) => {
@@ -271,9 +275,13 @@ function buildSeries(samples, win, predictRate = false, lastWeek = false, option
   const rate = balance.map(run => hourlyRates(run.slice(1), tuning)).filter(run => run.length > 0)
   // 预测使用余额未回升的历史端点，允许采样断档，但不跨越余额回升。
   const forecastRun = []
-  for (const [index, point] of points.entries()) {
+  // 周期刚重置时，前一周期的最后一条采样仍可能落入横轴的边界。
+  // 余额预测只使用当前周期的采样，不能把两次额度窗口之间的差值当作用量。
+  const forecastPoints = lastWeek ? [] : points.filter(point =>
+    Math.abs(point.resetAt - win.resetAt) <= WINDOW_TOLERANCE_MS)
+  for (const [index, point] of forecastPoints.entries()) {
     // 同一时刻以最后一条为准，再和上一个不同时刻的余额比较。
-    if (point.t === points[index + 1]?.t) continue
+    if (point.t === forecastPoints[index + 1]?.t) continue
     const previous = forecastRun.at(-1)
     if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
