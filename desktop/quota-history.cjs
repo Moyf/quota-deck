@@ -157,17 +157,17 @@ function hourlyRates(run) {
     return [time, area / (to - from)]
   })
 }
-function forecastRate(run) {
-  if (!run || run.length < 2) return null
+function balanceForecast(run) {
+  if (run.length < 2) return { forecastRate: null, forecastDurationMs: 0 }
   const [lastTime, lastBalance] = run.at(-1)
-  const from = lastTime - 24 * HOUR_MS
-  if (from < run[0][0]) return null
+  const from = Math.max(run[0][0], lastTime - 24 * HOUR_MS)
+  const durationMs = lastTime - from
   let i = 1
   while (run[i][0] < from) i++
   const [t0, x0] = run[i - 1]
   const [t1, x1] = run[i]
   const beginning = x0 + (x1 - x0) * (from - t0) / (t1 - t0)
-  return Math.max(0, (beginning - lastBalance) / 24)
+  return { forecastRate: Math.max(0, beginning - lastBalance) * HOUR_MS / durationMs, forecastDurationMs: durationMs }
 }
 // 分桶保留绝对时间以验证跨日周期；日内相位按每个时刻的本地时间计算。
 function consumptionHours(samples, win) {
@@ -331,7 +331,7 @@ function buildSeries(samples, win, predictRate = false, lastWeek = false) {
     if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
   }
-  return { id: win.id, start, end, lastWeek, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
+  return { id: win.id, start, end, lastWeek, balance, gaps, resets, rate, ...balanceForecast(forecastRun),
     rateProfile: predictRate ? consumptionProfile(samples, win) : null }
 }
 

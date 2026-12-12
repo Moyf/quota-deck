@@ -202,11 +202,17 @@ test('预测跨过余额下降的断档，余额回升后重新计算', () => {
     ...window, t: h * 60 * minute, x: 100 - h, interval: 60 * minute
   }))
   assert.equal(buildSeries(samples, window).forecastRate, 1)
-  assert.equal(buildSeries(samples.slice(0, 24), window).forecastRate, null)
+  assert.equal(buildSeries(samples, window).forecastDurationMs, 24 * 60 * minute)
+  const short = buildSeries(samples.slice(0, 24), window)
+  assert.equal(short.forecastRate, 1)
+  assert.equal(short.forecastDurationMs, 23 * 60 * minute)
+  assert.equal(buildSeries(samples.slice(0, 1), window).forecastRate, null)
   assert.equal(buildSeries(samples.filter(p => p.t !== 20 * 60 * minute), window).forecastRate, 1)
-  assert.equal(buildSeries(samples.map((p, i) => i >= 20 ? { ...p, x: p.x + 30 } : p), window).forecastRate, null)
+  const reset = buildSeries(samples.map((p, i) => i >= 20 ? { ...p, x: 100 - 2 * (i - 20) } : p), window)
+  assert.equal(reset.forecastRate, 2)
+  assert.equal(reset.forecastDurationMs, 5 * 60 * minute)
   const corrected = [...samples, { ...samples[20], x: 95 }]
-  assert.equal(buildSeries(corrected, window).forecastRate, null)
+  assert.equal(buildSeries(corrected, window).forecastRate, 4)
 })
 test('预测线和推荐线开关独立保存，旧配置默认启用', () => {
   const defaults = normalizePreferences({ balanceChart: 'high' })

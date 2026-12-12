@@ -213,6 +213,10 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
     diamond.setAttribute('role', 'img')
     diamond.tabIndex = 0
     plot.append(diamond)
+    const duration = series.forecastDurationMs
+    const windowLabel = duration === 24 * 3600000 ? '24 小时'
+      : duration < 60000 ? '不足 1 分钟' : format.formatCountdown(duration)
+    const basis = '（根据' + (duration < 60000 ? '' : ' ') + windowLabel + '用量估计）'
     section.updateForecast = now => {
       const age = now - latestBalance[0]
       if (now < series.start || now >= series.end || age < 0 ||
@@ -233,8 +237,8 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       guideHit.removeAttribute('display')
       guideHit.setAttribute('d', forecast.getAttribute('d'))
       forecast.dataset.tooltip = reachesZero
-        ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽（根据 24 小时用量估计）'
-        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%（根据 24 小时用量估计）'
+        ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽' + basis
+        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis
       diamond.hidden = !reachesZero
       if (!diamond.hidden) {
         diamond.style.left = (px(endTime) / 10) + '%'
