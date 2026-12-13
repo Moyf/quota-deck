@@ -63,15 +63,38 @@
     return segments.length > maxDays ? [] : segments
   }
 
+  function dailyUsage(balance, start, end) {
+    const days = daySegments(end, end - start).map(day => ({ ...day, used: 0, observedMs: 0, observedEnd: null }))
+    let index = 0
+    for (const run of balance) {
+      for (let i = 1; i < run.length; i++) {
+        const [from, before] = run[i - 1]
+        const [to, after] = run[i]
+        let t = from
+        while (t < to && index < days.length) {
+          const day = days[index]
+          if (t >= day.end) { index++; continue }
+          const until = Math.min(to, day.end)
+          day.used += (before - after) * (until - t) / (to - from)
+          day.observedMs += until - t
+          day.observedEnd = until
+          t = until
+        }
+      }
+    }
+    return days.filter(day => day.observedMs > 0)
+      .map(day => ({ ...day, rate: day.used * HOUR_MS / day.observedMs }))
+  }
+
   // 重置券摘要左侧文案：最近一张可用券距到期还有多久。
   function creditExpiryLabel(expiries = [], now) {
     const current = Number.isFinite(now) ? now : Date.now()
     const next = Math.min(...expiries.filter(Number.isFinite))
-    if (!Number.isFinite(next)) return '下次重置时间未知'
+    if (!Number.isFinite(next)) return '下一张重置券到期：时间未知'
     const left = next - current
-    if (left <= 0) return '重置券即将到期'
-    if (left >= DAY_MS) return `下次重置 ${Math.floor(left / DAY_MS)} 天后`
-    return left >= HOUR_MS ? `下次重置 ${Math.floor(left / HOUR_MS)} 小时后` : '重置券 1 小时内到期'
+    if (left <= 0) return '下一张重置券即将到期'
+    if (left >= DAY_MS) return `下一张重置券到期：${Math.floor(left / DAY_MS)} 天后`
+    return left >= HOUR_MS ? `下一张重置券到期：${Math.floor(left / HOUR_MS)} 小时后` : '下一张重置券到期：1 小时内'
   }
 
   // 当前周期内到期、且尚未过期的重置券；同一天到期的只保留最早一张。
@@ -159,26 +182,23 @@
     return commands.join(' ')
   }
 
-  // 日内分量跟随本地墙上时间，包括夏令时；跨日分量仍使用实际流逝小时。
-  function localHour(hour) {
-    return hour - new Date(hour * HOUR_MS).getTimezoneOffset() / 60
+  // 曲线保存在各时间格的中心点，按目标时刻的本地时间跨午夜插值。
+  function rateAtHour(profile, hour) {
+    const ms = hour * HOUR_MS
+    const local = ms - new Date(ms).getTimezoneOffset() * 60000
+    const position = ((local % DAY_MS + DAY_MS) % DAY_MS) / DAY_MS * profile.length - 0.5
+    const left = Math.floor(position)
+    const index = (left + profile.length) % profile.length
+    const next = (index + 1) % profile.length
+    return profile[index] + (profile[next] - profile[index]) * (position - left)
   }
 
-  function rateAtHour(profile, hour) {
-    let value = profile.base
-    for (const { period, cos, sin } of profile.terms) {
-      const phase = period <= 24 ? localHour(hour) : hour
-      const angle = 2 * Math.PI * (phase % period) / period
-      value += cos * Math.cos(angle) + sin * Math.sin(angle)
-    }
-    return value
-  }
   // 曲线按折线绘制，用同一组端点的梯形积分精确分配剩余额度。
   function predictedRates(profile, now, end, remaining) {
     if (!(end > now) || !Number.isFinite(remaining) || remaining < 0) return []
     const flat = remaining * 3600000 / (end - now)
     if (!profile || !remaining) return [[now, flat], [end, flat]]
-    const segments = Math.ceil((end - now) / 900000)
+    const segments = Math.ceil((end - now) / (15 * 60000))
     const points = []
     let integral = 0
     for (let i = 0; i <= segments; i++) {
@@ -196,7 +216,6 @@
   }
 
   return {
-    localHour,
     rateAtHour,
     predictedRates,
     smoothChartPath,
@@ -208,6 +227,7 @@
     creditExpiryTooltip,
     formatMonthDay,
     daySegments,
+    dailyUsage,
     creditExpiryLabel,
     inPeriodResets,
     DAY_MS,
