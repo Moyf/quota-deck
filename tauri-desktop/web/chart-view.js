@@ -117,5 +117,21 @@ window.quotaCharts = (() => {
     animations.set(card,card.animate([{transform:'translateY('+dy+'px)'},{transform:'translateY(0)'}],
       {duration:180,easing:'cubic-bezier(.22,.75,.25,1)'}))
   }
-  return {credit,until,axis,ticks,switcher,pace,origin,settle}
+  function progressTooltip(elapsed, used) {
+    if (!Number.isFinite(elapsed) || !Number.isFinite(used)) return ''
+    const time = Math.round(elapsed)
+    const actual = Math.round(used)
+    const delta = actual - time
+    const pace = delta === 0 ? '与时间进度持平' :
+      (delta > 0 ? '领先 ' : '落后 ') + Math.abs(delta) + '%'
+    return '时间进度 ' + time + '%（' + pace + '）'
+  }
+
+  function dayHoverRect(x, right, top) {
+    // Keep the painted column unchanged; make even tiny samples easy to hover.
+    const y = Math.min(top, 65)
+    return { x, y, width: Math.max(0, right - x), height: 97 - y }
+  }
+
+  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect}
 })()

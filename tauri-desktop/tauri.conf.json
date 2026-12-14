@@ -1,20 +1,20 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Quota Deck Rust Preview",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "io.github.moyf.quota-deck-rust",
   "build": {
     "frontendDist": "dist",
-    "beforeBuildCommand": "node prepare.mjs",
-    "beforeDevCommand": "node prepare.mjs"
+    "beforeBuildCommand": "node tauri-desktop/prepare.mjs",
+    "beforeDevCommand": "node tauri-desktop/prepare.mjs"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "Quota Deck Rust Preview",
-        "width": 390,
+        "title": "Quota Deck",
+        "width": 440,
         "height": 390,
         "minWidth": 290,
         "minHeight": 140,

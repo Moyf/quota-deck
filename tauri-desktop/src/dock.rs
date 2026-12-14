@@ -87,7 +87,22 @@ fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) ->
     }
 }
 
+// A resize changes the expanded rectangle, not the attachment. In particular
+// a right/bottom tab must follow the new edge rather than the old origin.
+fn resized(g: Geometry, live: Rect, work: Rect, length: u64, dpi: f64) -> Option<Geometry> {
+    let dims = |r: Rect| (r.width, r.height);
+    if dims(live) == dims(g.full)
+        || dims(live) == dims(g.tab)
+        || live.width < (290. * dpi).floor() as u32
+        || live.height < (140. * dpi).floor() as u32
+    {
+        return None;
+    }
+    Some(geometry(live, work, g.side, length, dpi))
+}
+
 mod hover;
+mod reveal;
 use hover::Hover;
 
 // WebView2 can miss pointerup during an OS move. Check the UI thread's
@@ -121,7 +136,19 @@ fn interacting() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn interacting() -> bool {
+    // WebKit may miss pointerup during a native move. Query only the current
+    // mouse button state; no event tap or global keyboard monitoring.
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    // SAFETY: combined session (0), left (0) and right (1) are valid enum values.
+    unsafe { CGEventSourceButtonState(0, 0) || CGEventSourceButtonState(0, 1) }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn interacting() -> bool {
     false
 }
@@ -134,8 +161,9 @@ struct Dock {
     length: u64,
     folded: bool,
     hover: Hover,
+    reveal: reveal::Reveal,
     hold_until: Option<Instant>,
-    shrink_at: Option<Instant>,
+    collapse: reveal::Reveal,
     watching: bool,
 }
 
@@ -211,25 +239,83 @@ fn screen(w: &WebviewWindow, point: Option<Point>) -> Result<(Rect, f64)> {
 }
 
 impl Dock {
+    // Called only after the native move/resize loop and both animations settle.
+    // Use the tab's monitor even if a resize grip crosses a monitor boundary.
+    fn remember_resize(&mut self, w: &WebviewWindow, live: Rect) -> Result<()> {
+        let Some(g) = self.attached else {
+            return Ok(());
+        };
+        if self.folded
+            || self.dragging.is_some()
+            || self.collapse.serial().is_some()
+            || self.reveal.serial().is_some()
+            || (g.full.width == live.width && g.full.height == live.height)
+            || w.is_maximized().unwrap_or(true)
+            || w.is_fullscreen().unwrap_or(true)
+        {
+            return Ok(());
+        }
+        let center = (
+            g.tab.x + (g.tab.width / 2) as i32,
+            g.tab.y + (g.tab.height / 2) as i32,
+        );
+        let (work, dpi) = screen(w, Some(center)).or_else(|_| screen(w, None))?;
+        if let Some(next) = resized(g, live, work, self.length, dpi) {
+            if next.full != live {
+                place(w, next.full, false)?;
+            }
+            self.attached = Some(next);
+        }
+        Ok(())
+    }
+
     fn notify(&self, w: &WebviewWindow) {
         let _ = w.emit(
             "quota-dock",
             json!({
                 "edge":self.attached.map(|g|g.side),
                 "folded":self.folded,
+                "collapse":self.collapse.serial(),
                 "length":self.attached.map_or(self.length as f64,|g|g.logical_length)
             }),
         );
     }
 
     fn fold(&mut self, w: &WebviewWindow, now: Instant) {
+        self.reveal.cancel();
         self.folded = true;
-        self.shrink_at = Some(now + Duration::from_millis(170));
+        let _ = self.collapse.start(now, 0);
         self.hover = Hover::folded(
             self.attached
                 .is_some_and(|g| pointer(w).is_ok_and(|p| !inside(g.tab, p))),
         );
         self.notify(w);
+    }
+    fn finish_fold(&mut self, w: &WebviewWindow) -> Result<()> {
+        if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+            // The watcher can finish after restoration unless show/detach cancels it.
+            return Ok(());
+        }
+        if let Some(g) = self.attached {
+            place(w, g.tab, true)?;
+        }
+        self.collapse.cancel();
+        self.notify(w);
+        Ok(())
+    }
+    // Keep the native tab rectangle fixed until its WebView is transparent.
+    // Moving the actual HWND off-edge would flash it on a neighbouring display.
+    fn request_expand(&mut self, w: &WebviewWindow, hold_ms: u64) -> Result<()> {
+        if !self.folded || !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+            return self.expand(w, hold_ms);
+        }
+        if let Some(serial) = self.reveal.start(Instant::now(), hold_ms) {
+            self.collapse.cancel();
+            if w.emit("quota-dock-reveal", serial).is_err() {
+                return self.expand(w, hold_ms);
+            }
+        }
+        Ok(())
     }
     fn expand(&mut self, w: &WebviewWindow, hold_ms: u64) -> Result<()> {
         let Some(g) = self.attached else {
@@ -238,8 +324,9 @@ impl Dock {
         if self.folded {
             place(w, g.full, false)?;
         }
+        self.reveal.cancel();
         self.folded = false;
-        self.shrink_at = None;
+        self.collapse.cancel();
         self.hover = Hover::default();
         self.hold_until = Some(Instant::now() + Duration::from_millis(hold_ms));
         self.notify(w);
@@ -259,6 +346,14 @@ impl Dock {
         let Some(side) = self.attached.map(|g| g.side).or(self.saved.take()) else {
             return Ok(());
         };
+        if self.attached.is_some()
+            && !self.folded
+            && !interacting()
+            && w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(true)
+        {
+            self.remember_resize(w, bounds(w)?)?;
+        }
         let (area, dpi) = screen(w, None)?;
         let full = match self.attached {
             Some(g) => g.full,
@@ -269,6 +364,9 @@ impl Dock {
             place(w, g.full, false)?;
             self.attached = Some(g);
             self.fold(w, Instant::now());
+        } else if self.reveal.deadline().is_some() || self.collapse.deadline().is_some() {
+            // A length change must not restore a partially hidden tab.
+            self.attached = Some(g);
         } else {
             if self.folded {
                 place(w, g.tab, true)?;
@@ -280,6 +378,12 @@ impl Dock {
     }
 
     fn tick(&mut self, w: &WebviewWindow) -> Result<()> {
+        if let Some((deadline, hold_ms)) = self.reveal.deadline() {
+            if Instant::now() >= deadline {
+                self.expand(w, hold_ms)?;
+            }
+            return Ok(());
+        }
         if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) || interacting() {
             self.hover.pause();
             return Ok(());
@@ -304,16 +408,17 @@ impl Dock {
             self.notify(w);
             return Ok(());
         }
-        let Some(g) = self.attached else {
+        if self.attached.is_none() {
             return Ok(());
-        };
-        if let Some(at) = self.shrink_at {
+        }
+        if let Some((at, _)) = self.collapse.deadline() {
             if now >= at {
-                place(w, g.tab, true)?;
-                self.shrink_at = None;
+                self.finish_fold(w)?;
             }
             return Ok(());
         }
+        let live = bounds(w)?;
+        self.remember_resize(w, live)?;
         if !self.folded
             && (self.hold_until.is_some_and(|t| now < t)
                 || w.get_webview_window("settings").is_some_and(|settings| {
@@ -325,10 +430,10 @@ impl Dock {
             return Ok(());
         }
         // Windows can adjust the actual window after DPI or display changes.
-        let over = inside(bounds(w)?, pointer(w)?);
+        let over = inside(live, pointer(w)?);
         if self.hover.due(self.folded, over, now) {
             if self.folded {
-                self.expand(w, 0)?;
+                self.request_expand(w, 0)?;
             } else {
                 self.fold(w, now);
             }
@@ -367,7 +472,12 @@ fn watch(w: WebviewWindow) {
 }
 
 pub(crate) fn expand(w: &WebviewWindow) {
-    let _ = w.state::<DockState>().0.lock().unwrap().expand(w, 1500);
+    let _ = w
+        .state::<DockState>()
+        .0
+        .lock()
+        .unwrap()
+        .request_expand(w, 1500);
 }
 pub(crate) fn detach(w: &WebviewWindow) -> Result<()> {
     w.state::<DockState>().0.lock().unwrap().detach(w)
@@ -378,18 +488,33 @@ pub(crate) fn dock_widget(
     window: WebviewWindow,
     action: String,
     enabled: bool,
-    length: u64,
+    length: Option<u64>,
+    reveal: Option<u32>,
 ) -> Result<()> {
-    if window.label() != "main" || !(80..=9_007_199_254_740_991).contains(&length) {
+    if window.label() != "main" {
         return Err("贴边参数无效");
     }
     let state = window.state::<DockState>();
     let mut d = state.0.lock().unwrap();
-    d.length = length;
+    if action == "collapsed" {
+        if reveal.and_then(|id| d.collapse.acknowledged(id)).is_some() {
+            d.finish_fold(&window)?;
+        }
+        return Ok(());
+    }
+    if action == "revealed" {
+        if let Some(hold_ms) = reveal.and_then(|id| d.reveal.acknowledged(id)) {
+            d.expand(&window, hold_ms)?;
+        }
+        return Ok(());
+    }
+    d.length = length
+        .filter(|n| (80..=9_007_199_254_740_991).contains(n))
+        .ok_or("贴边参数无效")?;
     match action.as_str() {
         "configure" if enabled => d.configure(&window)?,
         "configure" | "detach" => d.detach(&window)?,
-        "expand" => d.expand(&window, 600)?,
+        "expand" => d.request_expand(&window, 600)?,
         "drag" if enabled => {
             // A click or cancelled native move may never change the position.
             // Keep the original attachment until the release is observed.
@@ -422,6 +547,57 @@ mod tests {
         width: 500,
         height: 520,
     };
+    #[test]
+    fn manual_resize_survives_fold_reveal_and_length_change_on_each_edge() {
+        for side in SIDES {
+            let old = geometry(FULL, AREA, side, 96, 1.5);
+            let live = Rect {
+                width: 710,
+                height: 570,
+                ..old.full
+            };
+            let new = resized(old, live, AREA, 96, 1.5).unwrap();
+            assert_eq!((new.full.width, new.full.height), (710, 570));
+            assert_eq!(new.side, side);
+            let configured = geometry(new.full, AREA, side, 160, 1.5);
+            assert_eq!(configured.full, new.full);
+            assert_eq!(configured.logical_length, 160.);
+            for rect in [new.full, new.tab] {
+                match side {
+                    "left" => assert_eq!(rect.x, -1600),
+                    "right" => assert_eq!(rect.x + rect.width as i32, 0),
+                    "top" => assert_eq!(rect.y, -120),
+                    _ => assert_eq!(rect.y + rect.height as i32, 900),
+                }
+            }
+            assert!(resized(new, new.tab, AREA, 96, 1.5).is_none());
+            assert!(resized(
+                new,
+                Rect {
+                    width: 44,
+                    ..new.full
+                },
+                AREA,
+                96,
+                1.5
+            )
+            .is_none());
+            assert!(resized(new, Rect { x: 42, ..new.full }, AREA, 96, 1.5).is_none());
+            let smaller = resized(
+                new,
+                Rect {
+                    width: 460,
+                    ..new.full
+                },
+                AREA,
+                96,
+                1.5,
+            )
+            .unwrap();
+            assert_eq!((smaller.full.width, smaller.full.height), (460, 570));
+        }
+    }
+
     #[test]
     fn snap_on_release_uses_dip_and_nearest_edge_at_corners() {
         let corner = Rect {

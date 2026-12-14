@@ -10,7 +10,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
+for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
@@ -42,7 +42,7 @@ for (const page of ['index','settings']) {
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
-  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -59,6 +59,10 @@ if (legacyWidget) {
   adapt('function renderFooter(now) {', "function renderFooter(now) {\n  if(state) { document.body.classList.toggle('show-remaining',prefs().showRemaining); updateEdgeTab(now) }")
   adapt('window.quotaDeck.subscribe(render)',await local('edge-tab.js')+'\nwindow.quotaDeck.subscribe(render)')
 }
+// The mini tab must not be drawn in the full-sized window during collapse.
+adapt('window.quotaDeck.onDock(({ edge, folded, length }) => {',
+      'window.quotaDeck.onDock(({ edge, folded, length, collapse }) => {')
+adapt('  edgeTab.hidden = !folded', '  window.quotaDockTab(edge, folded, collapse)')
 // Native moves can consume pointerup. Clear a stale gesture before the
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
@@ -194,9 +198,52 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
     window.quotaCharts.settle(neighbor, rect.top)
     card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
+adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric","label = provider.error ? '旧数据' : weekly ? '周' : metric")
+adapt("  node.dataset.level = format.levelForUsed(win.usedPercent)", `  node.dataset.level = format.levelForUsed(win.usedPercent)
+  node.dataset.used = Number.isFinite(win.usedPercent) ? String(win.usedPercent) : ''`)
+adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (percent === null) return
+  const row = node.querySelector('.bar-row')
+  const caption = window.quotaCharts.progressTooltip(percent, node.dataset.used ? Number(node.dataset.used) : NaN)
+  if (row && caption && row.dataset.tooltip !== caption) {
+    row.dataset.tooltip = caption
+    row.dataset.followPointer = 'true'
+    row.tabIndex = 0
+    row.setAttribute('aria-label', '额度与时间进度')
+    if (tooltipTarget === row) {
+      tooltip.textContent = caption
+      positionTooltip(row)
+    }
+  }
+  const width = percent + '%'`)
+adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.setAttribute('aria-hidden','true')
+      svg.append(bar)
+      const hit = svgEl('rect','chart-daily-hit',{
+        ...window.quotaCharts.dayHoverRect(px(day.start),px(right),top),
+        role:'img','aria-label':label
+      })
+      hit.dataset.tooltip = label
+      svg.append(hit)`)
+adapt('let tooltipTarget = null', 'let tooltipTarget = null\nlet tooltipPoint = null')
+adapt("  tooltipTarget = null\n  tooltip.hidden = true", "  tooltipTarget = null\n  tooltipPoint = null\n  tooltip.hidden = true")
+adapt('function showTooltip(target) {','function showTooltip(target, point = null) {')
+adapt('  tooltipTarget = target\n  tooltip.textContent', "  tooltipTarget = target\n  if (target.dataset.followPointer === 'true') tooltipPoint = point\n  tooltip.textContent")
+adapt('  const above = anchor.top - height - 7','  const above = (tooltipPoint?.y ?? anchor.top) - height - 9')
+adapt('const top = above >= 6 ? above : anchor.bottom + 7','const top = above >= 6 ? above : (tooltipPoint?.y ?? anchor.bottom) + 9')
+adapt('innerWidth - width - 6, anchor.right - width','innerWidth - width - 6, tooltipPoint ? tooltipPoint.x + 10 : anchor.right - width')
+adapt('if (target && !windowGesture && !reorder && !event.buttons) showTooltip(target)',
+  "if (target && !windowGesture && !reorder && !event.buttons) {\n" +
+  "      const point = event.type === 'pointerover' ? { x: event.clientX, y: event.clientY } : null\n" +
+  "      showTooltip(target,point)\n    }")
+adapt("for (const type of ['pointerout', 'focusout']) {",
+  "surface.addEventListener('pointermove', event => {\n" +
+  "  if (tooltipTarget?.dataset.followPointer !== 'true' || !tooltipTarget.contains(event.target) || event.buttons) return\n" +
+  "  tooltipPoint = { x: event.clientX, y: event.clientY }\n" +
+  "  positionTooltip(tooltipTarget)\n" +
+  "})\nfor (const type of ['pointerout', 'focusout']) {")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
+settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
 settings=replace(settings,"mode.id === 'advanced' && mode.checked","['advanced','adaptive','daily'].includes(mode.id) && mode.checked")
 settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaMinutes', 'halfLifeDays'])",`

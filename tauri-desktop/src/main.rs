@@ -12,6 +12,10 @@ fn main() {}
 
 #[cfg(feature = "desktop")]
 mod dock;
+#[cfg(all(target_os = "macos", any(feature = "desktop", test)))]
+mod mac_profile;
+#[cfg(feature = "desktop")]
+mod resize_hover;
 #[cfg(feature = "desktop")]
 mod legacy_layout;
 #[cfg(feature = "desktop")]
@@ -64,12 +68,14 @@ mod desktop {
     }
     #[tauri::command]
     fn glm_key_status() -> Value {
-        let stored = if cfg!(windows) {
+        let supported = cfg!(any(windows, target_os = "macos"));
+        let stored = if supported {
             credentials::get(credentials::GLM_TARGET).map(|k| k.is_some())
         } else {
             Ok(false)
         };
-        json!({"supported":cfg!(windows),"environment":env_glm().is_some(),
+        json!({"supported":supported,"environment":env_glm().is_some(),
+            "vault":if cfg!(target_os = "macos") { "macOS 钥匙串" } else { "Windows 凭据管理器" },
             "saved":stored.as_ref().is_ok_and(|s| *s),"error":stored.is_err()})
     }
     #[tauri::command]
@@ -79,7 +85,7 @@ mod desktop {
             return Err("API Key 为空或格式无效");
         }
         credentials::set(credentials::GLM_TARGET, key.trim())
-            .map_err(|_| "无法保存到 Windows 凭据管理器")?;
+            .map_err(|_| "无法保存到系统凭据存储")?;
         if let Some(lease) = state.collector.active() {
             lease.forget("glm");
         }
@@ -87,26 +93,35 @@ mod desktop {
     }
     #[tauri::command]
     fn clear_glm_key(state: tauri::State<'_, AppState>) -> Result<(), &'static str> {
-        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除 Windows 凭据")?;
+        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除本机凭据")?;
         if let Some(lease) = state.collector.active() {
             lease.forget("glm");
         }
         Ok(())
     }
-    pub(crate) fn electron_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
-        match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
+    pub(crate) fn profile_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
+        let profile: std::path::PathBuf = match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
             Some(p) if Path::new(&p).is_absolute() => Ok(p.into()),
-            Some(_) => Err("旧版数据目录必须为绝对路径"),
+            Some(_) => Err("数据目录必须为绝对路径"),
             None => Ok(app
                 .path()
-                .data_dir()
-                .map_err(|_| "找不到旧版数据目录")?
-                .join("quota-deck-community")),
-        }
+                .app_local_data_dir()
+                .map_err(|_| "找不到 Tauri 数据目录")?
+                .join("profile")),
+        }?;
+        #[cfg(target_os = "macos")]
+        let profile = crate::mac_profile::dedicated(
+            &profile,
+            &app.path().data_dir().map_err(|_| "找不到旧版数据目录")?,
+        )
+        .map_err(|_| "请选择独立于 Electron 的 Tauri 数据目录")?;
+        Ok(profile)
     }
     #[tauri::command]
     fn read_electron_display(app: tauri::AppHandle) -> Result<Value, &'static str> {
-        let bytes = read_bounded(&electron_dir(&app)?.join("layout.json"), 64 * 1024)
+        let electron = app.path().data_dir()
+            .map_err(|_| "找不到旧版数据目录")?.join("quota-deck-community");
+        let bytes = read_bounded(&electron.join("layout.json"), 64 * 1024)
             .map_err(|_| "找不到可读的旧版显示设置")?;
         legacy_layout::for_display(&bytes).ok_or("旧版显示设置格式无效")
     }
@@ -115,7 +130,7 @@ mod desktop {
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
     ) -> Result<Vec<Value>, &'static str> {
-        let profile = electron_dir(&app)?;
+        let profile = profile_dir(&app)?;
         let sources = match profile.join("extra-providers.json").try_exists() {
             Ok(false) => Vec::new(), // No declarations on first launch.
             Ok(true) => service.list(&profile)?,
@@ -153,7 +168,7 @@ mod desktop {
     ) -> Result<(), &'static str> {
         // A settings test while disconnected may borrow the lease for the
         // duration of that single request, but cannot bypass a live collector.
-        let dir = electron_dir(&app)?;
+        let dir = profile_dir(&app)?;
         let _lease = match state.collector.active() {
             Some(active) => active,
             None => quota_app::collector::Collector::default()
@@ -171,7 +186,7 @@ mod desktop {
         service: tauri::State<'_, ExtraService>,
         id: String,
     ) -> Result<Value, &'static str> {
-        service.inspect(&electron_dir(&app)?, &id).await
+        service.inspect(&profile_dir(&app)?, &id).await
     }
     #[tauri::command]
     async fn authorize_extra_source(
@@ -183,7 +198,7 @@ mod desktop {
         key: String,
     ) -> Result<(), &'static str> {
         service
-            .authorize(&electron_dir(&app)?, &id, &revision, &binding, key)
+            .authorize(&profile_dir(&app)?, &id, &revision, &binding, key)
             .await?;
         invalidate_source(&app, &id);
         Ok(())
@@ -219,7 +234,7 @@ mod desktop {
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
         let result =
-            quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
+            quota_app::refresh::custom(&service, &profile_dir(&app)?, &id, &revision).await;
         match &result {
             Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
             Err(_) => lease.forget(&id),
@@ -257,7 +272,7 @@ mod desktop {
         id: String,
         revision: String,
     ) -> Result<(), &'static str> {
-        let url = service.website(&electron_dir(&app)?, &id, &revision)?;
+        let url = service.website(&profile_dir(&app)?, &id, &revision)?;
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::{
@@ -281,7 +296,11 @@ mod desktop {
             }
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            crate::settings::open_macos(std::ffi::OsStr::new(&url))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = url;
             Err("暂不支持此平台的网站打开操作")
@@ -300,7 +319,7 @@ mod desktop {
         }
         let _guard = Busy(&state.busy);
         *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
-        let profile = electron_dir(&app)?;
+        let profile = profile_dir(&app)?;
         use quota_app::collector::Turn;
         let (lease, wait_until) =
             match state.collector.turn(&profile, automatic.unwrap_or(false))? {
@@ -432,8 +451,28 @@ mod desktop {
     #[tauri::command]
     fn renderer_ready(app: tauri::AppHandle) {
         if smoke_test() {
+            if let Some(path) = std::env::var_os("QUOTA_DECK_SMOKE_READY_FILE") {
+                let root = std::env::var_os("QUOTA_DECK_USER_DATA_DIR");
+                if root.as_ref().is_none_or(|root| {
+                    smoke_proof(Path::new(root), Path::new(&path)).is_err()
+                }) {
+                    app.exit(1);
+                    return;
+                }
+            }
+            println!("QUOTA_DECK_RENDERER_READY {}", env!("CARGO_PKG_VERSION"));
             app.exit(0);
         }
+    }
+
+    fn smoke_proof(root: &Path, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        if !root.is_absolute() || path.parent() != Some(root) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut file = std::fs::File::create_new(path)?;
+        file.write_all(concat!("QUOTA_DECK_RENDERER_READY ", env!("CARGO_PKG_VERSION")).as_bytes())?;
+        file.sync_all()
     }
 
     pub fn run() {
@@ -447,8 +486,17 @@ mod desktop {
             }
         };
         let client = providers::client().expect("HTTPS client");
-        tauri::Builder::default()
+        let builder = tauri::Builder::default()
             .setup(move |app| {
+                #[cfg(target_os = "macos")]
+                if !smoke_test() {
+                    let profile = profile_dir(app.handle())?;
+                    let Some(lease) = crate::mac_profile::acquire(&profile)? else {
+                        app.handle().exit(0);
+                        return Ok(());
+                    };
+                    app.manage(lease);
+                }
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {
@@ -476,6 +524,7 @@ mod desktop {
                 crate::settings::delete_source,
                 crate::shell::widget_menu,
                 crate::dock::dock_widget,
+                crate::resize_hover::watch_resize_hover,
                 crate::fit::fit_widget_height,
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,
@@ -497,9 +546,26 @@ mod desktop {
                 clear_extra_source,
                 open_extra_website,
                 refresh_extra_source
-            ])
-            .run(tauri::generate_context!())
+            ]);
+        #[cfg(not(target_os = "macos"))]
+        builder.run(tauri::generate_context!())
             .expect("start Quota Deck Rust");
+        #[cfg(target_os = "macos")]
+        builder.build(tauri::generate_context!())
+            .expect("start Quota Deck")
+            .run(|app, event| match event {
+                tauri::RunEvent::Reopen { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
+                    super::shell::show(app);
+                }
+                tauri::RunEvent::ExitRequested { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
+                    for label in ["main", "settings"] {
+                        if let Some(window) = app.get_webview_window(label) {
+                            let _ = super::shell::save(&window);
+                        }
+                    }
+                }
+                _ => {}
+            });
     }
 }
 

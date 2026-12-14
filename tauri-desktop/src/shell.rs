@@ -1,6 +1,6 @@
 use crate::window_layout::Rect;
 use std::{fs, io, path::PathBuf};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use tauri::Emitter;
 use tauri::{App, AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
@@ -212,18 +212,19 @@ fn maintain(window: &WebviewWindow) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         crate::dock::expand(&window);
         let _ = window.show();
         let _ = window.unminimize();
+        #[cfg(windows)]
         maintain(&window);
         let _ = window.set_focus();
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn tray(app: &App) -> tauri::Result<()> {
     use tauri::{
         menu::{Menu, MenuItem},
@@ -234,9 +235,9 @@ fn tray(app: &App) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "退出 Quota Deck", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &refresh_item, &quit_item])?;
     let mut builder = TrayIconBuilder::with_id("widget")
-        .tooltip("Quota Deck Rust Preview")
+        .tooltip("Quota Deck")
         .menu(&menu)
-        .show_menu_on_left_click(false);
+        .show_menu_on_left_click(cfg!(target_os = "macos"));
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
@@ -257,14 +258,16 @@ fn tray(app: &App) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-            ) {
+            if cfg!(windows)
+                && matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                )
+            {
                 show(tray.app_handle());
             }
         })
@@ -281,7 +284,7 @@ pub async fn widget_menu(
     window: tauri::WebviewWindow,
     items: Vec<serde_json::Value>,
 ) -> Result<(), &'static str> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use tauri::menu::Menu;
         if window.label() != "main" {
@@ -292,7 +295,7 @@ pub async fn widget_menu(
         crate::settings::append_actions(app, &menu, &items).map_err(|_| "菜单不可用")?;
         window.popup_menu(&menu).map_err(|_| "菜单不可用")
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (window, items);
         Err("请使用设置窗口")
@@ -304,7 +307,7 @@ pub fn setup(app: &mut App) {
         return;
     };
     restore(&window);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     app.on_menu_event(|app, event| {
         if let Some(key) = event.id().as_ref().strip_prefix("action:") {
             if let Some(w) = app.get_webview_window("main") {
@@ -312,9 +315,9 @@ pub fn setup(app: &mut App) {
             }
         }
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let can_hide = tray(app).is_ok();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let can_hide = false;
     let observed = window.clone();
     window.on_window_event(move |event| {

@@ -259,7 +259,7 @@ impl ExtraService {
         row.extend_from_slice(&rev);
         row.extend_from_slice(&end.fingerprint);
         row.extend_from_slice(trimmed.as_bytes());
-        credentials::set_blob(&name, &row).map_err(|_| "无法将 Key 保存到 Windows 凭据管理器")
+        credentials::set_blob(&name, &row).map_err(|_| "无法将 Key 保存到系统凭据存储")
     }
     pub async fn revoke(&self, id: &str) -> Result<(), &'static str> {
         let name = target(id)?;
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(checked_ips([home].into_iter(), true).unwrap(), [home]);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn changed_request_revokes_vault_before_dns_or_network() {
         let id = format!("qd-fixture-{}", std::process::id());

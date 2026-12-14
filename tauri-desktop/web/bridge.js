@@ -12,6 +12,11 @@
   let saved = {}, storageNotice=null
   try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} }
   catch { storageNotice='显示设置读取失败，本次使用默认设置' }
+  const storedPreferences = saved.preferences ?? {}
+  const oldVisible = Array.isArray(storedPreferences.visible) ? storedPreferences.visible : ['codex']
+  const useNewVisibilityDefaults = saved.visibilityDefaultsV2 !== true
+  const wasOnlyBuiltInDefaults = oldVisible.length === 2 && oldVisible.includes('codex') && oldVisible.includes('glm')
+  const initialVisible = useNewVisibilityDefaults && wasOnlyBuiltInDefaults ? ['codex'] : oldVisible
   const view=window.QdPrefs.normalizeSettingsView(saved.settingsView)
   const channel=window.BroadcastChannel ? new BroadcastChannel('quota-deck-settings-v2') : null
   let trayQueue=Promise.resolve()
@@ -28,7 +33,7 @@
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
     intervalMinutes: Number.isInteger(saved.intervalMinutes) ? Math.max(1, Math.min(60, saved.intervalMinutes)) : 5,
-    preferences: normalizePreferences(saved.preferences), providers:{},
+    preferences: normalizePreferences({...storedPreferences,visible:initialVisible}), providers:{},
     fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
   }
   state.storageNotice=storageNotice
@@ -47,7 +52,6 @@
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let sourceGeneration=0, reloadAfterRefresh=false
-  let autoConnect=saved.autoConnect===true
   const displayFor = source => {
     const values = extraDisplay.get(source.id)
     return Object.fromEntries(['daily','balance','rate'].map(k=>[k,
@@ -108,7 +112,7 @@
     return b
   }
   const footer = document.querySelector('.footer-actions')
-  const live = button('连接', '连接 Codex、GLM 与已授权供应商', async () => {
+  async function toggleLive() {
     if (state.refreshing || !invoke) return
     if (state.demo) return
     state.disconnected = !state.disconnected
@@ -136,8 +140,10 @@
       finally { state.refreshing = false }
     }
     await refresh()
-  })
+  }
+  const live = button('连接', '连接 Codex、GLM 与已授权供应商', toggleLive)
   live.disabled = !invoke
+  live.hidden = true
   footer.prepend(live)
   const note=document.createElement('div')
   note.className='rust-history-note'
@@ -145,7 +151,7 @@
   document.getElementById('surface').append(note)
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
-      settingsView:view, weighted:adaptive,autoConnect,
+      settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
@@ -189,14 +195,15 @@
 
   // Only compute from the current native snapshot. Ignore late results after
   // a preference change, a refresh, or a disconnect.
-  async function replot() {
+  async function replot(keepOnError=false) {
     const version = ++chartVersion
     const p = state.preferences
     const previous = p.showLastWeek
-    if (!hasSnapshot || state.disconnected || (!previous && p.balanceChart==='off' && p.rateChart==='off')) {
+    if (state.disconnected || (!previous && p.balanceChart==='off' && p.rateChart==='off')) {
       state.charts = []
       return
     }
+    if (!hasSnapshot) return
     try {
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
@@ -205,7 +212,7 @@
       if (version === chartVersion && !state.disconnected) state.charts = plots
     } catch {
       if (version === chartVersion) {
-        state.charts = []
+        if (!keepOnError) state.charts = []
         state.historyNotice = '图表计算失败'
       }
     }
@@ -221,9 +228,15 @@
     }
     chart()
   }
-  function updatePlots() {
-    state.charts = []
-    void Promise.all([replot(), replotSuppliers()]).then(emit)
+  let plotUpdate = 0
+  function updatePlots(sizing=false) {
+    const generation = ++plotUpdate
+    state.chartSizingPending = sizing
+    // Keep the last complete drawing until its replacement has arrived.
+    void Promise.all([replot(true), replotSuppliers()]).then(() => {
+      if (generation === plotUpdate) state.chartSizingPending = false
+      emit()
+    })
   }
   function doWindow(fn, respectLock=true) {
     if ((!respectLock || !state.locked) && appWindow) void fn(appWindow).catch(()=>{})
@@ -308,9 +321,14 @@
     }
   }
   function patch(update) {
-    state.preferences=applyPreferencesPatch(state.preferences,update,knownSources.map(s=>s.id))
+    const previous=state.preferences
+    state.preferences=applyPreferencesPatch(previous,update,knownSources.map(s=>s.id))
     persisted()
-    if (['showRecommended','showLastWeek','balanceChart','rateChart','tuning'].some(k=>Object.hasOwn(update,k))) updatePlots()
+    // Low/medium/high are heights, not different data sets. Keep the existing
+    // charts mounted rather than producing a short, empty intermediate frame.
+    const toggledChart=['balanceChart','rateChart'].some(key=>(previous[key]==='off')!==(state.preferences[key]==='off'))
+    const changedPlot = ['showRecommended','showLastWeek','tuning'].some(k=>Object.hasOwn(update,k))
+    if (toggledChart || changedPlot) updatePlots(toggledChart && !changedPlot)
     emit()
   }
   const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:state.edgeLength})
@@ -357,7 +375,7 @@
     for(const id of extraDisplay.keys())if(!ids.has(id))extraDisplay.delete(id)
     state.extraProviders=state.extraProviders.filter(s=>ids.has(s.id))
     state.preferences=normalizePreferences(saved.preferences && !sourceGeneration && !hasSnapshot && !state.fetchedAt ?
-      {...state.preferences,order:saved.preferences.order,visible:saved.preferences.visible,collapsed:saved.preferences.collapsed}:state.preferences,
+      {...state.preferences,order:saved.preferences.order,visible:initialVisible,collapsed:saved.preferences.collapsed}:state.preferences,
       sources.map(x=>x.id))
   }
   function open(id){
@@ -418,7 +436,6 @@
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
-      autoConnect, setAutoConnect(value){autoConnect=value;persisted();emit()},
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
@@ -435,7 +452,7 @@
     })
   }
   function nativeItems(model) {
-    return model.items.filter(i=>i.id!=='inherit').map(item=>item.id==='window'?
+    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
       {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
   }
   function publish(){
@@ -512,10 +529,7 @@
     expandDock(){void dock('expand')},
     moveStart(){pendingMove=true},
     resizeStart(edge){
-      if (Object.hasOwn(directions,edge)) doWindow(async w=>{
-        if(state.edgeAutoHide)await dock('detach')
-        await w.startResizeDragging(directions[edge])
-      })
+      if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))
     },
     gestureStep(){
       if(!pendingMove)return
@@ -524,6 +538,10 @@
     },
     gestureEnd(){pendingMove=false},
   }
+  // The Win32 sizing overlay consumes its own hover events, outside the DOM.
+  void appWindow?.listen?.('quota-native-resize-hover', ({payload}) => {
+    document.body.classList.toggle('native-resize-hover', payload === true)
+  })?.then(() => invoke('watch_resize_hover')).catch(() => {})
   doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
   void appWindow?.listen?.('quota-action',async e=>{
     if(e.payload.endsWith(':test'))await open()
@@ -545,14 +563,21 @@
   // Fixture data is available only on an explicit native smoke launch.
   window.addEventListener('DOMContentLoaded', async () => {
     if(!invoke||liveEpoch)return
-    if(!await invoke('smoke_test').catch(()=>false)) {
+    const smokeMode=await invoke('smoke_test').catch(()=>null)
+    if (smokeMode===null) {
+      state.storageNotice='无法校验启动模式，已保持断开'
+      emit()
+      return
+    }
+    if(!smokeMode) {
       version=await window.__TAURI__.app?.getVersion?.().catch(()=>null) || version
       await loadSources()
       emit()
-      if(autoConnect&&!liveEpoch&&state.disconnected)live.click()
+      if(!liveEpoch&&state.disconnected)await toggleLive()
       return
     }
     state.demo = true
+    state.preferences.visible = ['glm','codex']
     live.disabled = true
     await refresh()
     requestAnimationFrame(() => {

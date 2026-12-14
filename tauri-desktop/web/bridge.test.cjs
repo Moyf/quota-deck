@@ -15,7 +15,9 @@ function mock(response,storage=new Map()) {
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
-  const document={body:element(),createElement:element,querySelector:()=>footer,getElementById:()=>surface}
+  const classes=new Set()
+  const body=Object.assign(element(),{classList:{toggle:(name,active)=>active?classes.add(name):classes.delete(name)}})
+  const document={body,createElement:element,querySelector:()=>footer,getElementById:()=>surface}
   const events = new Map()
   const peers=[],messages=[]
   class BroadcastChannel {
@@ -25,17 +27,70 @@ function mock(response,storage=new Map()) {
       for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
     }
   }
-  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return;calls.push([name,args]);return response(name,args)}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},listen:async(name,cb)=>{native.set(name,cb)}})}}}
+  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings'||name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
+    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
-  return { settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
+  return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
-test('normal startup has neither fabricated quotas nor network activity',async()=>{
+test('startup connects once even after the preview stored an offline default',async()=>{
+  const response=name=>name==='smoke_test'?false:name==='list_electron_sources'?[]:name==='refresh'?{providers:{}}:assert.fail(name)
+  const online=mock(response,new Map([['quota-deck-rust-display-v1',JSON.stringify({autoConnect:false,connectOnStartup:false})]]))
+  await online.events.get('DOMContentLoaded')()
+  await online.events.get('DOMContentLoaded')()
+  assert.equal((await online.bridge.state()).disconnected,false)
+  assert.equal(online.calls.filter(([name])=>name==='refresh').length,1)
+})
+
+test('chart settings stay in Settings and do not appear in the context menu',async()=>{
+  const {bridge,calls,settings,trays}=mock(name=>{
+    if(name==='widget_menu')return
+    if(name==='glm_key_status')return {supported:false}
+    assert.fail(name)
+  })
+  const model=await settings.read()
+  assert.ok(model.items.some(item=>item.id==='balanceChart'))
+  assert.ok(model.items.some(item=>item.id==='rateChart'))
+  assert.ok(!model.items.find(item=>item.id==='window').children.some(item=>item.id==='autoConnect'))
+  await bridge.contextMenu()
+  const ids=calls.find(([name])=>name==='widget_menu')[1].items.map(item=>item.id)
+  assert.ok(ids.includes('settings'))
+  assert.ok(!ids.includes('balanceChart'))
+  assert.ok(!ids.includes('rateChart'))
+  if(trays.length)assert.ok(!trays.at(-1).items.some(item=>['balanceChart','rateChart'].includes(item.id)))
+})
+
+test('GLM is hidden by default, old preview defaults are updated and explicit new choices survive',async()=>{
+  for(const saved of [{},{preferences:{visible:['glm','codex']}},{visibilityDefaultsV2:true,preferences:{visible:['codex']}}]){
+    const {bridge}=mock(()=>[],new Map([['quota-deck-rust-display-v1',JSON.stringify(saved)]]))
+    assert.deepEqual((await bridge.state()).preferences.visible,['codex'])
+  }
+  const {bridge}=mock(()=>[],new Map([['quota-deck-rust-display-v1',JSON.stringify({visibilityDefaultsV2:true,preferences:{visible:['glm','codex']}})]]))
+  assert.deepEqual((await bridge.state()).preferences.visible,['glm','codex'])
+})
+
+test('opacity slider steps by five while explicit percent values keep unit precision',async()=>{
+  const {bridge,settings}=mock(name=>name==='glm_key_status'?{supported:false}:assert.fail(name))
+  const model=await settings.read()
+  assert.equal(model.ranges.cardOpacity.sliderStep,5)
+  assert.equal(model.ranges.cardOpacity.step??1,1)
+  settings.adjust('cardOpacity',83)
+  assert.equal((await bridge.state()).preferences.cardOpacity,83)
+  assert.ok(read('dist/settings.js').includes('input === slider ? (spec.sliderStep ?? step) : step'))
+})
+
+test('failed startup-mode verification never falls through to a live refresh',async()=>{
+  const {bridge,events,calls}=mock(()=>{throw Error('unavailable')})
+  await events.get('DOMContentLoaded')()
+  assert.equal((await bridge.state()).disconnected,true)
+  assert.deepEqual(calls.map(([name])=>name),['smoke_test'])
+})
+
+test('before startup there are no fabricated quotas or premature requests',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
   const s=await bridge.state()
   assert.equal(s.demo,false)
@@ -45,9 +100,9 @@ test('normal startup has neither fabricated quotas nor network activity',async()
   assert.equal(calls.length,0)
   bridge.preferences({theme:'light',collapse:{codex:true},visible:[]})
   assert.equal((await bridge.state()).resolvedTheme,'light')
-  assert.deepEqual((await bridge.state()).preferences.visible,['glm','codex'])
+  assert.deepEqual((await bridge.state()).preferences.visible,['codex'])
 })
-test('live requires opt-in and stale charts clear after failed refresh',async()=>{
+test('manual connection works and stale charts clear after failed refresh',async()=>{
   let fails=false
   const n=Date.now(),w={id:'primary_window',resetAt:n+HOUR*3,periodMs:HOUR*5,usedPercent:40}
   const rows=[1,2].map(i=>({provider:'codex',timestampMs:n-i*60000,sampleIntervalMs:300000,data:{windows:[{...w,usedPercent:40-i}]}})).reverse()
@@ -73,6 +128,41 @@ test('live requires opt-in and stale charts clear after failed refresh',async()=
   await live.events.click()
   assert.equal((await bridge.state()).disconnected,true)
   assert.equal(timers.size,0)
+})
+
+test('forecast and range changes keep the last completed charts until the latest result arrives', async()=>{
+  const results=[]
+  const {bridge,live}=mock(name=>{
+    if(name==='codex_charts')return results.length===0
+      ? (results.push(null),[{id:'original'}])
+      : new Promise(resolve=>results.push(resolve))
+    if(name==='refresh')return {providers:{}}
+    return []
+  })
+  bridge.preferences({rateChart:'medium',balanceChart:'low'})
+  await live.events.click()
+  const frames=[]
+  bridge.subscribe(s=>frames.push(s.charts.map(chart=>chart.id).join()))
+  bridge.preferences({showRecommended:false})
+  bridge.preferences({showLastWeek:true})
+  assert.equal((await bridge.state()).charts[0].id,'original')
+  results[2]([{id:'latest'}])
+  await tick()
+  results[1]([{id:'obsolete'}])
+  await tick()
+  assert.equal((await bridge.state()).charts[0].id,'latest')
+  assert.ok(frames.length && frames.every(id=>['original','latest'].includes(id)))
+})
+
+test('switching between enabled chart heights never blanks or recomputes the current chart',async()=>{
+  const {bridge,live,calls}=mock(name=>name==='codex_charts'?[{id:'week'}]:name==='refresh'?{providers:{}}:[])
+  bridge.preferences({balanceChart:'low'})
+  await live.events.click()
+  const frames=[]
+  bridge.subscribe(s=>frames.push(s.charts.length))
+  for(const height of ['high','medium','low'])bridge.preferences({balanceChart:height})
+  assert.ok(frames.length && frames.every(Boolean))
+  assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
 })
 
 test('Windows tray refresh reuses widget refresh without connecting a disconnected session',async()=>{
@@ -130,11 +220,12 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
   const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
   const {bridge,calls,dialog,live,storage,timers,settings,events}=mock((name,args)=>{
     if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='clear_charts')return
     if(name==='list_electron_sources') return [{...meta,saved}]
     if(name==='inspect_extra_source') return {source:meta,addresses:['8.8.8.8'],header:'Authorization',binding:'binding'}
     if(name==='authorize_extra_source') { assert.equal(args.key,'synthetic-extra');assert.equal(args.binding,'binding');saved=true;return }
     if(name==='clear_extra_source') {saved=false;return}
-    if(name==='refresh') return {providers:{},history:[]}
     if(name==='codex_charts') return []
     if(name==='supplier_charts') return {example:[{id:'primary',smoothed:args.smoothMinutes}]}
     if(name==='refresh_extra_source') {
@@ -149,6 +240,7 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
     assert.fail(name)
   })
   await events.get('DOMContentLoaded')()
+  await live.events.click()
   await settings.read()
   settings.select('example:configure')
   await tick()
@@ -256,8 +348,10 @@ test('custom editor preserves enabled windows, drops consent and confirms deleti
   const primary={used:'data.used',limit:'data.limit',reset:'data.reset',hours:'5'}
   const weekly={...primary,used:'week.0.used',hours:'168'}
   let removed=false
-  const {settings,dialog,calls,events,messages}=mock(name=>{
+  const {settings,dialog,calls,events,messages,live}=mock(name=>{
     if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='clear_charts')return
     if(name==='list_electron_sources')return removed?[]:[{...source}]
     if(name==='inspect_extra_source')return {source,addresses:['192.0.2.1'],header:'X-API-Key',binding:'binding'}
     if(name==='source_draft')return {name:source.name,url:source.url,header:'api',primary,weekly,monthly:null}
@@ -266,6 +360,7 @@ test('custom editor preserves enabled windows, drops consent and confirms deleti
     assert.fail(name)
   })
   await events.get('DOMContentLoaded')()
+  await live.events.click()
   await settings.read()
   settings.select('new:configure')
   await tick()
@@ -510,6 +605,50 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal((await bridge.state()).disconnected,true)
 })
 
+test('native resize leaves edge attachment in place',async()=>{
+  const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeAutoHide:true})]])
+  const {bridge,calls}=mock(()=>[],storage)
+  bridge.resizeStart('e')
+  await tick()
+  assert.deepEqual(calls,[['native_resize','East']])
+})
+
+test('the Windows resize hover switches on the web outline without changing lock or folded rules', ()=>{
+  const {native,classes}=mock(()=>[])
+  const hover=native.get('quota-native-resize-hover')
+  hover({payload:true})
+  assert.ok(classes.has('native-resize-hover'))
+  hover({payload:false})
+  assert.ok(!classes.has('native-resize-hover'))
+  assert.equal(read('dist/bridge.js').split("listen?.('quota-native-resize-hover'").length,2)
+  assert.match(read('dist/widget-layout.css'),/body\.native-resize-hover:not\(\.locked\):not\(\.folded\) #surface/)
+})
+
+test('the footer does not expose the connection button and the mini uses card opacity',()=>{
+  const {live}=mock(()=>[])
+  assert.equal(live.hidden,true)
+  const css=read('dist/widget-layout.css')
+  assert.match(css,/#edge-tab \{ background: rgb\(var\(--panel-rgb\) \/ var\(--card-alpha\)\)/)
+  assert.match(css,/#edge-tab:hover:not\(:focus-visible\) \{ border-color: var\(--card-border-hover\)/)
+  assert.match(css,/#footer \.footer-button\[hidden\] \{ display: none/)
+})
+
+test('quota progress compares against used amount, and tiny daily bars get a larger hover target',()=>{
+  const context={window:{}}
+  vm.runInNewContext(read('dist/chart-view.js'),context)
+  const {progressTooltip,dayHoverRect}=context.window.quotaCharts
+  assert.equal(progressTooltip(19.9,10.1),'时间进度 20%（落后 10%）')
+  assert.equal(progressTooltip(40,65),'时间进度 40%（领先 25%）')
+  assert.equal(progressTooltip(40,40),'时间进度 40%（与时间进度持平）')
+  assert.equal(progressTooltip(null,15),'')
+  assert.equal(dayHoverRect(20,90,94).height,32)
+  assert.equal(dayHoverRect(20,90,15).height,82)
+  assert.equal(dayHoverRect(20,90,94).width,70)
+  assert.match(read('dist/renderer.js'),/tooltipPoint = \{ x: event.clientX, y: event.clientY \}/)
+  assert.match(read('dist/renderer.js'),/progressTooltip\(percent, node\.dataset\.used/)
+  assert.match(read('dist/widget-layout.css'),/\.chart-daily-hit \{ fill: transparent; pointer-events: all/)
+})
+
 test('the mini tab prefers Codex weekly data and preserves time and warning level in remaining mode',()=>{
   const format=require('../../desktop/quota-format.js')
   const now=Date.UTC(2026,11,13,12)
@@ -528,13 +667,14 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   const update=vm.runInNewContext(fn('displayPercent')+'\n'+fn('updateEdgeTab')+'\nupdateEdgeTab',context)
   update(now)
   assert.equal(value.textContent,'92%')
+  assert.equal(label.textContent,'周')
   const ticks=marks.map(m=>m.style.left)
   assert.ok(ticks.length>=7)
   assert.equal(ticks.at(-1),'50%')
   prefs.showRemaining=true
   update(now)
   assert.equal(value.textContent,'8%')
-  assert.equal(label.textContent,'周余量')
+  assert.equal(label.textContent,'周')
   assert.equal(edgeTab.dataset.level,'red')
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)

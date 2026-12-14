@@ -23,7 +23,30 @@
     if(text!==undefined)n.textContent=text
     return n
   }
+  // A native dialog also targets itself on its backdrop. Check the bounds so
+  // padding, scrollbars and drags out of an input aren't mistaken for a click.
+  let backdropPointer=null
+  const outside=e=>{
+    if(!panel.open||panel.dataset.kind!=='editor'||e.target!==panel)return false
+    const r=panel.getBoundingClientRect()
+    return e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom
+  }
+  panel.addEventListener('pointerdown',e=>{
+    backdropPointer=e.isPrimary&&e.button===0&&outside(e)?e.pointerId:null
+  })
+  panel.addEventListener('pointercancel',()=>{backdropPointer=null})
+  // Keep the modal in the top layer until click; closing on pointerup can
+  // deliver the following click to the settings row underneath it.
+  panel.addEventListener('click',e=>{
+    const startedOutside=backdropPointer!==null&&e.pointerId===backdropPointer
+    backdropPointer=null
+    if(!startedOutside||e.button!==0||!outside(e))return
+    e.preventDefault()
+    e.stopPropagation()
+    close()
+  })
   const close=()=>{
+    backdropPointer=null
     ++generation
     for(const field of panel.querySelectorAll('input'))field.value=''
     panel.close()
@@ -38,15 +61,19 @@
     if(panel.open && panel.dataset.source===id)return
     if(panel.open)close()
     panel.dataset.source=id
+    panel.dataset.kind=removing?'remove':edit||id==='@new'?'editor':id==='glm'?'glm':'authorize'
     const rev=++generation
     const status=el('small')
     status.setAttribute('role','status')
     const body=el('section'),actions=el('div')
-    actions.className='actions choices'
+    const styled=['editor','glm'].includes(panel.dataset.kind)
+    actions.className=styled?'dialog-actions':'actions choices'
+    const buttons=styled?el('div'):actions
+    if(styled)buttons.className='dialog-buttons'
     let busy=false
-    const button=(text,fn)=>{
+    const button=(text,fn,kind='')=>{
       const b=el('button',text)
-      b.className='action'
+      b.className=kind?'action '+kind:'action'
       b.type='button'
       b.addEventListener('click',async()=>{
         if(b.disabled||rev!==generation||(busy&&fn!==close))return
@@ -56,7 +83,8 @@
           status.textContent=typeof error==='string'?error:'操作失败，请检查配置或授权'
         }finally{busy=false;b.setAttribute('aria-busy','false')}
       })
-      actions.append(b)
+      if(kind==='dialog-clear')actions.prepend(b)
+      else buttons.append(b)
       return b
     }
     const field=(title,placeholder,type='text',container=body,prefix='')=>{
@@ -68,6 +96,7 @@
       return input
     }
     const title=el('h2',id==='@new'?'新增自定义供应商':id==='glm'?'GLM Coding Plan':'核对连接目标')
+    if(styled)actions.append(buttons)
     panel.append(title,body,status,actions)
     panel.showModal()
     const reopen=(sourceId=id,draft=null,remove=null)=>{
@@ -137,18 +166,18 @@
         else sourceId=(await invoke('add_source',{draft})).id
         send('changed',sourceId)
         await reopen(sourceId)
-      })
+      },'dialog-save')
       return
     }
     const key=field('API Key','不回填已保存的密钥','password')
     key.disabled=true
     const take=()=>{const value=key.value;key.value='';return value}
     if(id==='glm'){
-      const save=button('保存 GLM Key',async()=>{await invoke('save_glm_key',{key:take()});changed()})
-      const clear=button('清除本机 GLM Key',async()=>{await invoke('clear_glm_key');changed()})
+      const save=button('保存 GLM Key',async()=>{await invoke('save_glm_key',{key:take()});changed()},'dialog-save')
+      const clear=button('清除本机 GLM Key',async()=>{await invoke('clear_glm_key');changed()},'dialog-clear')
       save.disabled=clear.disabled=true
       const result=await invoke('glm_key_status')
-      status.textContent=result.environment?'GLM_API_KEY 环境变量优先':result.saved?'已保存在 Windows 凭据管理器':'尚未保存 Key'
+      status.textContent=result.environment?'GLM_API_KEY 环境变量优先':result.error?'无法读取本机凭据，请检查系统授权':result.saved?'已保存在 '+(result.vault||'系统凭据存储'):'尚未保存 Key'
       save.disabled=clear.disabled=key.disabled=!result.supported
       return
     }
