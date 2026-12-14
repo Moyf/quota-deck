@@ -1,5 +1,5 @@
 //! Quota Deck's own profile: preserve Electron's JSONL and account-scope contract.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod format {
     use ring::hmac;
     use serde_json::{json, Value};
@@ -164,7 +164,7 @@ mod format {
     // A missing Codex scope key is expected on profiles that have only used GLM.
     // Inspect the *entire* history (not the chart's tail) under the caller's
     // append lock. Anything we cannot prove is basic unscoped GLM stays closed.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn only_unscoped_glm(file: &mut File) -> io::Result<bool> {
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > MAX_TAIL_BYTES {
@@ -521,3 +521,10 @@ mod windows;
 pub(crate) use windows::record_glm;
 #[cfg(windows)]
 pub use windows::{read_only, record};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{read_only, record};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::record_glm;

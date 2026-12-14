@@ -148,7 +148,11 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "credentials/macos.rs"]
+mod platform;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use std::io;
     use zeroize::Zeroizing;
@@ -171,6 +175,8 @@ mod platform {
     }
 }
 pub use platform::{clear, get, set};
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{raw_get, raw_set};
 #[cfg(feature = "providers")]
 pub(crate) use platform::{get_blob, set_blob};
 

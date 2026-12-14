@@ -161,6 +161,21 @@ pub fn delete_source(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn open_macos(target: &std::ffi::OsStr) -> Result<(), &'static str> {
+    // Only called with native paths or URLs already validated by the core.
+    if std::process::Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(target)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        Ok(())
+    } else {
+        Err("无法打开目标")
+    }
+}
+
 #[tauri::command]
 pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'static str> {
     let main = app.get_webview_window("main").ok_or("主窗口不可用")?;
@@ -169,13 +184,13 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
             crate::dock::detach(&main)?;
             let _ = main.set_size(tauri::LogicalSize::new(440., 390.));
             let _ = main.center();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             shell::show(&app);
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let _ = main.show();
             shell::save(&main).map_err(|_| "窗口布局保存失败")?;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         "show" => shell::show(&app),
         "hide" => {
             let _ = main.close();
@@ -187,8 +202,9 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
             }
             app.exit(0);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         "app" | "data" | "config" | "github" | "glm" => {
+            #[cfg(windows)]
             use windows_sys::Win32::UI::{
                 Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
             };
@@ -216,22 +232,27 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
                 }
                 _ => profile_dir(&app)?,
             };
-            use std::os::windows::ffi::OsStrExt;
-            let path: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
-            let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
-            // SAFETY: fixed destinations only, never a URL or command supplied by the webview.
-            let result = unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    verb.as_ptr(),
-                    path.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            if result as isize <= 32 {
-                return Err("无法打开目标");
+            #[cfg(target_os = "macos")]
+            open_macos(target.as_os_str())?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                let path: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+                let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+                // SAFETY: fixed destinations only, never a URL or command supplied by the webview.
+                let result = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        verb.as_ptr(),
+                        path.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if result as isize <= 32 {
+                    return Err("无法打开目标");
+                }
             }
         }
         _ => return Err("不支持的操作"),
@@ -239,7 +260,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn append_item(
     app: &AppHandle,
     item: &Value,
@@ -277,7 +298,7 @@ fn append_item(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn append_actions(
     app: &AppHandle,
     menu: &tauri::menu::Menu<tauri::Wry>,
@@ -298,7 +319,7 @@ pub(crate) fn append_actions(
 
 #[tauri::command]
 pub async fn sync_tray(app: AppHandle, items: Vec<Value>, summary: String) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(tray) = app.tray_by_id("widget") {
         use tauri::menu::{Menu, MenuItem};
         let error = |_: tauri::Error| "托盘菜单不可用".to_string();

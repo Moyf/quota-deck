@@ -66,12 +66,14 @@ mod desktop {
     }
     #[tauri::command]
     fn glm_key_status() -> Value {
-        let stored = if cfg!(windows) {
+        let supported = cfg!(any(windows, target_os = "macos"));
+        let stored = if supported {
             credentials::get(credentials::GLM_TARGET).map(|k| k.is_some())
         } else {
             Ok(false)
         };
-        json!({"supported":cfg!(windows),"environment":env_glm().is_some(),
+        json!({"supported":supported,"environment":env_glm().is_some(),
+            "vault":if cfg!(target_os = "macos") { "macOS 钥匙串" } else { "Windows 凭据管理器" },
             "saved":stored.as_ref().is_ok_and(|s| *s),"error":stored.is_err()})
     }
     #[tauri::command]
@@ -81,7 +83,7 @@ mod desktop {
             return Err("API Key 为空或格式无效");
         }
         credentials::set(credentials::GLM_TARGET, key.trim())
-            .map_err(|_| "无法保存到 Windows 凭据管理器")?;
+            .map_err(|_| "无法保存到系统凭据存储")?;
         if let Some(lease) = state.collector.active() {
             lease.forget("glm");
         }
@@ -89,7 +91,7 @@ mod desktop {
     }
     #[tauri::command]
     fn clear_glm_key(state: tauri::State<'_, AppState>) -> Result<(), &'static str> {
-        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除 Windows 凭据")?;
+        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除本机凭据")?;
         if let Some(lease) = state.collector.active() {
             lease.forget("glm");
         }
@@ -285,7 +287,11 @@ mod desktop {
             }
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            crate::settings::open_macos(std::ffi::OsStr::new(&url))
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = url;
             Err("暂不支持此平台的网站打开操作")
@@ -436,8 +442,28 @@ mod desktop {
     #[tauri::command]
     fn renderer_ready(app: tauri::AppHandle) {
         if smoke_test() {
+            if let Some(path) = std::env::var_os("QUOTA_DECK_SMOKE_READY_FILE") {
+                let root = std::env::var_os("QUOTA_DECK_USER_DATA_DIR");
+                if root.as_ref().is_none_or(|root| {
+                    smoke_proof(Path::new(root), Path::new(&path)).is_err()
+                }) {
+                    app.exit(1);
+                    return;
+                }
+            }
+            println!("QUOTA_DECK_RENDERER_READY {}", env!("CARGO_PKG_VERSION"));
             app.exit(0);
         }
+    }
+
+    fn smoke_proof(root: &Path, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        if !root.is_absolute() || path.parent() != Some(root) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut file = std::fs::File::create_new(path)?;
+        file.write_all(concat!("QUOTA_DECK_RENDERER_READY ", env!("CARGO_PKG_VERSION")).as_bytes())?;
+        file.sync_all()
     }
 
     pub fn run() {
@@ -451,7 +477,7 @@ mod desktop {
             }
         };
         let client = providers::client().expect("HTTPS client");
-        tauri::Builder::default()
+        let builder = tauri::Builder::default()
             .setup(move |app| {
                 super::shell::setup(app);
                 #[cfg(windows)]
@@ -502,9 +528,24 @@ mod desktop {
                 clear_extra_source,
                 open_extra_website,
                 refresh_extra_source
-            ])
-            .run(tauri::generate_context!())
+            ]);
+        #[cfg(not(target_os = "macos"))]
+        builder.run(tauri::generate_context!())
             .expect("start Quota Deck Rust");
+        #[cfg(target_os = "macos")]
+        builder.build(tauri::generate_context!())
+            .expect("start Quota Deck")
+            .run(|app, event| match event {
+                tauri::RunEvent::Reopen { .. } => super::shell::show(app),
+                tauri::RunEvent::ExitRequested { .. } => {
+                    for label in ["main", "settings"] {
+                        if let Some(window) = app.get_webview_window(label) {
+                            let _ = super::shell::save(&window);
+                        }
+                    }
+                }
+                _ => {}
+            });
     }
 }
 

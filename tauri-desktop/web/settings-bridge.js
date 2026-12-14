@@ -177,7 +177,7 @@
       const clear=button('清除本机 GLM Key',async()=>{await invoke('clear_glm_key');changed()},'dialog-clear')
       save.disabled=clear.disabled=true
       const result=await invoke('glm_key_status')
-      status.textContent=result.environment?'GLM_API_KEY 环境变量优先':result.saved?'已保存在 Windows 凭据管理器':'尚未保存 Key'
+      status.textContent=result.environment?'GLM_API_KEY 环境变量优先':result.error?'无法读取本机凭据，请检查系统授权':result.saved?'已保存在 '+(result.vault||'系统凭据存储'):'尚未保存 Key'
       save.disabled=clear.disabled=key.disabled=!result.supported
       return
     }

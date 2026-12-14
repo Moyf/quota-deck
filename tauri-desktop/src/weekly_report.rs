@@ -141,7 +141,7 @@ pub async fn weekly_report_data(
     Ok(data)
 }
 
-#[cfg(any(test, all(feature = "desktop", windows)))]
+#[cfg(any(test, all(feature = "desktop", any(windows, target_os = "macos"))))]
 fn write_png(path: &std::path::Path, bytes: &[u8]) -> Result<(), &'static str> {
     use std::{
         fs::File,
@@ -220,8 +220,34 @@ pub async fn save_weekly_png(
             .await
             .map_err(|_| "无法保存 PNG")?
     }
-    #[cfg(not(windows))]
-    Err("目前仅支持在 Windows 保存 PNG")
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::Manager;
+        let dir = window
+            .app_handle()
+            .path()
+            .download_dir()
+            .map_err(|_| "找不到下载目录")?;
+        let bytes = bytes.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Only an explicit export from this report can create a new file.
+            // The renderer cannot supply a path or overwrite another export.
+            let path = dir.join(format!(
+                "Codex-上周用量-{}.png",
+                quota_deck_rust::providers::clock()
+            ));
+            write_png(&path, &bytes)?;
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(path)
+                .status();
+            Ok(true)
+        })
+        .await
+        .map_err(|_| "无法保存 PNG")?
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("此平台暂不支持保存 PNG")
 }
 
 #[cfg(test)]

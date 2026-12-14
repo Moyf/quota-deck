@@ -136,7 +136,19 @@ fn interacting() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn interacting() -> bool {
+    // WebKit may miss pointerup during a native move. Query only the current
+    // mouse button state; no event tap or global keyboard monitoring.
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    // SAFETY: combined session (0), left (0) and right (1) are valid enum values.
+    unsafe { CGEventSourceButtonState(0, 0) || CGEventSourceButtonState(0, 1) }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn interacting() -> bool {
     false
 }
