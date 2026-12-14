@@ -637,9 +637,9 @@ test('quota progress compares against used amount, and tiny daily bars get a lar
   const context={window:{}}
   vm.runInNewContext(read('dist/chart-view.js'),context)
   const {progressTooltip,dayHoverRect}=context.window.quotaCharts
-  assert.equal(progressTooltip(40,15),'时间过去 40%，落后 25%')
-  assert.match(progressTooltip(40,65),/领先 25%/)
-  assert.match(progressTooltip(40,40),/与时间进度持平/)
+  assert.equal(progressTooltip(19.9,10.1),'时间进度 20%（落后 10%）')
+  assert.equal(progressTooltip(40,65),'时间进度 40%（领先 25%）')
+  assert.equal(progressTooltip(40,40),'时间进度 40%（与时间进度持平）')
   assert.equal(progressTooltip(null,15),'')
   assert.equal(dayHoverRect(20,90,94).height,32)
   assert.equal(dayHoverRect(20,90,15).height,82)

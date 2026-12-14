@@ -12,8 +12,8 @@
 
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
 
-- Windows x64：运行 `.exe` 安装程序，然后在开始菜单打开 Quota Deck。安装程序未签名。
-- Windows x64 便携版：下载 `Quota-Deck-*-portable.zip`，解压后运行「Quota Deck」文件夹里的 exe，无需安装。
+- Windows x64：优先下载文件名含 `tauri` 的安装包（使用 WebView2）。请先从托盘退出旧 Electron 版。安装包未签名。
+- Windows x64 Electron 安装包与便携 ZIP 保留供回退；请勿与 Tauri 版同时运行。
 - macOS：Apple Silicon 选 `arm64`，Intel 选 `x64`。打开 `.dmg`，将 Quota Deck 拖入「应用程序」。应用仅使用临时签名（ad hoc），未使用开发者证书或公证；首次启动可能被 Gatekeeper 拦截，确认下载来源后可在「系统设置 → 隐私与安全性」选择「仍要打开」。
 
 开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml) 对应运行的 Artifacts 下载。
@@ -93,9 +93,9 @@ pnpm desktop:demo
 | `pnpm pack:desktop` | 构建 Windows 便携版，运行 `dist/desktop/Quota Deck.exe` |
 | `pnpm pack:installer` | 在原生 Windows 或 macOS 上构建当前架构的安装包，输出到 `dist/installers/` |
 
-## Windows Tauri 预览
+## Windows Tauri 版
 
-[Tauri 客户端](tauri-desktop/README.md)沿用现有 HTML 和 CSS，通过 WebView2 显示。采集、历史、蓝线、余额外推和消耗预测由 Rust 提供。默认离线等待连接，连接前请先从托盘退出正在采集的 Electron。预览不改变正式版下载。
+[Tauri 客户端](tauri-desktop/README.md)使用 WebView2 显示界面，由 Rust 采集额度并计算图表。启动即连接。默认使用独立数据目录，不会自动导入 Electron 历史或供应商密钥。已安装过 Tauri 测试版的用户升级时会沿用同一个数据目录。
 
 ## Star History
 
