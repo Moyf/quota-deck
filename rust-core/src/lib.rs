@@ -58,22 +58,66 @@ pub fn parse_codex(body: &Value) -> Result<Value, &'static str> {
         json!({"planType":plan,"windows":windows,"credits":number(&body["rate_limit_reset_credits"]["available_count"])}),
     )
 }
+fn glm_period(limit: &Value) -> Option<u64> {
+    let ty = limit["type"].as_str()?;
+    if !matches!(ty, "TOKENS_LIMIT" | "CREDIT_LIMIT") {
+        return None;
+    }
+    // 旧版单窗口 TOKENS_LIMIT 没有周期字段。
+    if limit["unit"].is_null() && ty == "TOKENS_LIMIT" {
+        return Some(5 * HOUR);
+    }
+    let count = &limit["number"];
+    match number(&limit["unit"])? {
+        3.0 if count.is_null() || number(count) == Some(5.0) => Some(5 * HOUR),
+        6.0 if count.is_null() || number(count) == Some(1.0) => Some(WEEK),
+        _ => None,
+    }
+}
+
+fn glm_usage(limit: &Value) -> Option<f64> {
+    number(&limit["percentage"])
+        .or_else(|| {
+            let current = number(&limit["currentValue"])?;
+            let total = number(&limit["usage"])?;
+            (current >= 0. && total > 0.).then(|| current / total * 100.)
+        })
+        .or_else(|| (limit["type"] == "TOKENS_LIMIT").then_some(0.))
+        .map(|used| used.clamp(0., 100.))
+}
+
 pub fn parse_glm(body: &Value) -> Result<Value, &'static str> {
     if body["success"].as_bool() != Some(true) {
         return Err("GLM 接口拒绝了查询");
     }
     let data = &body["data"];
     let limits = data["limits"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let token = limits.iter().find(|v| v["type"] == "TOKENS_LIMIT").map(|v| json!({
-        "usedPercent":usage(&v["percentage"]),"resetAt":epoch(&v["nextResetTime"]),"periodMs":5 * HOUR
-    }));
-    let other: Vec<_> = limits.iter().filter(|v| v.is_object() && v["type"] != "TOKENS_LIMIT").map(|v| {
+    let mut result = json!({"level":data["level"].as_str().unwrap_or(""),"tokenWindow":null});
+    let mut others = Vec::new();
+    for v in limits.iter().filter(|v| v.is_object()) {
+        if let Some(period) = glm_period(v) {
+            if let Some(used) = glm_usage(v) {
+                let slot = if period == WEEK { "weeklyWindow" } else { "tokenWindow" };
+                if result[slot].is_null() {
+                    result[slot] = json!({
+                        "usedPercent":used,"resetAt":epoch(&v["nextResetTime"]),"periodMs":period
+                    });
+                }
+                continue;
+            }
+        }
         let ty = v["type"].as_str().unwrap_or("");
-        let title = match ty {"TIME_LIMIT"=>"MCP 余额","MCP_LIMIT"=>"MCP 调用配额",""=>"其他配额",_=>ty};
-        json!({"type":ty,"label":title,"total":number(&v["usage"]).unwrap_or_default(),
-            "current":number(&v["currentValue"]).unwrap_or_default(),"remaining":number(&v["remaining"]).unwrap_or_default()})
-    }).collect();
-    Ok(json!({"level":data["level"].as_str().unwrap_or(""),"tokenWindow":token,"others":other}))
+        let title = match ty {
+            "TIME_LIMIT" => "MCP 余额",
+            "MCP_LIMIT" => "MCP 调用配额",
+            "" => "其他配额",
+            _ => ty,
+        };
+        others.push(json!({"type":ty,"label":title,"total":number(&v["usage"]).unwrap_or_default(),
+            "current":number(&v["currentValue"]).unwrap_or_default(),"remaining":number(&v["remaining"]).unwrap_or_default()}));
+    }
+    result["others"] = Value::Array(others);
+    Ok(result)
 }
 pub fn credit_details(body: &Value) -> Option<Vec<Value>> {
     Some(
@@ -201,6 +245,29 @@ mod tests {
         assert_eq!(v["tokenWindow"]["usedPercent"].as_f64(), Some(29.));
         assert_eq!(v["others"][0]["label"], "MCP 余额");
         assert!(parse_glm(&json!({"success":false})).is_err());
+    }
+    #[test]
+    fn glm_credit_windows_use_period_not_position() {
+        let data = parse_glm(&json!({"success":true,"data":{"limits":[
+            {"type":"CREDIT_LIMIT","unit":6,"number":1,"currentValue":42,"usage":200,"nextResetTime":1900000000},
+            {"type":"CREDIT_LIMIT","unit":"3","number":"5","percentage":0},
+            {"type":"MCP_LIMIT","usage":80,"remaining":80}
+        ]}})).unwrap();
+        assert_eq!(data["tokenWindow"], json!({"usedPercent":0.0,"periodMs":5*HOUR,"resetAt":null}));
+        assert_eq!(data["weeklyWindow"], json!({"usedPercent":21.0,"periodMs":WEEK,"resetAt":1900000000000u64}));
+        assert_eq!(data["others"].as_array().unwrap().len(), 1);
+        assert_eq!(data["others"][0]["type"], "MCP_LIMIT");
+    }
+    #[test]
+    fn glm_weekly_only_does_not_fabricate_a_session() {
+        let data = parse_glm(&json!({"success":true,"data":{"limits":[
+            {"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":"65"},
+            {"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":0,"currentValue":2},
+            {"type":"CREDIT_LIMIT","unit":3,"number":8,"percentage":90}
+        ]}})).unwrap();
+        assert!(data["tokenWindow"].is_null());
+        assert_eq!(data["weeklyWindow"]["usedPercent"], 65.0);
+        assert_eq!(data["others"].as_array().unwrap().len(), 2);
     }
     #[test]
     fn credits_keep_available_only() {
