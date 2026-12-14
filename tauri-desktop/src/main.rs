@@ -93,20 +93,22 @@ mod desktop {
         }
         Ok(())
     }
-    pub(crate) fn electron_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
+    pub(crate) fn profile_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
         match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
             Some(p) if Path::new(&p).is_absolute() => Ok(p.into()),
-            Some(_) => Err("旧版数据目录必须为绝对路径"),
+            Some(_) => Err("数据目录必须为绝对路径"),
             None => Ok(app
                 .path()
-                .data_dir()
-                .map_err(|_| "找不到旧版数据目录")?
-                .join("quota-deck-community")),
+                .app_local_data_dir()
+                .map_err(|_| "找不到 Tauri 数据目录")?
+                .join("profile")),
         }
     }
     #[tauri::command]
     fn read_electron_display(app: tauri::AppHandle) -> Result<Value, &'static str> {
-        let bytes = read_bounded(&electron_dir(&app)?.join("layout.json"), 64 * 1024)
+        let electron = app.path().data_dir()
+            .map_err(|_| "找不到旧版数据目录")?.join("quota-deck-community");
+        let bytes = read_bounded(&electron.join("layout.json"), 64 * 1024)
             .map_err(|_| "找不到可读的旧版显示设置")?;
         legacy_layout::for_display(&bytes).ok_or("旧版显示设置格式无效")
     }
@@ -115,7 +117,7 @@ mod desktop {
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
     ) -> Result<Vec<Value>, &'static str> {
-        let profile = electron_dir(&app)?;
+        let profile = profile_dir(&app)?;
         let sources = match profile.join("extra-providers.json").try_exists() {
             Ok(false) => Vec::new(), // No declarations on first launch.
             Ok(true) => service.list(&profile)?,
@@ -153,7 +155,7 @@ mod desktop {
     ) -> Result<(), &'static str> {
         // A settings test while disconnected may borrow the lease for the
         // duration of that single request, but cannot bypass a live collector.
-        let dir = electron_dir(&app)?;
+        let dir = profile_dir(&app)?;
         let _lease = match state.collector.active() {
             Some(active) => active,
             None => quota_app::collector::Collector::default()
@@ -171,7 +173,7 @@ mod desktop {
         service: tauri::State<'_, ExtraService>,
         id: String,
     ) -> Result<Value, &'static str> {
-        service.inspect(&electron_dir(&app)?, &id).await
+        service.inspect(&profile_dir(&app)?, &id).await
     }
     #[tauri::command]
     async fn authorize_extra_source(
@@ -183,7 +185,7 @@ mod desktop {
         key: String,
     ) -> Result<(), &'static str> {
         service
-            .authorize(&electron_dir(&app)?, &id, &revision, &binding, key)
+            .authorize(&profile_dir(&app)?, &id, &revision, &binding, key)
             .await?;
         invalidate_source(&app, &id);
         Ok(())
@@ -219,7 +221,7 @@ mod desktop {
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
         let result =
-            quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
+            quota_app::refresh::custom(&service, &profile_dir(&app)?, &id, &revision).await;
         match &result {
             Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
             Err(_) => lease.forget(&id),
@@ -257,7 +259,7 @@ mod desktop {
         id: String,
         revision: String,
     ) -> Result<(), &'static str> {
-        let url = service.website(&electron_dir(&app)?, &id, &revision)?;
+        let url = service.website(&profile_dir(&app)?, &id, &revision)?;
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::{
@@ -300,7 +302,7 @@ mod desktop {
         }
         let _guard = Busy(&state.busy);
         *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
-        let profile = electron_dir(&app)?;
+        let profile = profile_dir(&app)?;
         use quota_app::collector::Turn;
         let (lease, wait_until) =
             match state.collector.turn(&profile, automatic.unwrap_or(false))? {

@@ -1,5 +1,5 @@
 //! Native capabilities behind the upstream settings page and tray.
-use crate::{desktop::electron_dir, shell};
+use crate::{desktop::profile_dir, shell};
 use quota_deck_rust::extra_service::{AuthHeader, ExtraService, SlotDraft, SupplierDraft};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
@@ -122,7 +122,7 @@ pub fn add_source(
     service: tauri::State<'_, ExtraService>,
     draft: Value,
 ) -> Result<Value, &'static str> {
-    service.add_source(&electron_dir(&app)?, &parse_draft(&draft)?)
+    service.add_source(&profile_dir(&app)?, &parse_draft(&draft)?)
 }
 
 #[tauri::command]
@@ -132,7 +132,7 @@ pub fn source_draft(
     id: String,
     revision: String,
 ) -> Result<Value, &'static str> {
-    let draft = service.source_draft(&electron_dir(&app)?, &id, &revision)?;
+    let draft = service.source_draft(&profile_dir(&app)?, &id, &revision)?;
     Ok(editor_fields(&draft))
 }
 
@@ -144,7 +144,7 @@ pub fn edit_source(
     revision: String,
     draft: Value,
 ) -> Result<(), &'static str> {
-    service.edit_source(&electron_dir(&app)?, &id, &revision, &parse_draft(&draft)?)?;
+    service.edit_source(&profile_dir(&app)?, &id, &revision, &parse_draft(&draft)?)?;
     crate::desktop::invalidate_source(&app, &id);
     Ok(())
 }
@@ -156,7 +156,7 @@ pub fn delete_source(
     id: String,
     revision: String,
 ) -> Result<(), &'static str> {
-    service.delete_source(&electron_dir(&app)?, &id, &revision)?;
+    service.delete_source(&profile_dir(&app)?, &id, &revision)?;
     crate::desktop::invalidate_source(&app, &id);
     Ok(())
 }
@@ -200,7 +200,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
                     .and_then(|p| p.parent().map(|p| p.to_owned()))
                     .ok_or("程序目录不可用")?,
                 "config" => {
-                    let root = electron_dir(&app)?;
+                    let root = profile_dir(&app)?;
                     std::fs::create_dir_all(&root).map_err(|_| "无法创建数据目录")?;
                     let path = root.join("extra-providers.json");
                     match std::fs::File::create_new(&path) {
@@ -214,7 +214,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
                     }
                     path
                 }
-                _ => electron_dir(&app)?,
+                _ => profile_dir(&app)?,
             };
             use std::os::windows::ffi::OsStrExt;
             let path: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();

@@ -10,7 +10,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
+for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
@@ -42,7 +42,7 @@ for (const page of ['index','settings']) {
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
-  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -197,6 +197,7 @@ adapt("      card: section,\n      pointerId:", "      card: section, startY:eve
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
+settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
 settings=replace(settings,"mode.id === 'advanced' && mode.checked","['advanced','adaptive','daily'].includes(mode.id) && mode.checked")
 settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaMinutes', 'halfLifeDays'])",`

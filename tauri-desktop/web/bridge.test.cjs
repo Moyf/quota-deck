@@ -35,7 +35,60 @@ function mock(response,storage=new Map()) {
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
-test('normal startup has neither fabricated quotas nor network activity',async()=>{
+test('startup connects once even after the preview stored an offline default',async()=>{
+  const response=name=>name==='smoke_test'?false:name==='list_electron_sources'?[]:name==='refresh'?{providers:{}}:assert.fail(name)
+  const online=mock(response,new Map([['quota-deck-rust-display-v1',JSON.stringify({autoConnect:false,connectOnStartup:false})]]))
+  await online.events.get('DOMContentLoaded')()
+  await online.events.get('DOMContentLoaded')()
+  assert.equal((await online.bridge.state()).disconnected,false)
+  assert.equal(online.calls.filter(([name])=>name==='refresh').length,1)
+})
+
+test('chart settings stay in Settings and do not appear in the context menu',async()=>{
+  const {bridge,calls,settings,trays}=mock(name=>{
+    if(name==='widget_menu')return
+    if(name==='glm_key_status')return {supported:false}
+    assert.fail(name)
+  })
+  const model=await settings.read()
+  assert.ok(model.items.some(item=>item.id==='balanceChart'))
+  assert.ok(model.items.some(item=>item.id==='rateChart'))
+  assert.ok(!model.items.find(item=>item.id==='window').children.some(item=>item.id==='autoConnect'))
+  await bridge.contextMenu()
+  const ids=calls.find(([name])=>name==='widget_menu')[1].items.map(item=>item.id)
+  assert.ok(ids.includes('settings'))
+  assert.ok(!ids.includes('balanceChart'))
+  assert.ok(!ids.includes('rateChart'))
+  if(trays.length)assert.ok(!trays.at(-1).items.some(item=>['balanceChart','rateChart'].includes(item.id)))
+})
+
+test('GLM is hidden by default, old preview defaults are updated and explicit new choices survive',async()=>{
+  for(const saved of [{},{preferences:{visible:['glm','codex']}},{visibilityDefaultsV2:true,preferences:{visible:['codex']}}]){
+    const {bridge}=mock(()=>[],new Map([['quota-deck-rust-display-v1',JSON.stringify(saved)]]))
+    assert.deepEqual((await bridge.state()).preferences.visible,['codex'])
+  }
+  const {bridge}=mock(()=>[],new Map([['quota-deck-rust-display-v1',JSON.stringify({visibilityDefaultsV2:true,preferences:{visible:['glm','codex']}})]]))
+  assert.deepEqual((await bridge.state()).preferences.visible,['glm','codex'])
+})
+
+test('opacity slider steps by five while explicit percent values keep unit precision',async()=>{
+  const {bridge,settings}=mock(name=>name==='glm_key_status'?{supported:false}:assert.fail(name))
+  const model=await settings.read()
+  assert.equal(model.ranges.cardOpacity.sliderStep,5)
+  assert.equal(model.ranges.cardOpacity.step??1,1)
+  settings.adjust('cardOpacity',83)
+  assert.equal((await bridge.state()).preferences.cardOpacity,83)
+  assert.ok(read('dist/settings.js').includes('input === slider ? (spec.sliderStep ?? step) : step'))
+})
+
+test('failed startup-mode verification never falls through to a live refresh',async()=>{
+  const {bridge,events,calls}=mock(()=>{throw Error('unavailable')})
+  await events.get('DOMContentLoaded')()
+  assert.equal((await bridge.state()).disconnected,true)
+  assert.deepEqual(calls.map(([name])=>name),['smoke_test'])
+})
+
+test('before startup there are no fabricated quotas or premature requests',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
   const s=await bridge.state()
   assert.equal(s.demo,false)
@@ -45,9 +98,9 @@ test('normal startup has neither fabricated quotas nor network activity',async()
   assert.equal(calls.length,0)
   bridge.preferences({theme:'light',collapse:{codex:true},visible:[]})
   assert.equal((await bridge.state()).resolvedTheme,'light')
-  assert.deepEqual((await bridge.state()).preferences.visible,['glm','codex'])
+  assert.deepEqual((await bridge.state()).preferences.visible,['codex'])
 })
-test('live requires opt-in and stale charts clear after failed refresh',async()=>{
+test('manual connection works and stale charts clear after failed refresh',async()=>{
   let fails=false
   const n=Date.now(),w={id:'primary_window',resetAt:n+HOUR*3,periodMs:HOUR*5,usedPercent:40}
   const rows=[1,2].map(i=>({provider:'codex',timestampMs:n-i*60000,sampleIntervalMs:300000,data:{windows:[{...w,usedPercent:40-i}]}})).reverse()
@@ -73,6 +126,17 @@ test('live requires opt-in and stale charts clear after failed refresh',async()=
   await live.events.click()
   assert.equal((await bridge.state()).disconnected,true)
   assert.equal(timers.size,0)
+})
+
+test('switching between enabled chart heights never blanks or recomputes the current chart',async()=>{
+  const {bridge,live,calls}=mock(name=>name==='codex_charts'?[{id:'week'}]:name==='refresh'?{providers:{}}:[])
+  bridge.preferences({balanceChart:'low'})
+  await live.events.click()
+  const frames=[]
+  bridge.subscribe(s=>frames.push(s.charts.length))
+  for(const height of ['high','medium','low'])bridge.preferences({balanceChart:height})
+  assert.ok(frames.length && frames.every(Boolean))
+  assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
 })
 
 test('Windows tray refresh reuses widget refresh without connecting a disconnected session',async()=>{
@@ -130,11 +194,12 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
   const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
   const {bridge,calls,dialog,live,storage,timers,settings,events}=mock((name,args)=>{
     if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='clear_charts')return
     if(name==='list_electron_sources') return [{...meta,saved}]
     if(name==='inspect_extra_source') return {source:meta,addresses:['8.8.8.8'],header:'Authorization',binding:'binding'}
     if(name==='authorize_extra_source') { assert.equal(args.key,'synthetic-extra');assert.equal(args.binding,'binding');saved=true;return }
     if(name==='clear_extra_source') {saved=false;return}
-    if(name==='refresh') return {providers:{},history:[]}
     if(name==='codex_charts') return []
     if(name==='supplier_charts') return {example:[{id:'primary',smoothed:args.smoothMinutes}]}
     if(name==='refresh_extra_source') {
@@ -149,6 +214,7 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
     assert.fail(name)
   })
   await events.get('DOMContentLoaded')()
+  await live.events.click()
   await settings.read()
   settings.select('example:configure')
   await tick()
@@ -256,8 +322,10 @@ test('custom editor preserves enabled windows, drops consent and confirms deleti
   const primary={used:'data.used',limit:'data.limit',reset:'data.reset',hours:'5'}
   const weekly={...primary,used:'week.0.used',hours:'168'}
   let removed=false
-  const {settings,dialog,calls,events,messages}=mock(name=>{
+  const {settings,dialog,calls,events,messages,live}=mock(name=>{
     if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='clear_charts')return
     if(name==='list_electron_sources')return removed?[]:[{...source}]
     if(name==='inspect_extra_source')return {source,addresses:['192.0.2.1'],header:'X-API-Key',binding:'binding'}
     if(name==='source_draft')return {name:source.name,url:source.url,header:'api',primary,weekly,monthly:null}
@@ -266,6 +334,7 @@ test('custom editor preserves enabled windows, drops consent and confirms deleti
     assert.fail(name)
   })
   await events.get('DOMContentLoaded')()
+  await live.events.click()
   await settings.read()
   settings.select('new:configure')
   await tick()

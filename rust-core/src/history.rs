@@ -161,6 +161,46 @@ mod format {
         }))
     }
 
+    // A missing Codex scope key is expected on profiles that have only used GLM.
+    // Inspect the *entire* history (not the chart's tail) under the caller's
+    // append lock. Anything we cannot prove is basic unscoped GLM stays closed.
+    #[cfg(windows)]
+    pub fn only_unscoped_glm(file: &mut File) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_TAIL_BYTES {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::new((&mut *file).take(meta.len()));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64 + 1);
+            if limited.read_until(b'\n', &mut line)? == 0 {
+                return Ok(true);
+            }
+            if line.len() > MAX_LINE_BYTES || !line.ends_with(b"\n") {
+                return Ok(false);
+            }
+            let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(&line) else {
+                return Ok(false);
+            };
+            if row.len() != 4
+                || row.get("provider").and_then(Value::as_str) != Some("glm")
+                || !row.get("timestampMs").and_then(Value::as_u64).is_some_and(|t| t > 0)
+                || !row.get("sampleIntervalMs").and_then(Value::as_u64)
+                    .is_some_and(|i| (1..=3_600_000).contains(&i))
+                || !row.get("data").and_then(Value::as_object).is_some_and(|data| {
+                    data.get("level").is_some_and(Value::is_string)
+                        && data.get("tokenWindow").is_some_and(|w| w.is_object() || w.is_null())
+                        && data.get("others").is_some_and(Value::is_array)
+                })
+            {
+                return Ok(false);
+            }
+        }
+    }
+
     pub fn append_glm(
         file: &mut File,
         record: &Value,

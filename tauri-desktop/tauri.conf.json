@@ -5,8 +5,8 @@
   "identifier": "io.github.moyf.quota-deck-rust",
   "build": {
     "frontendDist": "dist",
-    "beforeBuildCommand": "node prepare.mjs",
-    "beforeDevCommand": "node prepare.mjs"
+    "beforeBuildCommand": "node tauri-desktop/prepare.mjs",
+    "beforeDevCommand": "node tauri-desktop/prepare.mjs"
   },
   "app": {
     "withGlobalTauri": true,

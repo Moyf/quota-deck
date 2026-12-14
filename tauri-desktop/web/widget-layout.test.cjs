@@ -6,7 +6,7 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 const path = require('node:path')
 
-function widget() {
+function widget(result=()=>undefined) {
   const calls = []
   const classes = new Set()
   const label = {
@@ -27,7 +27,7 @@ function widget() {
   }
   const window = {
     innerWidth: 390, innerHeight: 390, devicePixelRatio: 1.5,
-    __TAURI__: { core: { async invoke(name, args) { calls.push({ name, ...args }) } } }
+    __TAURI__: { core: { async invoke(name, args) { calls.push({ name, ...args }); return result(name,args,window) } } }
   }
   const document = {
     querySelector: selector => elements[selector],
@@ -100,4 +100,28 @@ test('only undocked content measurements can resize the native widget',()=>{
   delete body.dataset.dock
   render(state,1)
   assert.equal(calls.length,1)
+})
+
+test('changing chart height refits even a locked floating window and retries stale geometry', async()=>{
+  const {state,card,classes,calls,render}=widget((_,args,win)=>{
+    if (args.height>224 && win.innerHeight===390) {
+      win.innerHeight=430
+      return false
+    }
+    return true
+  })
+  render(state,0)
+  classes.add('locked')
+  state.preferences.balanceChart='high'
+  card.height+=84
+  render(state,1)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(calls.length,3)
+  assert.equal(calls[1].height,350)
+  assert.equal(calls[2].height,350)
+  assert.equal(calls[2].viewportHeight,645)
+  state.preferences.balanceChart='low'
+  card.height-=56
+  render(state,2)
+  assert.equal(calls.at(-1).height,266)
 })

@@ -1,6 +1,10 @@
 /* Both modes reserve the toolbar's real height, even while it fades out. */
 #cards {
   justify-content: flex-start;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--ink-rgb) / .25) transparent;
 }
 body.floating-footer #cards {
   flex: 0 1 auto;

@@ -88,6 +88,7 @@ fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) ->
 }
 
 mod hover;
+mod reveal;
 use hover::Hover;
 
 // WebView2 can miss pointerup during an OS move. Check the UI thread's
@@ -134,6 +135,7 @@ struct Dock {
     length: u64,
     folded: bool,
     hover: Hover,
+    reveal: reveal::Reveal,
     hold_until: Option<Instant>,
     shrink_at: Option<Instant>,
     watching: bool,
@@ -223,6 +225,7 @@ impl Dock {
     }
 
     fn fold(&mut self, w: &WebviewWindow, now: Instant) {
+        self.reveal.cancel();
         self.folded = true;
         self.shrink_at = Some(now + Duration::from_millis(170));
         self.hover = Hover::folded(
@@ -231,6 +234,20 @@ impl Dock {
         );
         self.notify(w);
     }
+    // Keep the native tab rectangle fixed until its WebView is transparent.
+    // Moving the actual HWND off-edge would flash it on a neighbouring display.
+    fn request_expand(&mut self, w: &WebviewWindow, hold_ms: u64) -> Result<()> {
+        if !self.folded || !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+            return self.expand(w, hold_ms);
+        }
+        if let Some(serial) = self.reveal.start(Instant::now(), hold_ms) {
+            self.shrink_at = None;
+            if w.emit("quota-dock-reveal", serial).is_err() {
+                return self.expand(w, hold_ms);
+            }
+        }
+        Ok(())
+    }
     fn expand(&mut self, w: &WebviewWindow, hold_ms: u64) -> Result<()> {
         let Some(g) = self.attached else {
             return Ok(());
@@ -238,6 +255,7 @@ impl Dock {
         if self.folded {
             place(w, g.full, false)?;
         }
+        self.reveal.cancel();
         self.folded = false;
         self.shrink_at = None;
         self.hover = Hover::default();
@@ -269,6 +287,9 @@ impl Dock {
             place(w, g.full, false)?;
             self.attached = Some(g);
             self.fold(w, Instant::now());
+        } else if self.reveal.deadline().is_some() {
+            // A length change must not restore a partially hidden tab.
+            self.attached = Some(g);
         } else {
             if self.folded {
                 place(w, g.tab, true)?;
@@ -280,6 +301,12 @@ impl Dock {
     }
 
     fn tick(&mut self, w: &WebviewWindow) -> Result<()> {
+        if let Some((deadline, hold_ms)) = self.reveal.deadline() {
+            if Instant::now() >= deadline {
+                self.expand(w, hold_ms)?;
+            }
+            return Ok(());
+        }
         if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) || interacting() {
             self.hover.pause();
             return Ok(());
@@ -328,7 +355,7 @@ impl Dock {
         let over = inside(bounds(w)?, pointer(w)?);
         if self.hover.due(self.folded, over, now) {
             if self.folded {
-                self.expand(w, 0)?;
+                self.request_expand(w, 0)?;
             } else {
                 self.fold(w, now);
             }
@@ -367,7 +394,12 @@ fn watch(w: WebviewWindow) {
 }
 
 pub(crate) fn expand(w: &WebviewWindow) {
-    let _ = w.state::<DockState>().0.lock().unwrap().expand(w, 1500);
+    let _ = w
+        .state::<DockState>()
+        .0
+        .lock()
+        .unwrap()
+        .request_expand(w, 1500);
 }
 pub(crate) fn detach(w: &WebviewWindow) -> Result<()> {
     w.state::<DockState>().0.lock().unwrap().detach(w)
@@ -378,18 +410,27 @@ pub(crate) fn dock_widget(
     window: WebviewWindow,
     action: String,
     enabled: bool,
-    length: u64,
+    length: Option<u64>,
+    reveal: Option<u32>,
 ) -> Result<()> {
-    if window.label() != "main" || !(80..=9_007_199_254_740_991).contains(&length) {
+    if window.label() != "main" {
         return Err("贴边参数无效");
     }
     let state = window.state::<DockState>();
     let mut d = state.0.lock().unwrap();
-    d.length = length;
+    if action == "revealed" {
+        if let Some(hold_ms) = reveal.and_then(|id| d.reveal.acknowledged(id)) {
+            d.expand(&window, hold_ms)?;
+        }
+        return Ok(());
+    }
+    d.length = length
+        .filter(|n| (80..=9_007_199_254_740_991).contains(n))
+        .ok_or("贴边参数无效")?;
     match action.as_str() {
         "configure" if enabled => d.configure(&window)?,
         "configure" | "detach" => d.detach(&window)?,
-        "expand" => d.expand(&window, 600)?,
+        "expand" => d.request_expand(&window, 600)?,
         "drag" if enabled => {
             // A click or cancelled native move may never change the position.
             // Keep the original attachment until the release is observed.

@@ -75,7 +75,6 @@ window.quotaControls = function (host) {
       choose('dailyUsageMode','每日消耗量',DAILY_USAGE_MODES),toggle('rateLogScale','对数坐标')
     ]),
     group('window','窗口',[
-      check('autoConnect','启动时自动连接',host.autoConnect,()=>host.setAutoConnect(!host.autoConnect)),
       check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
       check('locked','锁定窗口',s.locked,()=>{lock(!s.locked);shell('show')}),
       check('edgeAutoHide','贴边自动隐藏',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
@@ -93,7 +92,7 @@ window.quotaControls = function (host) {
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/Moyf/quota-deck',
     appearance:{...appearanceValues(p),edgeLength:s.edgeLength},
-    ranges:{...APPEARANCE_RANGES,edgeLength:{initial:96,min:80,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
+    ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:96,min:80,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
       hint:'左右贴边时调节高度，上下贴边时调节宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
     tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}
   return {model,select:key=>actions.get(key)?.()}
