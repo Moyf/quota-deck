@@ -14,14 +14,14 @@
 
 - Windows x64：运行 `Quota-Deck-*-windows-x64-setup.exe`（Tauri + WebView2）。安装包未签名。
 - macOS：Apple Silicon 选 `macos-arm64.dmg`，Intel 选 `macos-x64.dmg`。将 Quota Deck 拖入「应用程序」。两款均为 Tauri + WKWebView，只有临时签名、未公证。
-- 从 Electron 切换前先从托盘或菜单栏退出旧版。旧版的历史和设置文件不会被新版本删除，也不会自动导入。需要回退，可下载 v0.4.0。
+- 从 Electron 切换前先从托盘或菜单栏退出旧版。旧版的历史和设置文件不会被新版本删除，也不会自动导入。需要回退，可下载 [v0.4.0](https://github.com/Moyf/quota-deck/releases/tag/v0.4.0)。
 
 开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/quota-deck-tauri-reference.yml) 对应运行的 Artifacts 下载。
 
 ## 快速开始
 
 1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
-2. 如需同时显示 **GLM Coding Plan**，在「设置 → 供应商 → GLM Coding Plan → 配置 API」保存 Key。环境变量 `GLM_API_KEY` 优先；Linux 源码运行请使用环境变量。
+2. 如需同时显示 **GLM Coding Plan**，在「设置 → 供应商 → GLM Coding Plan → 配置 API」保存 Key。再从挂件右键菜单的「显示供应商」开启 GLM 卡片；如已设置环境变量 `GLM_API_KEY`，则优先使用其值。
 3. 点击右下角齿轮、右键小组件或按 `Shift+F10` 打开设置。在「通用」中调整主题、字号、卡片不透明度和刷新间隔。托盘右键菜单仍可用。
 
 ## 支持的功能
@@ -68,11 +68,11 @@
 
 ## 闪退排查
 
-如果窗口不见了，先看系统托盘里的 Quota Deck 是否还在。右键托盘图标 → **打开诊断日志目录**。Windows 默认位于 `%APPDATA%\quota-deck-community\diagnostics`，macOS 默认位于 `~/Library/Application Support/quota-deck-community/diagnostics`。安装版和绿色版使用同一默认位置；配置了 `QUOTA_DECK_USER_DATA_DIR` 时以配置为准。
-
-`runtime.jsonl` 记录启动、退出、窗口隐藏、刷新阶段、渲染／辅助进程异常和主进程未捕获错误；滚动保留当前文件和上一份 `runtime.previous.jsonl`，单份最多 256 KiB。日志仅保存在本机，不记录 API Key、账号、额度数据、请求内容、原始错误文本或个人文件路径，也不会自动上传。重启后出现 `previous-exit-unconfirmed` 表示上次没有留下退出记录，也可能是强制结束或系统关机，并不单独证明闪退。若整个进程被系统结束，或在日志初始化前就出错，还需对照 Windows 的「可靠性监视器」（`perfmon /rel`）或 macOS 的「控制台 → 崩溃报告」。
+窗口不见时，先检查 Windows 系统托盘或 macOS 菜单栏是否仍有 Quota Deck 图标。若应用已退出，请查 Windows「可靠性监视器」（`perfmon /rel`）或 macOS「控制台 → 崩溃报告」。v0.4.0 Electron 版的 `runtime.jsonl` 诊断日志不适用于 Tauri 版。
 
 ## 开发
+
+正式版的开发与打包见 [Tauri 构建说明](tauri-desktop/README.md#运行)。以下是维护旧 Electron 客户端的命令。
 
 [Rust 共享库](rust-core/README.md)可独立测试，包含采集、历史、实测速率和预测。旧 Electron 客户端的构建与运行无需安装 Rust。
 

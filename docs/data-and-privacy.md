@@ -2,7 +2,16 @@
 
 [返回 Quota Deck README](../README.md)
 
-## 认证与设置
+## Tauri 正式版
+
+- Codex 登录由本机 Rust 进程读取，用于对 `chatgpt.com` 发起只读额度请求；不会传给界面。应用不刷新或改写 Codex 登录，也不会兑换重置券。非公开额度接口有可能随上游改变。
+- 新版默认使用独立的数据目录。Windows 位于 `%LOCALAPPDATA%\io.github.moyf.quota-deck-rust\profile`；macOS 的应用数据由系统 Application Support 目录管理。打开应用目录可查看实际位置。旧 Electron 的历史文件和 Key 不会被自动导入、修改或删除。
+- Codex 历史按工作区和成员隔离。历史文件只保存匿名分组及额度采样，不保存账号、工作区原始 ID 或登录凭据。原本已有受支持的 Tauri 历史时，正常升级沿用同一配置和文件；请勿手动混合不相容的历史与密钥。
+- 自定义供应商的 Key 只向批准的 HTTPS 来源发送。更换目标或绑定失效后需重新核对地址和授权。
+
+以下为 v0.4.0 及以前 Electron 版本的详细记录。
+
+## 认证与设置（旧版）
 
 认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。菜单中隐藏 GLM 和 Codex 卡片只改变显示，不停止查询；其他额外来源可在配置文件中设置 `visible: false` 来隐藏并停止请求。
 
