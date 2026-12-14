@@ -2,6 +2,7 @@
 //! Ported from the four-mode Quota Deck prototype (see the repository license).
 mod adaptive;
 pub mod balance;
+mod pace;
 mod weekly;
 mod weighted;
 use quota_model::observation::{LiveQuota, Observations};
@@ -97,19 +98,25 @@ struct Sample<'a> {
     interval: i64,
     plan: Option<&'a str>,
     capped: bool,
+    credit_deadline: Option<i64>,
 }
 
-fn samples(input: &Observations) -> Vec<Sample<'_>> {
+fn samples(input: &Observations, use_credits: bool) -> Vec<Sample<'_>> {
     let mut out: Vec<_> = input
-        .iter()
+        .with_credits()
         .rev()
-        .filter(|p| {
+        .filter(|(p, _)| {
             p.valid_interval
                 && p.period <= WEEK as u64
                 && matches!(p.id.as_str(), "primary_window" | "secondary_window")
         })
         .take(MAX_SAMPLES)
-        .map(|p| Sample {
+        .map(|(p, dates)| Sample {
+            credit_deadline: if use_credits {
+                adaptive::next_credit(dates, p.time as i64, p.reset as i64)
+            } else {
+                None
+            },
             window: Window {
                 id: &p.id,
                 reset: p.reset as i64,
@@ -527,7 +534,7 @@ pub fn calculate_observed<T: TimeZone>(
     let rows = if mode == Mode::Off {
         vec![]
     } else {
-        samples(input)
+        samples(input, mode == Mode::Adaptive && options.credit_deadline)
     };
     let mut result = vec![];
     for value in &provider.windows {
@@ -714,6 +721,7 @@ mod tests {
             interval: BIN,
             plan: Some("plus"),
             capped,
+            credit_deadline: None,
         };
         let rows = [
             sample(WEEK, 80., WEEK, false),

@@ -17,8 +17,11 @@ pub(super) fn target(
     if !opts.credit_deadline || win.period != WEEK {
         return None;
     }
-    provider
-        .credit_expiries
+    next_credit(&provider.credit_expiries, now, win.reset).map(|v| v as u64)
+}
+
+pub(super) fn next_credit(dates: &[CreditExpiry], now: i64, reset: i64) -> Option<i64> {
+    dates
         .iter()
         .filter_map(|expiry| match expiry {
             CreditExpiry::EpochMs(t) => i64::try_from(*t).ok(),
@@ -26,9 +29,8 @@ pub(super) fn target(
                 .ok()
                 .map(|v| v.timestamp_millis()),
         })
-        .filter(|&t| now < t && t < win.reset)
+        .filter(|&t| now < t && t < reset)
         .min()
-        .map(|v| v as u64)
 }
 
 /// A single mixture coefficient for the WHOLE projection. The default weekly
@@ -138,7 +140,8 @@ pub(super) fn guide<T: TimeZone>(
         // Symmetric shoulders: start working now, with no preferential weight
         // for the last minute. Soften isolated historical spikes as time runs out.
         let x = (*t - now as f64) / span as f64;
-        let sustained = 1. - 0.55 * (2. * x - 1.).powi(4);
+        // An arch spanning the remaining time, with no cap on its absolute height.
+        let sustained = 1. - 0.65 * (2. * x - 1.).powi(2);
         // The entire remaining window can fall inside a learned idle period.
         // In that case keep a finite budget and still apply deadline pressure.
         let relative = if mean > f64::EPSILON { *v / mean } else { 1. };
@@ -188,6 +191,7 @@ mod tests {
                     interval: HOUR / 12,
                     plan: None,
                     capped: false,
+                    credit_deadline: None,
                 });
                 if hour >= 8 {
                     remaining -= 0.05;
@@ -230,6 +234,7 @@ mod tests {
                 interval: HOUR,
                 plan: None,
                 capped: false,
+                credit_deadline: None,
             })
             .collect();
         let opts = WeightedOptions {
@@ -296,6 +301,7 @@ mod tests {
                     interval: HOUR,
                     plan: None,
                     capped: false,
+                    credit_deadline: None,
                 });
                 x -= if matches!(d % 7, 2 | 3) { 0.04 } else { 0.4 };
             }
@@ -342,6 +348,7 @@ mod tests {
                     interval: HOUR,
                     plan: None,
                     capped: false,
+                    credit_deadline: None,
                 });
                 remaining -= match h / 24 {
                     0 if w == 7 => 0.,
@@ -401,6 +408,7 @@ mod tests {
                     interval: HOUR,
                     plan: None,
                     capped: false,
+                    credit_deadline: None,
                 });
                 left -= if t < now - 3 * DAY {
                     0.3

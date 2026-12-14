@@ -1,6 +1,6 @@
 //! Local-time, recency-weighted guidance adapted from Hanekit's Quota Deck PRs 14 and 18.
 //! Split elapsed time before converting each midpoint to the local clock.
-use super::{DAY, HOUR, Sample, Window, local_hour};
+use super::{DAY, HOUR, Sample, Window, local_hour, pace};
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
@@ -107,23 +107,44 @@ pub(super) fn collect<T: TimeZone>(
     }
     let mut all = Slots::new();
     let mut groups = [Slots::new(), Slots::new()];
-    let (mut recent, mut elapsed) = (0., 0);
+    let mut pace = pace::Pace::default();
     let gap = opts.gap_factor.clamp(1., 5.);
+    let rushes = if adaptive {
+        pace::rushes(matching(), win, opts, gap)
+    } else {
+        Vec::new()
+    };
+    let mut rushes = rushes.into_iter().peekable();
     let mut iter = matching();
     let mut prev = iter.next()?;
     for current in iter {
         let prior = prev;
         prev = current;
         let dt = current.t - prior.t;
-        if current.t <= start
-            || dt <= 0
+        if current.t <= start {
+            continue;
+        }
+        let mut habit_weight = 1.;
+        if adaptive {
+            let valid = pace::valid_pair(*prior, *current, gap);
+            pace.observe(*prior, *current, now, win, valid);
+            while rushes.peek().is_some_and(|r| r.end <= prior.t) {
+                rushes.next();
+            }
+            if !valid {
+                continue;
+            }
+            if let Some(rush) = rushes.peek().filter(|r| r.start <= prior.t) {
+                habit_weight = rush.scale;
+            }
+        } else if dt <= 0
             || dt as f64 > current.interval as f64 * gap
-            || (adaptive && (prior.capped || current.capped || prior.remaining <= 0.))
             || current.remaining > prior.remaining
             || current.window.reset.abs_diff(prior.window.reset) > 1000
         {
             continue;
         }
+        let delta = (prior.remaining - current.remaining) / dt as f64 * habit_weight;
         let mut t = prior.t.max(start);
         while t < current.t {
             let end = ((t.div_euclid(SLOT) + 1) * SLOT).min(current.t);
@@ -131,7 +152,6 @@ pub(super) fn collect<T: TimeZone>(
             let mid = t as f64 + (end - t) as f64 / 2.;
             let local = local_hour(tz, mid / HOUR as f64).rem_euclid(24.);
             let i = (local * 12.) as usize % COUNT;
-            let delta = (prior.remaining - current.remaining) / dt as f64;
             let day = if adaptive {
                 super::ord(super::date(tz, mid)?)
             } else {
@@ -164,9 +184,6 @@ pub(super) fn collect<T: TimeZone>(
                         days.add(i, delta * w, w / HOUR as f64, ms, day);
                     }
                 }
-                let ms = (end - t.max(now - HOUR)).max(0);
-                recent += delta * ms as f64;
-                elapsed += ms;
             }
             t = end;
         }
@@ -176,7 +193,7 @@ pub(super) fn collect<T: TimeZone>(
         groups,
         calendar,
         recent_days,
-        recent_rate: (elapsed >= HOUR / 2).then(|| recent * HOUR as f64 / elapsed as f64),
+        recent_rate: pace.rate(*prev, now, gap),
     })
 }
 
@@ -238,6 +255,7 @@ mod tests {
             interval: SLOT,
             plan: None,
             capped: false,
+            credit_deadline: None,
         };
         let profile = |rows: &[Sample<'_>]| fit(&Utc, rows, win, DAY + HOUR, Default::default());
         let first = sample(0, 99.);
@@ -270,6 +288,7 @@ mod tests {
             interval: HOUR,
             plan: None,
             capped: false,
+            credit_deadline: None,
         };
         let rows = [
             sample(0, 100.),
