@@ -87,6 +87,20 @@ fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) ->
     }
 }
 
+// A resize changes the expanded rectangle, not the attachment. In particular
+// a right/bottom tab must follow the new edge rather than the old origin.
+fn resized(g: Geometry, live: Rect, work: Rect, length: u64, dpi: f64) -> Option<Geometry> {
+    let dims = |r: Rect| (r.width, r.height);
+    if dims(live) == dims(g.full)
+        || dims(live) == dims(g.tab)
+        || live.width < (290. * dpi).floor() as u32
+        || live.height < (140. * dpi).floor() as u32
+    {
+        return None;
+    }
+    Some(geometry(live, work, g.side, length, dpi))
+}
+
 mod hover;
 mod reveal;
 use hover::Hover;
@@ -213,6 +227,36 @@ fn screen(w: &WebviewWindow, point: Option<Point>) -> Result<(Rect, f64)> {
 }
 
 impl Dock {
+    // Called only after the native move/resize loop and both animations settle.
+    // Use the tab's monitor even if a resize grip crosses a monitor boundary.
+    fn remember_resize(&mut self, w: &WebviewWindow, live: Rect) -> Result<()> {
+        let Some(g) = self.attached else {
+            return Ok(());
+        };
+        if self.folded
+            || self.dragging.is_some()
+            || self.collapse.serial().is_some()
+            || self.reveal.serial().is_some()
+            || (g.full.width == live.width && g.full.height == live.height)
+            || w.is_maximized().unwrap_or(true)
+            || w.is_fullscreen().unwrap_or(true)
+        {
+            return Ok(());
+        }
+        let center = (
+            g.tab.x + (g.tab.width / 2) as i32,
+            g.tab.y + (g.tab.height / 2) as i32,
+        );
+        let (work, dpi) = screen(w, Some(center)).or_else(|_| screen(w, None))?;
+        if let Some(next) = resized(g, live, work, self.length, dpi) {
+            if next.full != live {
+                place(w, next.full, false)?;
+            }
+            self.attached = Some(next);
+        }
+        Ok(())
+    }
+
     fn notify(&self, w: &WebviewWindow) {
         let _ = w.emit(
             "quota-dock",
@@ -290,6 +334,14 @@ impl Dock {
         let Some(side) = self.attached.map(|g| g.side).or(self.saved.take()) else {
             return Ok(());
         };
+        if self.attached.is_some()
+            && !self.folded
+            && !interacting()
+            && w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(true)
+        {
+            self.remember_resize(w, bounds(w)?)?;
+        }
         let (area, dpi) = screen(w, None)?;
         let full = match self.attached {
             Some(g) => g.full,
@@ -353,6 +405,8 @@ impl Dock {
             }
             return Ok(());
         }
+        let live = bounds(w)?;
+        self.remember_resize(w, live)?;
         if !self.folded
             && (self.hold_until.is_some_and(|t| now < t)
                 || w.get_webview_window("settings").is_some_and(|settings| {
@@ -364,7 +418,7 @@ impl Dock {
             return Ok(());
         }
         // Windows can adjust the actual window after DPI or display changes.
-        let over = inside(bounds(w)?, pointer(w)?);
+        let over = inside(live, pointer(w)?);
         if self.hover.due(self.folded, over, now) {
             if self.folded {
                 self.request_expand(w, 0)?;
@@ -481,6 +535,57 @@ mod tests {
         width: 500,
         height: 520,
     };
+    #[test]
+    fn manual_resize_survives_fold_reveal_and_length_change_on_each_edge() {
+        for side in SIDES {
+            let old = geometry(FULL, AREA, side, 96, 1.5);
+            let live = Rect {
+                width: 710,
+                height: 570,
+                ..old.full
+            };
+            let new = resized(old, live, AREA, 96, 1.5).unwrap();
+            assert_eq!((new.full.width, new.full.height), (710, 570));
+            assert_eq!(new.side, side);
+            let configured = geometry(new.full, AREA, side, 160, 1.5);
+            assert_eq!(configured.full, new.full);
+            assert_eq!(configured.logical_length, 160.);
+            for rect in [new.full, new.tab] {
+                match side {
+                    "left" => assert_eq!(rect.x, -1600),
+                    "right" => assert_eq!(rect.x + rect.width as i32, 0),
+                    "top" => assert_eq!(rect.y, -120),
+                    _ => assert_eq!(rect.y + rect.height as i32, 900),
+                }
+            }
+            assert!(resized(new, new.tab, AREA, 96, 1.5).is_none());
+            assert!(resized(
+                new,
+                Rect {
+                    width: 44,
+                    ..new.full
+                },
+                AREA,
+                96,
+                1.5
+            )
+            .is_none());
+            assert!(resized(new, Rect { x: 42, ..new.full }, AREA, 96, 1.5).is_none());
+            let smaller = resized(
+                new,
+                Rect {
+                    width: 460,
+                    ..new.full
+                },
+                AREA,
+                96,
+                1.5,
+            )
+            .unwrap();
+            assert_eq!((smaller.full.width, smaller.full.height), (460, 570));
+        }
+    }
+
     #[test]
     fn snap_on_release_uses_dip_and_nearest_edge_at_corners() {
         let corner = Rect {
