@@ -49,7 +49,7 @@ npx --yes @tauri-apps/cli@2.13.0 build
 
 ## 对照范围
 
-| 功能 | Rust 预览状态 |
+| 功能 | Tauri 实现与验收范围 |
 |---|---|
 | Codex / GLM 额度、MCP、到期明细 | 已移植；真实服务尚需人工验收 |
 | 自动刷新、置顶、拖动缩放、主题、显示顺序、折叠及设置记忆 | 已实现；需要 Windows 真机验证行为一致 |
@@ -60,18 +60,16 @@ npx --yes @tauri-apps/cli@2.13.0 build
 
 ## 上游同步与验收
 
-- 上游基线为 Moyf/quota-deck 的 ec84f2b。prepare.mjs 从 desktop 读取挂件和设置页，仅生成 dist 内适配代码。上游调整预测提示或控件结构后必须复核替换点。web/controls.js 同时服务设置、挂件和托盘。web/chart-view.js 处理视角裁剪、纵轴和显示标记。settings-bridge.js 只在设置窗处理输入，src/settings.rs 管理独立窗口、目标白名单和原生菜单。
+- `prepare.mjs` 从本仓库的 `desktop/` 读取挂件和设置页，只在 `dist/` 内生成适配代码。调整预测提示或控件结构后需复核替换点。`web/controls.js` 为设置、挂件和托盘提供菜单项，`web/chart-view.js` 处理视角裁剪、纵轴和显示标记。`web/settings-bridge.js` 在设置窗处理输入，`src/settings.rs` 管理独立窗口、目标白名单和原生菜单。
 - 隔离浏览器和合成接口覆盖双页联动、双卡、切换自适应、到期券提示、计算参数及新增来源。原生安装包由 Windows 及两种 macOS CI 启动检查；混合缩放、托盘操作和真实账号不属于这项检查。
 - 与 Electron 的差异包括 Windows 凭据管理、四档金线、独立显示配置和 Windows 专用外壳。不会自动兑换重置券。
 
-## 在 Electron 和 Tauri 版之间切换
+## 数据与授权
 
-- Tauri 独立保存显示设置和窗口布局。
+- Tauri 独立保存显示设置和窗口布局。首次运行与后续升级的区别见[数据目录与升级](../docs/data-and-privacy.md#数据目录与升级)。
 - 「自定义供应商」使用 Tauri 数据目录内的 JSON，不自动加载 Electron 的配置。选「核对地址」查看 HTTPS 地址、认证请求头名称和 DNS 结果；它不请求额度接口。确认目的地后手动重输一次 Key，点「保存并授权」，Key 及网络绑定交给 Windows 凭据管理器或 macOS 钥匙串。连接后按已有刷新间隔自动查询授权来源；无需每次重新输入。请求目标、认证方式或 DNS 地址集合变更会阻止向新目的地发送 Key。已显式确认的 RFC 1918 私网地址可用，但禁止回环、链路本地等，不用代理或重定向。忘记 Key 会停止刷新并清空该卡片的本次历史。余额图与速率图仍只存内存。
-- 原 Electron 手输 Key 由 safeStorage 使用系统加密保存；GLM 可使用既有环境变量或用户自管的 `.env`，其他来源可使用指定进程环境变量。Rust 保留 GLM 环境变量支持，自定义供应商迁移可重输 Key；不读取、改写或承诺保护用户自己的 `.env`，不尝试解密 Electron 密钥。Rust 版使用 Windows 凭据管理器或 macOS 钥匙串，不在 JSON 中保存 Key。
+- GLM 优先使用进程环境变量 `GLM_API_KEY`。Tauri 不读取或改写用户的 `.env`，也不解密 Electron 保存的 Key。应用内填写的 Key 由 Windows 凭据管理器或 macOS 钥匙串保存。
 - macOS 使用独立的 Tauri 数据目录；历史分组密钥保存在 macOS 钥匙串，旧 Electron 历史不会自动迁移。若现有数据与密钥不匹配，不会生成新密钥覆盖或重新归类旧采样。
-- Windows Tauri 版沿用 Codex 登录，默认在本机应用数据下的 Tauri 应用专用 `profile` 目录保存历史。可通过 `QUOTA_DECK_USER_DATA_DIR` 明确指定绝对路径。仅当你主动迁移已有历史或指定旧目录时，Tauri 才会读取原来的历史。保留原版 `historyScope`、采样间隔及记录字段；只加载当前成员/工作区的记录，不迁移未分组历史、不重写旧行。旧 Rust 预览的独立历史文件保持原状，不混入原版历史。
-- 只使用 Quota Deck 自己的 `history-scope.enc` 和原版 Windows DPAPI 封装来重建分组标记，不导出密钥、不读取 Electron 的供应商凭据。旧历史有内容但分组密钥丢失/不可读时，继续显示实时额度但停止历史读写。完成升级请退出旧 Electron 进程，避免同时采样。不同系统的安全存储不可互换，macOS 不接管 Windows 历史。
+- Windows Tauri 版沿用本机 Codex 登录。可用 `QUOTA_DECK_USER_DATA_DIR` 指定数据目录，路径必须为绝对路径。此选项直接选择读写位置，不会复制或合并目录。应用只加载当前成员和工作区的兼容记录，保留原有 `historyScope`、采样间隔及记录字段，不重写旧行。
+- Windows 使用 Quota Deck 自己的 `history-scope.enc` 和 DPAPI 保护的本机密钥生成分组标记。已有历史但分组密钥丢失或不可读时，仍显示实时额度，暂停历史读写。
 - 共享核心的兼容性验证使用 Electron 45.3.2 生成合成历史，Rust 读旧行并追加且验证旧文件前缀不变；反向验证 Electron 能读 Rust 首次启动生成的分组和记录。测试中的 Electron 不随发行包分发。
-
-切换版本前请保留旧数据。自定义供应商的测试使用合成数据。
