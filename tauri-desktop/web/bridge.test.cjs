@@ -128,6 +128,30 @@ test('manual connection works and stale charts clear after failed refresh',async
   assert.equal(timers.size,0)
 })
 
+test('forecast and range changes keep the last completed charts until the latest result arrives', async()=>{
+  const results=[]
+  const {bridge,live}=mock(name=>{
+    if(name==='codex_charts')return results.length===0
+      ? (results.push(null),[{id:'original'}])
+      : new Promise(resolve=>results.push(resolve))
+    if(name==='refresh')return {providers:{}}
+    return []
+  })
+  bridge.preferences({rateChart:'medium',balanceChart:'low'})
+  await live.events.click()
+  const frames=[]
+  bridge.subscribe(s=>frames.push(s.charts.map(chart=>chart.id).join()))
+  bridge.preferences({showRecommended:false})
+  bridge.preferences({showLastWeek:true})
+  assert.equal((await bridge.state()).charts[0].id,'original')
+  results[2]([{id:'latest'}])
+  await tick()
+  results[1]([{id:'obsolete'}])
+  await tick()
+  assert.equal((await bridge.state()).charts[0].id,'latest')
+  assert.ok(frames.length && frames.every(id=>['original','latest'].includes(id)))
+})
+
 test('switching between enabled chart heights never blanks or recomputes the current chart',async()=>{
   const {bridge,live,calls}=mock(name=>name==='codex_charts'?[{id:'week'}]:name==='refresh'?{providers:{}}:[])
   bridge.preferences({balanceChart:'low'})

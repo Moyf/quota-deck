@@ -167,7 +167,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
     match action.as_str() {
         "reset" => {
             crate::dock::detach(&main)?;
-            let _ = main.set_size(tauri::LogicalSize::new(390., 390.));
+            let _ = main.set_size(tauri::LogicalSize::new(440., 390.));
             let _ = main.center();
             #[cfg(windows)]
             shell::show(&app);

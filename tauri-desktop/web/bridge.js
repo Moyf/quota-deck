@@ -194,14 +194,15 @@
 
   // Only compute from the current native snapshot. Ignore late results after
   // a preference change, a refresh, or a disconnect.
-  async function replot() {
+  async function replot(keepOnError=false) {
     const version = ++chartVersion
     const p = state.preferences
     const previous = p.showLastWeek
-    if (!hasSnapshot || state.disconnected || (!previous && p.balanceChart==='off' && p.rateChart==='off')) {
+    if (state.disconnected || (!previous && p.balanceChart==='off' && p.rateChart==='off')) {
       state.charts = []
       return
     }
+    if (!hasSnapshot) return
     try {
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
@@ -210,7 +211,7 @@
       if (version === chartVersion && !state.disconnected) state.charts = plots
     } catch {
       if (version === chartVersion) {
-        state.charts = []
+        if (!keepOnError) state.charts = []
         state.historyNotice = '图表计算失败'
       }
     }
@@ -230,8 +231,8 @@
   function updatePlots(sizing=false) {
     const generation = ++plotUpdate
     state.chartSizingPending = sizing
-    if (!sizing) state.charts = []
-    void Promise.all([replot(), replotSuppliers()]).then(() => {
+    // Keep the last complete drawing until its replacement has arrived.
+    void Promise.all([replot(true), replotSuppliers()]).then(() => {
       if (generation === plotUpdate) state.chartSizingPending = false
       emit()
     })
