@@ -198,6 +198,7 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
     window.quotaCharts.settle(neighbor, rect.top)
     card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
+adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric","label = provider.error ? '旧数据' : weekly ? '周' : metric")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')

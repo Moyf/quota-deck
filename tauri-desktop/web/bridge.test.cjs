@@ -26,7 +26,7 @@ function mock(response,storage=new Map()) {
     }
   }
   const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return;calls.push([name,args]);return response(name,args)}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},listen:async(name,cb)=>{native.set(name,cb)}})}}}
+    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
@@ -603,6 +603,23 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal((await bridge.state()).disconnected,true)
 })
 
+test('native resize leaves edge attachment in place',async()=>{
+  const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeAutoHide:true})]])
+  const {bridge,calls}=mock(()=>[],storage)
+  bridge.resizeStart('e')
+  await tick()
+  assert.deepEqual(calls,[['native_resize','East']])
+})
+
+test('the footer does not expose the connection button and the mini uses card opacity',()=>{
+  const {live}=mock(()=>[])
+  assert.equal(live.hidden,true)
+  const css=read('dist/widget-layout.css')
+  assert.match(css,/#edge-tab \{ background: rgb\(var\(--panel-rgb\) \/ var\(--card-alpha\)\)/)
+  assert.match(css,/#edge-tab:hover:not\(:focus-visible\) \{ border-color: var\(--card-border-hover\)/)
+  assert.match(css,/#footer \.footer-button\[hidden\] \{ display: none/)
+})
+
 test('the mini tab prefers Codex weekly data and preserves time and warning level in remaining mode',()=>{
   const format=require('../../desktop/quota-format.js')
   const now=Date.UTC(2026,11,13,12)
@@ -621,13 +638,14 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   const update=vm.runInNewContext(fn('displayPercent')+'\n'+fn('updateEdgeTab')+'\nupdateEdgeTab',context)
   update(now)
   assert.equal(value.textContent,'92%')
+  assert.equal(label.textContent,'周')
   const ticks=marks.map(m=>m.style.left)
   assert.ok(ticks.length>=7)
   assert.equal(ticks.at(-1),'50%')
   prefs.showRemaining=true
   update(now)
   assert.equal(value.textContent,'8%')
-  assert.equal(label.textContent,'周余量')
+  assert.equal(label.textContent,'周')
   assert.equal(edgeTab.dataset.level,'red')
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)

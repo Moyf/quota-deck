@@ -143,6 +143,7 @@
   }
   const live = button('连接', '连接 Codex、GLM 与已授权供应商', toggleLive)
   live.disabled = !invoke
+  live.hidden = true
   footer.prepend(live)
   const note=document.createElement('div')
   note.className='rust-history-note'
@@ -528,10 +529,7 @@
     expandDock(){void dock('expand')},
     moveStart(){pendingMove=true},
     resizeStart(edge){
-      if (Object.hasOwn(directions,edge)) doWindow(async w=>{
-        if(state.edgeAutoHide)await dock('detach')
-        await w.startResizeDragging(directions[edge])
-      })
+      if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))
     },
     gestureStep(){
       if(!pendingMove)return

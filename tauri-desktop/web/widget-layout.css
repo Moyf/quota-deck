@@ -34,3 +34,8 @@ body:not(.floating-footer) #footer { order: 1 }
   background: #66aeff;
   box-shadow: 0 0 0 3px #66aeff30;
 }
+
+/* Mini keeps the same material as the main cards, with no status outline on mouse hover. */
+#edge-tab { background: rgb(var(--panel-rgb) / var(--card-alpha)); }
+#edge-tab:hover:not(:focus-visible) { border-color: var(--card-border-hover); }
+#footer .footer-button[hidden] { display: none; }
