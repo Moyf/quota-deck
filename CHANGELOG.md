@@ -4,7 +4,7 @@
 
 ## [0.5.0] - 2026-12-14
 
-- Windows x64 主安装包切换到 Tauri + WebView2；macOS 继续使用 Electron。
+- Windows x64、macOS Apple Silicon 和 Intel 正式版统一切换到 Tauri，分别使用系统 WebView2 和 WKWebView。Windows 安装包未签名；macOS 为临时签名、未公证。
 - 启动后自动连接，GLM 示例默认隐藏；可在设置中配置其他供应商。
 - 调整图表高度时窗口自动适配，切换图表不再先清空旧曲线；进度条提示跟随鼠标，显示时间进度和用量差。
 - 改善贴边动画、迷你条透明度和窗口边缘的缩放提示；贴边展开时调整的宽度会保留。
