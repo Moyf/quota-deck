@@ -620,6 +620,21 @@ test('the footer does not expose the connection button and the mini uses card op
   assert.match(css,/#footer \.footer-button\[hidden\] \{ display: none/)
 })
 
+test('quota progress compares against used amount, and tiny daily bars get a larger hover target',()=>{
+  const context={window:{}}
+  vm.runInNewContext(read('dist/chart-view.js'),context)
+  const {progressTooltip,dayHoverRect}=context.window.quotaCharts
+  assert.equal(progressTooltip(40,15),'时间进度比例 40% · 实际已用 15% · 落后 25 个百分点')
+  assert.match(progressTooltip(40,65),/领先 25 个百分点/)
+  assert.match(progressTooltip(40,40),/与时间进度持平/)
+  assert.equal(progressTooltip(null,15),'')
+  assert.equal(dayHoverRect(20,90,94).height,32)
+  assert.equal(dayHoverRect(20,90,15).height,82)
+  assert.equal(dayHoverRect(20,90,94).width,70)
+  assert.match(read('dist/renderer.js'),/progressTooltip\(percent, node\.dataset\.used/)
+  assert.match(read('dist/widget-layout.css'),/\.chart-daily-hit \{ fill: transparent; pointer-events: all/)
+})
+
 test('the mini tab prefers Codex weekly data and preserves time and warning level in remaining mode',()=>{
   const format=require('../../desktop/quota-format.js')
   const now=Date.UTC(2026,11,13,12)

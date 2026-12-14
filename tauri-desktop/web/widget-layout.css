@@ -39,3 +39,8 @@ body:not(.floating-footer) #footer { order: 1 }
 #edge-tab { background: rgb(var(--panel-rgb) / var(--card-alpha)); }
 #edge-tab:hover:not(:focus-visible) { border-color: var(--card-border-hover); }
 #footer .footer-button[hidden] { display: none; }
+
+/* Hit targets are a little larger than the rendered bars without changing layout. */
+.chart-daily-hit { fill: transparent; pointer-events: all; }
+.bar-row[data-tooltip] { cursor: help; }
+.bar-row[data-tooltip]::before { content: ''; position: absolute; inset: -3px 0; }

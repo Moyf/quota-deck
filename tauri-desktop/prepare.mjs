@@ -199,6 +199,29 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
     card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
 adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric","label = provider.error ? '旧数据' : weekly ? '周' : metric")
+adapt("  node.dataset.level = format.levelForUsed(win.usedPercent)", `  node.dataset.level = format.levelForUsed(win.usedPercent)
+  node.dataset.used = Number.isFinite(win.usedPercent) ? String(win.usedPercent) : ''`)
+adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (percent === null) return
+  const row = node.querySelector('.bar-row')
+  const caption = window.quotaCharts.progressTooltip(percent, node.dataset.used ? Number(node.dataset.used) : NaN)
+  if (row && caption && row.dataset.tooltip !== caption) {
+    row.dataset.tooltip = caption
+    row.tabIndex = 0
+    row.setAttribute('aria-label', '额度与时间进度')
+    if (tooltipTarget === row) {
+      tooltip.textContent = caption
+      positionTooltip(row)
+    }
+  }
+  const width = percent + '%'`)
+adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.setAttribute('aria-hidden','true')
+      svg.append(bar)
+      const hit = svgEl('rect','chart-daily-hit',{
+        ...window.quotaCharts.dayHoverRect(px(day.start),px(right),top),
+        role:'img','aria-label':label
+      })
+      hit.dataset.tooltip = label
+      svg.append(hit)`)
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
