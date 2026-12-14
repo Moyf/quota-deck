@@ -65,6 +65,12 @@
 
 详见[数据与隐私说明](docs/data-and-privacy.md)。
 
+## 闪退排查
+
+如果窗口不见了，先看系统托盘里的 Quota Deck 是否还在。右键托盘图标 → **打开诊断日志目录**。Windows 默认位于 `%APPDATA%\quota-deck-community\diagnostics`，macOS 默认位于 `~/Library/Application Support/quota-deck-community/diagnostics`。安装版和绿色版使用同一默认位置；配置了 `QUOTA_DECK_USER_DATA_DIR` 时以配置为准。
+
+`runtime.jsonl` 记录启动、退出、窗口隐藏、刷新阶段、渲染／辅助进程异常和主进程未捕获错误；滚动保留当前文件和上一份 `runtime.previous.jsonl`，单份最多 256 KiB。日志仅保存在本机，不记录 API Key、账号、额度数据、请求内容、原始错误文本或个人文件路径，也不会自动上传。重启后出现 `previous-exit-unconfirmed` 表示上次没有留下退出记录，也可能是强制结束或系统关机，并不单独证明闪退。若整个进程被系统结束，或在日志初始化前就出错，还需对照 Windows 的「可靠性监视器」（`perfmon /rel`）或 macOS 的「控制台 → 崩溃报告」。
+
 ## 开发
 
 需要 Node.js 22.12+ 和 pnpm。在仓库目录运行：
