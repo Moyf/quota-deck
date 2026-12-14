@@ -492,7 +492,7 @@ mod desktop {
                 if !smoke_test() {
                     let profile = profile_dir(app.handle())?;
                     let Some(lease) = crate::mac_profile::acquire(&profile)? else {
-                        app.exit(0);
+                        app.handle().exit(0);
                         return Ok(());
                     };
                     app.manage(lease);
