@@ -197,12 +197,13 @@ function glmPeriod(limit) {
 }
 
 function glmUsage(limit) {
+  if (limit.type === 'TOKENS_LIMIT') return clampPercent(limit.percentage)
   const percent = glmNumber(limit.percentage)
   if (percent !== null) return clampPercent(percent)
   const current = glmNumber(limit.currentValue)
   const total = glmNumber(limit.usage)
   if (current !== null && current >= 0 && total > 0) return clampPercent(current / total * 100)
-  return limit.type === 'TOKENS_LIMIT' ? 0 : null
+  return null
 }
 
 function parseGlmPayload(payload) {

@@ -2463,18 +2463,29 @@ async function runSmoke() {
       windows.map(w => w.querySelector('.window-percent').textContent).join() === '0%,26%' &&
       windows.map(w => w.querySelector('.bar-fill').style.width).join() === '0%,26%'
   }`)
-  if (process.env.QUOTA_DECK_SMOKE_OUTPUT) {
+  const captureGlm = async suffix => {
+    if (!process.env.QUOTA_DECK_SMOKE_OUTPUT) return
     const bounds = win.getBounds()
     win.setBounds({ ...bounds, height: Math.max(bounds.height, 500) })
     await win.webContents.executeJavaScript("document.querySelector('#cards').scrollTop = 0")
-    await captureSmokeOutput('glm-credit')
+    await captureSmokeOutput(suffix)
     win.setBounds(bounds)
   }
+  await captureGlm('glm-credit')
   setPreferences({ showRemaining: true })
   await probeWhen(`p => [...document.querySelectorAll('[data-provider="glm"] .window-percent')]
     .map(node => node.textContent).join() === '100%,74%'`)
   setPreferences({ showRemaining: false })
   await refreshExtra(glmConfig, async () => glmSample)
+  await probeWhen(`p => {
+    const card = document.querySelector('[data-provider="glm"]')
+    return card.querySelectorAll('.window').length === 1 &&
+      card.querySelector('.window-label').textContent === '5h 窗口' &&
+      card.querySelector('.window-percent').textContent === '47%' &&
+      card.querySelector('.bar-fill').style.width === '47%' &&
+      card.querySelector('.extra-action').textContent === '展开额外用量'
+  }`)
+  await captureGlm('glm-legacy')
   // 开启 MCP 余额显示。
   setPreferences({ showMcp: true })
   const mcpProbe = await probeWhen('p => p.showMcp === true && p.dom.glmLines === 1')

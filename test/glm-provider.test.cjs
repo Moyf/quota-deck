@@ -1,6 +1,7 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const { mapResponse } = require('../src/extra-providers.cjs')
 const { parseGlmPayload } = require('../src/quota.cjs')
 const { glmConfig, mapProviderResponse, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('../desktop/glm-provider.cjs')
 
@@ -8,12 +9,21 @@ test('内置 GLM 保留旧卡片及缺失字段处理', () => {
   const samples = [
     { success: true, data: { level: 'lite', limits: [{ type: 'TOKENS_LIMIT', percentage: 47, nextResetTime: 1900000000000 }, { type: 'TIME_LIMIT', usage: 100, currentValue: 12, remaining: 88 }] } },
     { success: true, data: { limits: [{ type: 'TOKENS_LIMIT' }] } },
+    { success: true, data: { level: 'lite', limits: [{ type: 'TOKENS_LIMIT', unit: 3, number: 5, usage: 500, currentValue: 15 }] } },
     { success: true, data: { limits: [{ type: 'TOKENS_LIMIT', percentage: '12.5', nextResetTime: '1900000000' }] } },
     { success: true, data: { limits: [{ type: 'TOKENS_LIMIT', percentage: -5, nextResetTime: 'bad' }, { type: 'TOKENS_LIMIT', percentage: 60 }] } },
     { success: true, data: { limits: [] } },
     { success: true, data: {} }
   ]
-  for (const payload of samples) assert.deepEqual(mapProviderResponse(glmConfig, payload), parseGlmPayload(payload))
+  for (const payload of samples) {
+    const legacy = mapResponse(glmConfig, payload)
+    const first = legacy.windows[0]
+    assert.deepEqual(mapProviderResponse(glmConfig, payload), {
+      level: legacy.planType || '',
+      tokenWindow: first ? { usedPercent: first.usedPercent, resetAt: first.resetAt, periodMs: first.periodMs } : null,
+      others: legacy.details || []
+    })
+  }
   assert.throws(() => mapProviderResponse(glmConfig, { success: false }), /查询失败/)
 })
 

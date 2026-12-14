@@ -76,13 +76,15 @@ fn glm_period(limit: &Value) -> Option<u64> {
 }
 
 fn glm_usage(limit: &Value) -> Option<f64> {
+    if limit["type"] == "TOKENS_LIMIT" {
+        return Some(usage(&limit["percentage"]));
+    }
     number(&limit["percentage"])
         .or_else(|| {
             let current = number(&limit["currentValue"])?;
             let total = number(&limit["usage"])?;
             (current >= 0. && total > 0.).then(|| current / total * 100.)
         })
-        .or_else(|| (limit["type"] == "TOKENS_LIMIT").then_some(0.))
         .map(|used| used.clamp(0., 100.))
 }
 
@@ -245,6 +247,18 @@ mod tests {
         assert_eq!(v["tokenWindow"]["usedPercent"].as_f64(), Some(29.));
         assert_eq!(v["others"][0]["label"], "MCP 余额");
         assert!(parse_glm(&json!({"success":false})).is_err());
+    }
+    #[test]
+    fn glm_legacy_lite_keeps_a_single_zero_percent_session() {
+        let data = parse_glm(&json!({"success":true,"data":{"level":"lite","limits":[
+            {"type":"TOKENS_LIMIT","unit":3,"number":5,"usage":500,"currentValue":15},
+            {"type":"TIME_LIMIT","usage":80,"currentValue":10,"remaining":70}
+        ]}})).unwrap();
+        assert_eq!(data, json!({
+            "level":"lite",
+            "tokenWindow":{"usedPercent":0.0,"periodMs":5*HOUR,"resetAt":null},
+            "others":[{"type":"TIME_LIMIT","label":"MCP 余额","total":80.0,"current":10.0,"remaining":70.0}]
+        }));
     }
     #[test]
     fn glm_credit_windows_use_period_not_position() {
