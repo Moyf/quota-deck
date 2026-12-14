@@ -137,7 +137,7 @@ struct Dock {
     hover: Hover,
     reveal: reveal::Reveal,
     hold_until: Option<Instant>,
-    shrink_at: Option<Instant>,
+    collapse: reveal::Reveal,
     watching: bool,
 }
 
@@ -219,6 +219,7 @@ impl Dock {
             json!({
                 "edge":self.attached.map(|g|g.side),
                 "folded":self.folded,
+                "collapse":self.collapse.serial(),
                 "length":self.attached.map_or(self.length as f64,|g|g.logical_length)
             }),
         );
@@ -227,12 +228,24 @@ impl Dock {
     fn fold(&mut self, w: &WebviewWindow, now: Instant) {
         self.reveal.cancel();
         self.folded = true;
-        self.shrink_at = Some(now + Duration::from_millis(170));
+        let _ = self.collapse.start(now, 0);
         self.hover = Hover::folded(
             self.attached
                 .is_some_and(|g| pointer(w).is_ok_and(|p| !inside(g.tab, p))),
         );
         self.notify(w);
+    }
+    fn finish_fold(&mut self, w: &WebviewWindow) -> Result<()> {
+        if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+            // The watcher can finish after restoration unless show/detach cancels it.
+            return Ok(());
+        }
+        if let Some(g) = self.attached {
+            place(w, g.tab, true)?;
+        }
+        self.collapse.cancel();
+        self.notify(w);
+        Ok(())
     }
     // Keep the native tab rectangle fixed until its WebView is transparent.
     // Moving the actual HWND off-edge would flash it on a neighbouring display.
@@ -241,7 +254,7 @@ impl Dock {
             return self.expand(w, hold_ms);
         }
         if let Some(serial) = self.reveal.start(Instant::now(), hold_ms) {
-            self.shrink_at = None;
+            self.collapse.cancel();
             if w.emit("quota-dock-reveal", serial).is_err() {
                 return self.expand(w, hold_ms);
             }
@@ -257,7 +270,7 @@ impl Dock {
         }
         self.reveal.cancel();
         self.folded = false;
-        self.shrink_at = None;
+        self.collapse.cancel();
         self.hover = Hover::default();
         self.hold_until = Some(Instant::now() + Duration::from_millis(hold_ms));
         self.notify(w);
@@ -287,7 +300,7 @@ impl Dock {
             place(w, g.full, false)?;
             self.attached = Some(g);
             self.fold(w, Instant::now());
-        } else if self.reveal.deadline().is_some() {
+        } else if self.reveal.deadline().is_some() || self.collapse.deadline().is_some() {
             // A length change must not restore a partially hidden tab.
             self.attached = Some(g);
         } else {
@@ -331,13 +344,12 @@ impl Dock {
             self.notify(w);
             return Ok(());
         }
-        let Some(g) = self.attached else {
+        if self.attached.is_none() {
             return Ok(());
-        };
-        if let Some(at) = self.shrink_at {
+        }
+        if let Some((at, _)) = self.collapse.deadline() {
             if now >= at {
-                place(w, g.tab, true)?;
-                self.shrink_at = None;
+                self.finish_fold(w)?;
             }
             return Ok(());
         }
@@ -418,6 +430,12 @@ pub(crate) fn dock_widget(
     }
     let state = window.state::<DockState>();
     let mut d = state.0.lock().unwrap();
+    if action == "collapsed" {
+        if reveal.and_then(|id| d.collapse.acknowledged(id)).is_some() {
+            d.finish_fold(&window)?;
+        }
+        return Ok(());
+    }
     if action == "revealed" {
         if let Some(hold_ms) = reveal.and_then(|id| d.reveal.acknowledged(id)) {
             d.expand(&window, hold_ms)?;

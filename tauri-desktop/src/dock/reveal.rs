@@ -29,6 +29,10 @@ impl Reveal {
         self.pending
     }
 
+    pub(super) fn serial(&self) -> Option<u32> {
+        self.pending.map(|_| self.serial)
+    }
+
     pub(super) fn cancel(&mut self) {
         self.pending = None;
     }

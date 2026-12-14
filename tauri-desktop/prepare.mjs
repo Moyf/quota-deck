@@ -59,6 +59,10 @@ if (legacyWidget) {
   adapt('function renderFooter(now) {', "function renderFooter(now) {\n  if(state) { document.body.classList.toggle('show-remaining',prefs().showRemaining); updateEdgeTab(now) }")
   adapt('window.quotaDeck.subscribe(render)',await local('edge-tab.js')+'\nwindow.quotaDeck.subscribe(render)')
 }
+// The mini tab must not be drawn in the full-sized window during collapse.
+adapt('window.quotaDeck.onDock(({ edge, folded, length }) => {',
+      'window.quotaDeck.onDock(({ edge, folded, length, collapse }) => {')
+adapt('  edgeTab.hidden = !folded', '  window.quotaDockTab(edge, folded, collapse)')
 // Native moves can consume pointerup. Clear a stale gesture before the
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
