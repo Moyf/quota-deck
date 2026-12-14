@@ -2559,6 +2559,7 @@ name = "quota-deck-tauri"
 version = "0.5.0"
 dependencies = [
  "chrono",
+ "libc",
  "quota-app",
  "quota-deck-core",
  "quota-deck-forecast",

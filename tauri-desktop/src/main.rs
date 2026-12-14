@@ -12,6 +12,8 @@ fn main() {}
 
 #[cfg(feature = "desktop")]
 mod dock;
+#[cfg(all(target_os = "macos", any(feature = "desktop", test)))]
+mod mac_profile;
 #[cfg(feature = "desktop")]
 mod resize_hover;
 #[cfg(feature = "desktop")]
@@ -98,7 +100,7 @@ mod desktop {
         Ok(())
     }
     pub(crate) fn profile_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
-        match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
+        let profile: std::path::PathBuf = match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
             Some(p) if Path::new(&p).is_absolute() => Ok(p.into()),
             Some(_) => Err("数据目录必须为绝对路径"),
             None => Ok(app
@@ -106,7 +108,14 @@ mod desktop {
                 .app_local_data_dir()
                 .map_err(|_| "找不到 Tauri 数据目录")?
                 .join("profile")),
-        }
+        }?;
+        #[cfg(target_os = "macos")]
+        let profile = crate::mac_profile::dedicated(
+            &profile,
+            &app.path().data_dir().map_err(|_| "找不到旧版数据目录")?,
+        )
+        .map_err(|_| "请选择独立于 Electron 的 Tauri 数据目录")?;
+        Ok(profile)
     }
     #[tauri::command]
     fn read_electron_display(app: tauri::AppHandle) -> Result<Value, &'static str> {
@@ -479,6 +488,15 @@ mod desktop {
         let client = providers::client().expect("HTTPS client");
         let builder = tauri::Builder::default()
             .setup(move |app| {
+                #[cfg(target_os = "macos")]
+                if !smoke_test() {
+                    let profile = profile_dir(app.handle())?;
+                    let Some(lease) = crate::mac_profile::acquire(&profile)? else {
+                        app.exit(0);
+                        return Ok(());
+                    };
+                    app.manage(lease);
+                }
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {
@@ -536,8 +554,10 @@ mod desktop {
         builder.build(tauri::generate_context!())
             .expect("start Quota Deck")
             .run(|app, event| match event {
-                tauri::RunEvent::Reopen { .. } => super::shell::show(app),
-                tauri::RunEvent::ExitRequested { .. } => {
+                tauri::RunEvent::Reopen { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
+                    super::shell::show(app);
+                }
+                tauri::RunEvent::ExitRequested { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
                     for label in ["main", "settings"] {
                         if let Some(window) = app.get_webview_window(label) {
                             let _ = super::shell::save(&window);

@@ -5,8 +5,10 @@ use crate::credentials;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 use std::{
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -34,8 +36,37 @@ fn key_name(id: &[u8]) -> String {
     format!("history/v1/{}", format::hex(id))
 }
 
+// Do not publish the marker until every byte has been written and synced.
+// An interruption leaves at most an unreferenced random temp file and Keychain
+// item; it cannot leave a truncated marker or overwrite another writer's ID.
+fn publish_id(profile: &Path, id: &[u8; 32]) -> io::Result<()> {
+    let temp = profile.join(format!(".{ID}.{}.tmp", format::hex(id)));
+    let from = CString::new(temp.as_os_str().as_bytes())?;
+    let to = CString::new(profile.join(ID).as_os_str().as_bytes())?;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        out.write_all(id)?;
+        out.sync_all()?;
+        // SAFETY: both paths are live, NUL-terminated strings in the same
+        // directory. RENAME_EXCL atomically refuses an existing destination.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 fn key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8; 32]>> {
-    // Never modify an Electron profile supplied via an explicit override.
+    // Reject known Electron scope files, even in relocated profiles. GLM-only
+    // JSONL is indistinguishable; overrides must use dedicated Tauri profiles.
     if profile.join("history-scope.enc").try_exists()? {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -63,17 +94,16 @@ fn key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8;
             rng.fill(&mut id).map_err(|_| io::ErrorKind::Other)?;
             rng.fill(&mut *secret).map_err(|_| io::ErrorKind::Other)?;
             let name = key_name(&id);
+            // The generic-password setter is an upsert. Use an independent
+            // random 256-bit account name, never the profile or a provider ID.
+            if credentials::raw_get(&name)?.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             credentials::raw_set(&name, &*secret)?;
-            let result = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(profile.join(ID))
-                .and_then(|mut out| {
-                    out.write_all(&id)?;
-                    out.sync_all()
-                });
-            if let Err(e) = result {
+            if !credentials::raw_get(&name)?.is_some_and(|bytes| bytes.as_slice() == &*secret) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if let Err(e) = publish_id(profile, &id) {
                 let _ = credentials::clear(&name);
                 return Err(e);
             }
@@ -143,6 +173,30 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn marker_publication_never_clobbers_or_leaves_partial_files() {
+        let mut id = [0u8; 32];
+        SystemRandom::new().fill(&mut id).unwrap();
+        let dir = std::env::temp_dir().join(format!("qd-publish-{}", format::hex(&id)));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(ID);
+        fs::write(&path, b"existing").unwrap();
+        assert_eq!(
+            publish_id(&dir, &id).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        publish_id(&dir, &id).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), id);
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(metadata.permissions().mode() & 0o077, 0);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn reopen_isolated_history_and_never_rekey_or_overwrite() {
