@@ -267,5 +267,4 @@ settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaM
 settings=replace(settings,'  const extras = items.extra',`  const add = group('自定义供应商')
   add.append(action(items.addSource))
   const extras = items.extra`)
-settings=replace(settings,"  actions.append(action(items.hide)", "  actions.append(action(items.inherit), action(items.hide)")
 await put('settings.js',settings)
