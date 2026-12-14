@@ -44,3 +44,12 @@ body:not(.floating-footer) #footer { order: 1 }
 .chart-daily-hit { fill: transparent; pointer-events: all; }
 .bar-row[data-tooltip] { cursor: help; }
 .bar-row[data-tooltip]::before { content: ''; position: absolute; inset: -3px 0; }
+
+/* Include Windows' non-client resize strip in the same outline as WebView hover. */
+body.native-resize-hover:not(.locked):not(.folded) #surface {
+  outline-color: rgb(var(--ink-rgb) / 0.16);
+}
+body.native-resize-hover:not(.locked):not(.folded) #surface .resize {
+  background: rgb(var(--ink-rgb) / 0.28);
+  opacity: 1;
+}

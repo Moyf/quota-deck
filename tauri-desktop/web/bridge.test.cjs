@@ -15,7 +15,9 @@ function mock(response,storage=new Map()) {
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
-  const document={body:element(),createElement:element,querySelector:()=>footer,getElementById:()=>surface}
+  const classes=new Set()
+  const body=Object.assign(element(),{classList:{toggle:(name,active)=>active?classes.add(name):classes.delete(name)}})
+  const document={body,createElement:element,querySelector:()=>footer,getElementById:()=>surface}
   const events = new Map()
   const peers=[],messages=[]
   class BroadcastChannel {
@@ -25,7 +27,7 @@ function mock(response,storage=new Map()) {
       for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
     }
   }
-  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return;calls.push([name,args]);return response(name,args)}},
+  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings'||name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
@@ -33,7 +35,7 @@ function mock(response,storage=new Map()) {
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
-  return { settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
+  return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
 test('startup connects once even after the preview stored an offline default',async()=>{
   const response=name=>name==='smoke_test'?false:name==='list_electron_sources'?[]:name==='refresh'?{providers:{}}:assert.fail(name)
@@ -611,6 +613,17 @@ test('native resize leaves edge attachment in place',async()=>{
   assert.deepEqual(calls,[['native_resize','East']])
 })
 
+test('the Windows resize hover switches on the web outline without changing lock or folded rules', ()=>{
+  const {native,classes}=mock(()=>[])
+  const hover=native.get('quota-native-resize-hover')
+  hover({payload:true})
+  assert.ok(classes.has('native-resize-hover'))
+  hover({payload:false})
+  assert.ok(!classes.has('native-resize-hover'))
+  assert.equal(read('dist/bridge.js').split("listen?.('quota-native-resize-hover'").length,2)
+  assert.match(read('dist/widget-layout.css'),/body\.native-resize-hover:not\(\.locked\):not\(\.folded\) #surface/)
+})
+
 test('the footer does not expose the connection button and the mini uses card opacity',()=>{
   const {live}=mock(()=>[])
   assert.equal(live.hidden,true)
@@ -624,13 +637,14 @@ test('quota progress compares against used amount, and tiny daily bars get a lar
   const context={window:{}}
   vm.runInNewContext(read('dist/chart-view.js'),context)
   const {progressTooltip,dayHoverRect}=context.window.quotaCharts
-  assert.equal(progressTooltip(40,15),'时间进度比例 40% · 实际已用 15% · 落后 25 个百分点')
-  assert.match(progressTooltip(40,65),/领先 25 个百分点/)
+  assert.equal(progressTooltip(40,15),'时间过去 40%，落后 25%')
+  assert.match(progressTooltip(40,65),/领先 25%/)
   assert.match(progressTooltip(40,40),/与时间进度持平/)
   assert.equal(progressTooltip(null,15),'')
   assert.equal(dayHoverRect(20,90,94).height,32)
   assert.equal(dayHoverRect(20,90,15).height,82)
   assert.equal(dayHoverRect(20,90,94).width,70)
+  assert.match(read('dist/renderer.js'),/tooltipPoint = \{ x: event.clientX, y: event.clientY \}/)
   assert.match(read('dist/renderer.js'),/progressTooltip\(percent, node\.dataset\.used/)
   assert.match(read('dist/widget-layout.css'),/\.chart-daily-hit \{ fill: transparent; pointer-events: all/)
 })

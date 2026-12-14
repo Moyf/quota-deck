@@ -538,6 +538,10 @@
     },
     gestureEnd(){pendingMove=false},
   }
+  // The Win32 sizing overlay consumes its own hover events, outside the DOM.
+  void appWindow?.listen?.('quota-native-resize-hover', ({payload}) => {
+    document.body.classList.toggle('native-resize-hover', payload === true)
+  })?.then(() => invoke('watch_resize_hover')).catch(() => {})
   doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
   void appWindow?.listen?.('quota-action',async e=>{
     if(e.payload.endsWith(':test'))await open()

@@ -13,6 +13,8 @@ fn main() {}
 #[cfg(feature = "desktop")]
 mod dock;
 #[cfg(feature = "desktop")]
+mod resize_hover;
+#[cfg(feature = "desktop")]
 mod legacy_layout;
 #[cfg(feature = "desktop")]
 mod settings;
@@ -478,6 +480,7 @@ mod desktop {
                 crate::settings::delete_source,
                 crate::shell::widget_menu,
                 crate::dock::dock_widget,
+                crate::resize_hover::watch_resize_hover,
                 crate::fit::fit_widget_height,
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,

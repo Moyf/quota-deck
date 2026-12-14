@@ -123,8 +123,8 @@ window.quotaCharts = (() => {
     const actual = Math.round(used)
     const delta = actual - time
     const pace = delta === 0 ? '与时间进度持平' :
-      (delta > 0 ? '领先 ' : '落后 ') + Math.abs(delta) + ' 个百分点'
-    return '时间进度比例 ' + time + '% · 实际已用 ' + actual + '% · ' + pace
+      (delta > 0 ? '领先 ' : '落后 ') + Math.abs(delta) + '%'
+    return '时间过去 ' + time + '%，' + pace
   }
 
   function dayHoverRect(x, right, top) {

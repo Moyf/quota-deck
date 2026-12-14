@@ -206,6 +206,7 @@ adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (pe
   const caption = window.quotaCharts.progressTooltip(percent, node.dataset.used ? Number(node.dataset.used) : NaN)
   if (row && caption && row.dataset.tooltip !== caption) {
     row.dataset.tooltip = caption
+    row.dataset.followPointer = 'true'
     row.tabIndex = 0
     row.setAttribute('aria-label', '额度与时间进度')
     if (tooltipTarget === row) {
@@ -222,6 +223,23 @@ adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.set
       })
       hit.dataset.tooltip = label
       svg.append(hit)`)
+adapt('let tooltipTarget = null', 'let tooltipTarget = null\nlet tooltipPoint = null')
+adapt("  tooltipTarget = null\n  tooltip.hidden = true", "  tooltipTarget = null\n  tooltipPoint = null\n  tooltip.hidden = true")
+adapt('function showTooltip(target) {','function showTooltip(target, point = null) {')
+adapt('  tooltipTarget = target\n  tooltip.textContent', "  tooltipTarget = target\n  if (target.dataset.followPointer === 'true') tooltipPoint = point\n  tooltip.textContent")
+adapt('  const above = anchor.top - height - 7','  const above = (tooltipPoint?.y ?? anchor.top) - height - 9')
+adapt('const top = above >= 6 ? above : anchor.bottom + 7','const top = above >= 6 ? above : (tooltipPoint?.y ?? anchor.bottom) + 9')
+adapt('innerWidth - width - 6, anchor.right - width','innerWidth - width - 6, tooltipPoint ? tooltipPoint.x + 10 : anchor.right - width')
+adapt('if (target && !windowGesture && !reorder && !event.buttons) showTooltip(target)',
+  "if (target && !windowGesture && !reorder && !event.buttons) {\n" +
+  "      const point = event.type === 'pointerover' ? { x: event.clientX, y: event.clientY } : null\n" +
+  "      showTooltip(target,point)\n    }")
+adapt("for (const type of ['pointerout', 'focusout']) {",
+  "surface.addEventListener('pointermove', event => {\n" +
+  "  if (tooltipTarget?.dataset.followPointer !== 'true' || !tooltipTarget.contains(event.target) || event.buttons) return\n" +
+  "  tooltipPoint = { x: event.clientX, y: event.clientY }\n" +
+  "  positionTooltip(tooltipTarget)\n" +
+  "})\nfor (const type of ['pointerout', 'focusout']) {")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
