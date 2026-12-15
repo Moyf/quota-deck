@@ -65,7 +65,7 @@
     extraPlots.delete(id)
     delete state.providers[id]
   }
-  async function refreshExtras() {
+  async function refreshExtras(manual) {
     const epoch=liveEpoch, generation=sourceGeneration
     let sources
     try { sources=await invoke('list_electron_sources') } catch { sources=null }
@@ -85,6 +85,7 @@
         try {
           const result = await invoke('refresh_extra_source', {
             id:source.id, revision:source.revision, intervalMinutes:state.intervalMinutes,
+            ...(source.loopback ? {manual} : {}),
             smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning()
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
@@ -325,7 +326,7 @@
         chart()
         emit()
         if (state.observer) await replotSuppliers()
-        else await refreshExtras()
+        else await refreshExtras(automatic!==true)
       }
       // Replotting or displaying stale data does not advance its acquisition time.
       state.fetchedAt = Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null

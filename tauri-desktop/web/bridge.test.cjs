@@ -37,6 +37,39 @@ function mock(response,storage=new Map()) {
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
+test('loopback keeps key consent, skips proxies and distinguishes timed requests',async()=>{
+  const source={id:'example-local',name:'Local',loopback:true,revision:'example',saved:true,
+    url:'http://localhost:18080/usage'}
+  const {events,calls,messages,timers,settings,dialog}=mock((name,args)=>{
+    if(name==='smoke_test') return false
+    if(name==='list_electron_sources') return [source]
+    if(name==='refresh') return {providers:{}}
+    if(name==='codex_charts') return []
+    if(name==='refresh_extra_source') return {source,provider:{dataAt:Date.now(),data:{windows:[]}}}
+    if(name==='add_source') return {id:source.id}
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const model=messages.filter(m=>m.type==='model').at(-1).value
+  const options=model.items.find(x=>x.id==='extra').children.find(x=>x.id==='provider-'+source.id)
+  assert.ok(options.children.some(x=>x.id==='configure'))
+  assert.ok(!options.children.some(x=>x.id==='network'))
+  await Array.from(timers.keys())[0]()
+  assert.deepEqual(calls.filter(([n])=>n==='refresh_extra_source').map(([,a])=>a.manual),[true,false])
+  settings.select('addSource')
+  await tick()
+  const checkbox=label(dialog,'本机 HTTP 接口（仅回环直连）').children[0]
+  assert.equal(checkbox.checked,false)
+  checkbox.checked=true
+  checkbox.events.change()
+  const fields=all(dialog).filter(el=>el.type==='text')
+  fields[0].value='Local';fields[1].value=source.url;fields[2].value='used'
+  await label(dialog,'保存并核对').events.click()
+  await tick()
+  assert.equal(calls.find(([n])=>n==='add_source')[1].draft.allowLocal,true)
+  assert.equal(label(dialog,'保存并授权').disabled,true)
+})
+
 test('custom chart periods switch locally; absent cycles use calendar days, not weekly dividers',async()=>{
   const source={id:'example',name:'Example',saved:true,revision:'rev',display:{balance:true,rate:true,daily:true}}
   const day={id:'primary',calendar:true,start:0,end:24*HOUR}

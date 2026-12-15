@@ -63,9 +63,9 @@ window.quotaControls = function (host) {
         })
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
-          option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
+          ...(source.loopback ? [] : [option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
             id,name,revision:source.revision??'',authorized:id==='glm'||(source.saved&&!source.needsReview)
-          }),!s.observer),
+          }),!s.observer)]),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
             group('chartPeriod','图表周期',[
