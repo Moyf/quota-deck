@@ -242,6 +242,7 @@ adapt("for (const type of ['pointerout', 'focusout']) {",
   "})\nfor (const type of ['pointerout', 'focusout']) {")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')

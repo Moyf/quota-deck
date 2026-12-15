@@ -493,9 +493,9 @@
     }else if(type==='reset'){
       adaptive={...adaptiveDefaults};patch({tuning:window.QdPrefs.normalizeTuning()})
     }else if(type==='adjust')adjust(value.key,value.amount)
-    else if(type==='changed'){
+    else if(type==='changed'||type==='networkChanged'){
       // Network settings don't change provider identity or invalidate cached charts.
-      if(value==='codex'){
+      if(value==='codex'||type==='networkChanged'){
         if(!state.disconnected){
           if(state.refreshing)reloadAfterRefresh=true
           else await refresh()

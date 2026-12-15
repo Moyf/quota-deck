@@ -57,12 +57,15 @@
   window.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&panel.open){e.preventDefault();e.stopImmediatePropagation();close()}
   },true)
-  async function dialog(id,edit=null,removing=null){
+  async function dialog(target,edit=null,removing=null){
     send('opened')
-    if(savingNetwork||(panel.open && panel.dataset.source===id))return
+    const source=typeof target==='object'?target:null
+    const id=source?source.id:target
+    const network=!!source||id==='codex'
+    if(savingNetwork||(panel.open && panel.dataset.source===id && (panel.dataset.kind==='network')===network))return
     if(panel.open)close()
     panel.dataset.source=id
-    panel.dataset.kind=id==='codex'?'network':removing?'remove':edit||id==='@new'?'editor':id==='glm'?'glm':'authorize'
+    panel.dataset.kind=network?'network':removing?'remove':edit||id==='@new'?'editor':id==='glm'?'glm':'authorize'
     const rev=++generation
     const status=el('small')
     status.setAttribute('role','status')
@@ -97,7 +100,7 @@
       return input
     }
     const title=el('h2',id==='@new'?'新增自定义供应商':id==='glm'?'GLM Coding Plan':'核对连接目标')
-    if(id==='codex')title.textContent='OpenAI Codex · 网络设置'
+    if(network)title.textContent=(source?.name??'OpenAI Codex')+' · 网络设置'
     title.id='settings-dialog-title'
     panel.setAttribute('aria-labelledby',title.id)
     if(styled)actions.append(buttons)
@@ -110,12 +113,26 @@
     }
     const cancel=button('取消',edit||removing?()=>reopen():close)
     const changed=()=>{send('changed',id);if(rev===generation)close()}
-    if(id==='codex'){
+    if(network){
+      const custom=id!=='codex'&&id!=='glm'
+      const request=(prefix,config)=>{
+        const args=config?{config}:{}
+        if(!source)return invoke(prefix+'codex_network',config?args:undefined)
+        return invoke(prefix+'provider_network',{id,revision:source.revision,...args})
+      }
       const modes=[
-        ['auto','自动','优先读取代理环境变量，其次使用系统静态代理。不支持 PAC。'],
-        ['manual','手动代理','仅支持本机 HTTP 代理。请填写代理软件的实际端口。'],
-        ['direct','直连','忽略环境变量和系统代理，直接连接 OpenAI。']
-      ]
+        ['auto','自动',id==='glm'?'读取代理环境变量；未设置时直连，不读取系统代理。':'优先读取代理环境变量，其次使用系统静态代理。不支持 PAC。'],
+        ['manual','手动代理',custom?'仅支持本机 HTTP 代理。私网供应商请使用直连。':'仅支持本机 HTTP 代理。请填写代理软件的实际端口。'],
+        ['direct','直连',custom?'不使用代理。仅此供应商生效。':'忽略环境变量和系统代理，直接连接 '+(id==='glm'?'GLM':'OpenAI')+'。']
+      ].filter(([value])=>!custom||value!=='auto')
+      const safeErrors=new Set([
+        '未授权此供应商','地址或配置已变化，已暂停；请核对并重新授权','私网供应商仅支持直连',
+        'GLM 连接失败，请核对配置','代理连接失败，请检查本机 HTTP 代理','代理连接超时',
+        '网络请求失败或超时','网络设置无效，请重新设置本机 HTTP 代理或连接方式',
+        '只读跟随中，请在采集端测试连接','供应商凭据不可用，请重新授权','供应商 DNS 查询失败',
+        '供应商 DNS 超时','GLM 代理环境变量无效','认证失败（HTTP 401）','访问被拒绝（HTTP 403）',
+        '请求太频繁，请稍后重试'
+      ])
       const results={
         connected:'连接成功，可以查询额度。',
         login:'网络已连通，请使用 Codex CLI 登录 ChatGPT。',
@@ -132,6 +149,8 @@
       choices.setAttribute('aria-label','连接方式')
       row.append(el('span','连接方式'),choices)
       body.append(row,manual,hint)
+      const needsAuth=custom&&!source.authorized
+      if(needsAuth)body.append(el('small','请先在「配置 API 与管理」核对地址并授权，再测试连接。'))
       const address=field('代理地址','http://127.0.0.1:7897','text',manual)
       address.spellcheck=false
       address.maxLength=64
@@ -167,33 +186,37 @@
         try{
           if(saving){
             savingNetwork=cancel.disabled=true
-            try{await invoke('save_codex_network',{config})}
+            try{await request('save_',config)}
             finally{savingNetwork=cancel.disabled=false}
-            changed()
+            if(source){send('networkChanged',id);close()}
+            else changed()
           }else{
-            const result=await invoke('test_codex_network',{config})
-            status.textContent=results[result]??results.service
+            const result=await request('test_',config)
+            if(rev===generation)status.textContent=results[result]??results.service
           }
-        }catch{
-          status.textContent=saving?'保存失败，请检查设置后重试。':'测试失败，请检查设置后重试。'
-        }finally{disable(false)}
+        }catch(error){
+          if(rev===generation)status.textContent=safeErrors.has(error)?error:
+            saving?'保存失败，请检查设置后重试。':'测试失败，请检查设置后重试。'
+        }finally{if(rev===generation)disable(false)}
       }
       const test=button('测试连接',()=>run(false),'dialog-test')
       const save=button('保存',()=>run(true),'dialog-save')
       function disable(value){
-        for(const control of [...options,address,test,save])control.disabled=value
+        for(const control of [...options,address,save])control.disabled=value
+        test.disabled=value||needsAuth
       }
       disable(true)
       status.textContent='正在读取网络设置…'
       try{
-        const config=await invoke('codex_network')
+        const config=await request('')
+        if(!modes.some(([value])=>value===config.mode))throw Error('invalid mode')
         if(rev!==generation)return
         address.value=config.address
         select(config.mode)
         disable(false)
       }catch{
         if(rev!==generation)return
-        select('auto')
+        select(custom?'direct':'auto')
         disable(false)
         status.textContent='无法读取原设置，请重新选择并保存。'
       }
