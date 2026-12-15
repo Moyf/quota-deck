@@ -15,12 +15,11 @@ const CODEX: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CREDIT: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const GLM: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 
+pub mod network;
+
+// The long-lived built-in client is now exclusively for GLM.
 pub fn client() -> Result<Client, reqwest::Error> {
-    Client::builder()
-        .timeout(Duration::from_secs(12))
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    network::glm_client()
 }
 
 struct Auth {
@@ -214,7 +213,7 @@ pub async fn fetch_with_encoding_policy(
 }
 
 async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, Failure> {
-    let mut resp = req.send().await.map_err(|e| {
+    let resp = req.send().await.map_err(|e| {
         if e.is_timeout() || e.is_connect() || (e.is_request() && !e.is_builder()) {
             Failure::Retry("网络请求失败或超时")
         } else {
@@ -233,6 +232,10 @@ async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, F
         }
         return Err(failure);
     }
+    read_json(resp, identity_only).await
+}
+
+async fn read_json(mut resp: reqwest::Response, identity_only: bool) -> Result<Value, Failure> {
     if identity_only
         && resp
             .headers()
@@ -277,7 +280,7 @@ fn glm_credential() -> Result<zeroize::Zeroizing<String>, &'static str> {
 /// Explicit connection probe. Never returns account data or a credential, and
 /// does not sample Codex or append to history.
 pub async fn test_glm(client: &Client) -> Result<(), &'static str> {
-    let (result, _) = glm(client).await;
+    let (result, _) = glm(Some(client)).await;
     if result["error"].is_null() {
         Ok(())
     } else {
@@ -285,7 +288,10 @@ pub async fn test_glm(client: &Client) -> Result<(), &'static str> {
     }
 }
 
-async fn glm(client: &Client) -> (Value, Option<zeroize::Zeroizing<String>>) {
+async fn glm(client: Option<&Client>) -> (Value, Option<zeroize::Zeroizing<String>>) {
+    let Some(client) = client else {
+        return (sample(Err("GLM 网络配置无效，请检查代理环境变量")), None);
+    };
     let key = match glm_credential() {
         Ok(key) => key,
         Err(e) => return (sample(Err(e)), None),
@@ -304,7 +310,6 @@ async fn glm(client: &Client) -> (Value, Option<zeroize::Zeroizing<String>>) {
     (result, credential)
 }
 async fn codex(
-    client: &Client,
     profile: Result<&Path, &'static str>,
     interval: u64,
     login: &Result<Auth, &'static str>,
@@ -313,16 +318,12 @@ async fn codex(
         Ok(a) => a,
         Err(e) => return (Err(Failure::Stop(e)), vec![], None),
     };
-    let request = |url| {
-        client
-            .get(url)
-            .bearer_auth(&a.token)
-            .header("ChatGPT-Account-Id", &a.workspace)
-            .header("User-Agent", "Mozilla/5.0")
-            .header("Accept", "application/json")
-            .header("Origin", ORIGIN)
-            .header("Referer", "https://chatgpt.com/")
+    // Snapshot the route once per refresh, including retries and credit details.
+    let client = match network::for_refresh(profile) {
+        Ok(client) => client,
+        Err(error) => return (Err(Failure::Stale(error)), vec![], None),
     };
+    let request = |url| network::request(&client, url, Some(a));
     let key = Cooldown::key(a);
     {
         let cooldown = USAGE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -428,14 +429,14 @@ pub fn observe(profile: &Path) -> Value {
 
 /// Fixed built-in endpoints only, with original history/identity guards shared by both UIs.
 pub async fn refresh(
-    client: &Client,
+    client: Option<&Client>,
     profile: Result<&Path, &'static str>,
     interval_minutes: u64,
 ) -> Value {
     let interval = interval_minutes.clamp(1, 60) * 60_000;
     let login = auth();
     let ((codex, rows, note), (glm, glm_key)) =
-        tokio::join!(codex(client, profile, interval, &login), glm(client));
+        tokio::join!(codex(profile, interval, &login), glm(client));
     // Both reads have finished, so the two writers in this refresh cannot
     // contend for the same append lock. Do not write after a GLM key change.
     #[cfg(any(windows, target_os = "macos"))]

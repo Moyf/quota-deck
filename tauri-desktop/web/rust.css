@@ -38,6 +38,10 @@
 .settings dialog .dialog-actions .dialog-save:enabled:hover {
   background:color-mix(in srgb,var(--green) 88%,var(--foreground));
 }
+.settings dialog[data-kind="network"] .row {padding:0;gap:8px;flex-wrap:wrap}
+.settings dialog[data-kind="network"] section small {color:var(--muted)}
+.settings dialog[data-kind="network"] input:focus-visible {outline:2px solid var(--green);outline-offset:2px}
+.settings dialog .dialog-actions .dialog-test {margin-inline-end:auto}
 .settings dialog .dialog-actions .dialog-clear {
   margin-inline-end:auto;padding-inline:6px;background:transparent;border-color:transparent;
   color:color-mix(in srgb,var(--red) 85%,var(--muted));

@@ -47,7 +47,7 @@ mod desktop {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
         following: AtomicBool,
-        client: Client,
+        client: Option<Client>,
         pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
     }
@@ -159,6 +159,29 @@ mod desktop {
         Ok(sources)
     }
     #[tauri::command]
+    fn codex_network(app: tauri::AppHandle) -> Result<Value, &'static str> {
+        providers::network::settings(&profile_dir(&app)?)
+    }
+    #[tauri::command]
+    fn save_codex_network(app: tauri::AppHandle, config: Value) -> Result<Value, &'static str> {
+        providers::network::save(&profile_dir(&app)?, &config)
+    }
+    #[tauri::command]
+    async fn test_codex_network(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        config: Value,
+    ) -> Result<&'static str, &'static str> {
+        let dir = profile_dir(&app)?;
+        let _lease = match state.collector.active() {
+            Some(active) => active,
+            None => quota_app::collector::Collector::default()
+                .acquire(&dir)?
+                .ok_or("只读跟随中，请在采集端测试连接")?,
+        };
+        providers::network::test(&config).await
+    }
+    #[tauri::command]
     async fn test_source(
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
@@ -176,7 +199,8 @@ mod desktop {
                 .ok_or("只读跟随中，请在采集端测试连接")?,
         };
         if id == "glm" {
-            return providers::test_glm(&state.client).await;
+            let client = state.client.as_ref().ok_or("GLM 网络配置无效，请检查代理环境变量")?;
+            return providers::test_glm(client).await;
         }
         service.refresh(&dir, &id, &revision).await.map(|_| ())
     }
@@ -332,7 +356,7 @@ mod desktop {
         }
         let data = if let Some(lease) = lease {
             let data =
-                quota_app::refresh::builtin(&state.client, Ok(&profile), interval_minutes).await;
+                quota_app::refresh::builtin(state.client.as_ref(), Ok(&profile), interval_minutes).await;
             lease.publish_builtin(&profile, &data.display["providers"], interval_minutes);
             data
         } else {
@@ -485,7 +509,8 @@ mod desktop {
                 None => return,
             }
         };
-        let client = providers::client().expect("HTTPS client");
+        // A malformed GLM proxy must not disable Codex or the network settings UI.
+        let client = providers::client().ok();
         let builder = tauri::Builder::default()
             .setup(move |app| {
                 #[cfg(target_os = "macos")]
@@ -517,6 +542,9 @@ mod desktop {
             .invoke_handler(tauri::generate_handler![
                 refresh,
                 test_source,
+                codex_network,
+                save_codex_network,
+                test_codex_network,
                 crate::settings::open_settings,
                 crate::settings::add_source,
                 crate::settings::source_draft,

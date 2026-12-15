@@ -46,6 +46,9 @@ window.quotaControls = function (host) {
       toggle('showLastWeek','显示上周用量'),
       item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
+      group('provider-codex','OpenAI Codex',[
+        {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
+      ]),
       item('openConfig','打开配置文件',()=>shell('config')),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
         const {id,name}=source

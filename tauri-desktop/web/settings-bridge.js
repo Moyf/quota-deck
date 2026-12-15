@@ -25,9 +25,9 @@
   }
   // A native dialog also targets itself on its backdrop. Check the bounds so
   // padding, scrollbars and drags out of an input aren't mistaken for a click.
-  let backdropPointer=null
+  let backdropPointer=null, savingNetwork=false
   const outside=e=>{
-    if(!panel.open||panel.dataset.kind!=='editor'||e.target!==panel)return false
+    if(!panel.open||!['editor','network'].includes(panel.dataset.kind)||e.target!==panel)return false
     const r=panel.getBoundingClientRect()
     return e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom
   }
@@ -46,6 +46,7 @@
     close()
   })
   const close=()=>{
+    if(savingNetwork)return
     backdropPointer=null
     ++generation
     for(const field of panel.querySelectorAll('input'))field.value=''
@@ -58,15 +59,15 @@
   },true)
   async function dialog(id,edit=null,removing=null){
     send('opened')
-    if(panel.open && panel.dataset.source===id)return
+    if(savingNetwork||(panel.open && panel.dataset.source===id))return
     if(panel.open)close()
     panel.dataset.source=id
-    panel.dataset.kind=removing?'remove':edit||id==='@new'?'editor':id==='glm'?'glm':'authorize'
+    panel.dataset.kind=id==='codex'?'network':removing?'remove':edit||id==='@new'?'editor':id==='glm'?'glm':'authorize'
     const rev=++generation
     const status=el('small')
     status.setAttribute('role','status')
     const body=el('section'),actions=el('div')
-    const styled=['editor','glm'].includes(panel.dataset.kind)
+    const styled=['editor','glm','network'].includes(panel.dataset.kind)
     actions.className=styled?'dialog-actions':'actions choices'
     const buttons=styled?el('div'):actions
     if(styled)buttons.className='dialog-buttons'
@@ -83,7 +84,7 @@
           status.textContent=typeof error==='string'?error:'操作失败，请检查配置或授权'
         }finally{busy=false;b.setAttribute('aria-busy','false')}
       })
-      if(kind==='dialog-clear')actions.prepend(b)
+      if(kind==='dialog-clear'||kind==='dialog-test')actions.prepend(b)
       else buttons.append(b)
       return b
     }
@@ -96,6 +97,9 @@
       return input
     }
     const title=el('h2',id==='@new'?'新增自定义供应商':id==='glm'?'GLM Coding Plan':'核对连接目标')
+    if(id==='codex')title.textContent='OpenAI Codex · 网络设置'
+    title.id='settings-dialog-title'
+    panel.setAttribute('aria-labelledby',title.id)
     if(styled)actions.append(buttons)
     panel.append(title,body,status,actions)
     panel.showModal()
@@ -104,8 +108,97 @@
       close()
       return dialog(sourceId,draft,remove)
     }
-    button('取消',edit||removing?()=>reopen():close)
+    const cancel=button('取消',edit||removing?()=>reopen():close)
     const changed=()=>{send('changed',id);if(rev===generation)close()}
+    if(id==='codex'){
+      const modes=[
+        ['auto','自动','优先读取代理环境变量，其次使用系统静态代理。不支持 PAC。'],
+        ['manual','手动代理','仅支持本机 HTTP 代理。请填写代理软件的实际端口。'],
+        ['direct','直连','忽略环境变量和系统代理，直接连接 OpenAI。']
+      ]
+      const results={
+        connected:'连接成功，可以查询额度。',
+        login:'网络已连通，请使用 Codex CLI 登录 ChatGPT。',
+        denied:'服务拒绝访问，请检查账号权限或网络环境。',
+        limited:'请求过于频繁，请稍后重试。',
+        proxy:'通过代理连接失败，请检查代理服务和端口。',
+        network:'直连失败，请检查网络或尝试手动代理。',
+        service:'服务响应异常，请稍后重试。'
+      }
+      const row=el('div'),choices=el('div'),hint=el('small'),manual=el('div')
+      row.className='row'
+      choices.className='choices'
+      choices.setAttribute('role','group')
+      choices.setAttribute('aria-label','连接方式')
+      row.append(el('span','连接方式'),choices)
+      body.append(row,manual,hint)
+      const address=field('代理地址','http://127.0.0.1:7897','text',manual)
+      address.spellcheck=false
+      address.maxLength=64
+      address.addEventListener('input',()=>{status.textContent=''})
+      manual.hidden=true
+      let mode
+      const options=modes.map(([value,label])=>{
+        const b=el('button',label)
+        b.type='button';b.className='option';b.disabled=true
+        b.addEventListener('click',()=>{if(!b.disabled)select(value)})
+        choices.append(b)
+        return b
+      })
+      function select(value){
+        mode=value
+        manual.hidden=value!=='manual'
+        modes.forEach(([key,,description],i)=>{
+          options[i].setAttribute('aria-pressed',String(key===mode))
+          if(key===mode)hint.textContent=description
+        })
+        status.textContent=''
+      }
+      async function run(saving){
+        const config={mode,address:mode==='manual'?address.value.trim():''}
+        const local=/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})\/?$/.exec(config.address)
+        if(mode==='manual'&&(!local||Number(local[1])<1||Number(local[1])>65535)){
+          status.textContent='请输入本机 HTTP 代理地址，例如 http://127.0.0.1:7897。'
+          address.focus()
+          return
+        }
+        disable(true)
+        status.textContent=saving?'正在保存…':'正在测试连接…'
+        try{
+          if(saving){
+            savingNetwork=cancel.disabled=true
+            try{await invoke('save_codex_network',{config})}
+            finally{savingNetwork=cancel.disabled=false}
+            changed()
+          }else{
+            const result=await invoke('test_codex_network',{config})
+            status.textContent=results[result]??results.service
+          }
+        }catch{
+          status.textContent=saving?'保存失败，请检查设置后重试。':'测试失败，请检查设置后重试。'
+        }finally{disable(false)}
+      }
+      const test=button('测试连接',()=>run(false),'dialog-test')
+      const save=button('保存',()=>run(true),'dialog-save')
+      function disable(value){
+        for(const control of [...options,address,test,save])control.disabled=value
+      }
+      disable(true)
+      status.textContent='正在读取网络设置…'
+      try{
+        const config=await invoke('codex_network')
+        if(rev!==generation)return
+        address.value=config.address
+        select(config.mode)
+        disable(false)
+      }catch{
+        if(rev!==generation)return
+        select('auto')
+        disable(false)
+        status.textContent='无法读取原设置，请重新选择并保存。'
+      }
+      return
+    }
     if(removing){
       title.textContent='删除「'+removing.name+'」？'
       status.textContent=removing.url+' · 将从配置文件移除此供应商，同时清除本机 Rust 客户端保存的 Key。此操作无法撤销。'

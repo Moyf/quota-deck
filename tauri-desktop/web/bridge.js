@@ -494,6 +494,14 @@
       adaptive={...adaptiveDefaults};patch({tuning:window.QdPrefs.normalizeTuning()})
     }else if(type==='adjust')adjust(value.key,value.amount)
     else if(type==='changed'){
+      // Network settings don't change provider identity or invalidate cached charts.
+      if(value==='codex'){
+        if(!state.disconnected){
+          if(state.refreshing)reloadAfterRefresh=true
+          else await refresh()
+        }
+        return
+      }
       ++sourceGeneration
       if(state.refreshing&&!state.disconnected)reloadAfterRefresh=true
       if(value){

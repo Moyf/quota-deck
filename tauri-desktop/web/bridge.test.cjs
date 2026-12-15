@@ -679,3 +679,94 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)
 })
+
+test('Codex network drafts stay in settings; testing is read-only and save refreshes once',async()=>{
+  const {settings,dialog,calls,messages,storage,events}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources'||name==='codex_charts')return []
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_network')return {mode:'auto',address:''}
+    if(name==='test_codex_network')return 'login'
+    if(name==='save_codex_network')return args.config
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const model=await settings.read()
+  const group=model.items.find(item=>item.id==='extra').children.find(item=>item.id==='provider-codex')
+  assert.equal(group.children[0].label,'网络设置')
+  settings.select(group.children[0].key)
+  await tick()
+  const click=text=>label(dialog,text).events.click()
+  const address=label(dialog,'代理地址').children[0]
+  const before=calls.length
+  await click('手动代理')
+  for(const value of ['http://proxy.example:7897','http://user@localhost:7897','http://localhost:0','http://127.0.0.1:65536','http://[::1]:8080/path']){
+    address.value=value
+    address.events.input()
+    await click('测试连接')
+    await click('保存')
+  }
+  address.value=' http://127.0.0.1:7897 '
+  address.events.input()
+  assert.equal(calls.length,before)
+  await click('测试连接')
+  assert.equal(dialog.open,true)
+  assert.ok(label(dialog,'网络已连通，请使用 Codex CLI 登录 ChatGPT。'))
+  assert.deepEqual(structuredClone(calls.slice(before)),[['test_codex_network',{config:{mode:'manual',address:'http://127.0.0.1:7897'}}]])
+  await click('直连')
+  assert.equal(label(dialog,'网络已连通，请使用 Codex CLI 登录 ChatGPT。'),undefined)
+  await click('保存')
+  await tick()
+  assert.equal(dialog.open,false)
+  assert.deepEqual(structuredClone(calls[before+1]),['save_codex_network',{config:{mode:'direct',address:''}}])
+  assert.equal(calls.slice(before).filter(([n])=>n==='refresh').length,1)
+  assert.equal(messages.filter(m=>m.type==='changed'&&m.value==='codex').length,1)
+  assert.ok(!JSON.stringify([messages,[...storage]]).includes('7897'))
+})
+
+test('Codex test cannot overwrite a reopened dialog and errors never expose raw exceptions',async()=>{
+  let finish
+  const {settings,dialog,calls,messages}=mock(name=>{
+    if(name==='codex_network')return {mode:'manual',address:'http://[::1]:8080'}
+    if(name==='test_codex_network')return new Promise(resolve=>{finish=resolve})
+    if(name==='save_codex_network')throw 'raw internal exception'
+    assert.fail(name)
+  })
+  const open=async()=>{settings.select('codex:configure');await tick()}
+  const click=text=>label(dialog,text).events.click()
+  await open()
+  assert.equal(label(dialog,'代理地址').children[0].value,'http://[::1]:8080')
+  const pending=click('测试连接')
+  await click('保存')
+  assert.equal(calls.length,2)
+  await click('取消')
+  await open()
+  finish('connected')
+  await pending
+  assert.equal(label(dialog,'连接成功，可以查询额度。'),undefined)
+  await click('保存')
+  assert.ok(label(dialog,'保存失败，请检查设置后重试。'))
+  assert.equal(label(dialog,'raw internal exception'),undefined)
+  assert.equal(dialog.open,true)
+  assert.ok(!messages.some(m=>m.type==='changed'))
+})
+
+test('unreadable network settings can be repaired explicitly without auto-saving a default',async()=>{
+  let finish
+  const {settings,dialog,calls}=mock(name=>{
+    if(name==='codex_network')throw 'unreadable'
+    if(name==='save_codex_network')return new Promise(resolve=>{finish=resolve})
+    assert.fail(name)
+  })
+  settings.select('codex:configure')
+  await tick()
+  assert.ok(label(dialog,'无法读取原设置，请重新选择并保存。'))
+  assert.equal(calls.length,1)
+  const pending=label(dialog,'保存').events.click()
+  assert.deepEqual(structuredClone(calls.at(-1)),['save_codex_network',{config:{mode:'auto',address:''}}])
+  await label(dialog,'取消').events.click()
+  assert.equal(dialog.open,true)
+  finish({mode:'auto',address:''})
+  await pending
+  assert.equal(dialog.open,false)
+})
