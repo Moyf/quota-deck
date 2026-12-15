@@ -291,8 +291,6 @@ mod desktop {
     async fn refresh_extra_source(
         smooth_minutes: u16,
         weighted: quota_deck_forecast::WeightedOptions,
-        show_balance: bool,
-        show_rate: bool,
         interval_minutes: u64,
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
@@ -315,18 +313,12 @@ mod desktop {
         }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
-        if !show_balance && !show_rate {
-            cache.remove(&id);
-            result["charts"] = json!([]);
-            return Ok(result);
-        }
-        let mut source = result["source"].clone();
-        source["display"] = json!({"balance":show_balance, "rate":show_rate});
-        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        let dataset = cache.record(&result["source"], &result["provider"], interval_minutes);
         drop(cache);
         result["charts"] = json!(
             dataset
-                .map(|d| charts::series(d.analyze(
+                .map(|d| charts::supplier(
+                    &d,
                     providers::clock(),
                     Options {
                         smooth_minutes,
@@ -334,7 +326,7 @@ mod desktop {
                         interval_minutes,
                         ..Default::default()
                     }
-                )))
+                ))
                 .unwrap_or_default()
         );
         Ok(result)
@@ -385,7 +377,6 @@ mod desktop {
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
         interval_minutes: u64,
-        extra_display: Option<Value>,
         automatic: Option<bool>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
@@ -414,19 +405,13 @@ mod desktop {
             let (mut data, rows) =
                 quota_app::refresh::observe(&state.collector, &profile, wait_until).await;
             let minutes = data.display["sampleMinutes"].as_u64().unwrap_or(5);
-            let overrides = extra_display.unwrap_or_default();
             let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
             cache.retain(|id| rows.iter().any(|s| s.meta["id"] == id));
             let mut cards = Vec::new();
-            for mut item in rows {
-                let Some(id) = item.meta["id"].as_str().map(str::to_owned) else {
+            for item in rows {
+                let Some(id) = item.meta["id"].as_str() else {
                     continue;
                 };
-                for key in ["balance", "rate", "daily"] {
-                    if let Some(flag) = overrides[&id][key].as_bool() {
-                        item.meta["display"][key] = json!(flag);
-                    }
-                }
                 cache.record(&item.meta, &item.provider, minutes);
                 cards.push(
                     json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
@@ -464,7 +449,7 @@ mod desktop {
             let at = providers::clock();
             let mut output = json!({});
             for (id, dataset) in sources {
-                output[id] = json!(charts::series(dataset.analyze(at, options)));
+                output[id] = json!(charts::supplier(&dataset, at, options));
             }
             output
         })
