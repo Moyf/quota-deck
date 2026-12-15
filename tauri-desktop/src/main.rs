@@ -529,6 +529,7 @@ mod desktop {
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,
                 crate::weekly_report::save_weekly_png,
+                crate::weekly_report::save_weekly_csv,
                 crate::settings::widget_action,
                 crate::settings::sync_tray,
                 codex_charts,

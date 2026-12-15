@@ -320,7 +320,7 @@ function startReport() {
   }
   async function load(range) {
     const current = ++generation
-    const {light,intervalMinutes,weighted,smoothMinutes} = preferences
+    const {light,weighted,smoothMinutes} = preferences
     const byCycle = range==='cycles'
     document.documentElement.classList.toggle('light',light)
     observer.disconnect()
@@ -331,7 +331,7 @@ function startReport() {
       if (selected) caption = tab.textContent
     }
     note = range.startsWith('week')
-      ? '从各窗口本期起点向前分周。仅计连续采样实耗。'
+      ? '从各窗口本期起点向前分周，最多回看 30 天。仅计连续采样实耗。'
       : '近 30 天仅计连续采样实耗。恢复时间为首次观测时间。'
     sections = []
     main.replaceChildren()
@@ -339,7 +339,7 @@ function startReport() {
     sync()
     status.textContent = '正在计算用量…'
     try {
-      const data = await invoke('weekly_report_data',{intervalMinutes,weighted,smoothMinutes,range})
+      const data = await invoke('weekly_report_data',{weighted,smoothMinutes,range})
       if (current!==generation) return
       sections = data.map(section=>formatSection(section,byCycle))
       append(main,'p',note)

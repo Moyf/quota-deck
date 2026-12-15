@@ -429,7 +429,7 @@
   async function weeklyReport(){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{intervalMinutes:state.intervalMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+      await invoke('open_weekly_report',{smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
     } catch { state.historyNotice='无法打开上周用量';emit() }
   }
   function controls(){

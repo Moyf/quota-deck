@@ -44,7 +44,7 @@ window.quotaControls = function (host) {
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
     group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
       toggle('showLastWeek','显示上周用量'),
-      item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
+      item('weeklyReport','用量历史与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
       item('openConfig','打开配置文件',()=>shell('config')),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
