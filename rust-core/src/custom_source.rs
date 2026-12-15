@@ -137,7 +137,7 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         v,
         &[
             "id", "name", "visible", "auth", "request", "success", "slots", "display", "plan",
-            "details", "website",
+            "details", "website", "adapter",
         ],
     ) {
         return Err(INVALID);
@@ -242,6 +242,36 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
             return Err(INVALID);
         }
     }
+    if let Some(adapter) = v.get("adapter") {
+        if adapter != "deepseek-balance"
+            || url != "https://api.deepseek.com/user/balance"
+            || req["allowPrivate"] != false
+            || header != "Authorization"
+            || prefix != "Bearer "
+            || ["slots", "success", "details", "plan"]
+                .iter()
+                .any(|k| v.get(*k).is_some())
+            || v["display"]["daily"] == true
+            || v["display"]["rate"] == true
+        {
+            return Err(INVALID);
+        }
+    } else {
+        check_slots(v)?;
+    }
+    Ok(Source {
+        id,
+        name,
+        url,
+        header,
+        prefix,
+        revision: format!("{:x}", Sha256::digest(v.to_string())),
+        allow_private: req["allowPrivate"] != false,
+        config: v,
+    })
+}
+
+fn check_slots(v: &Value) -> Result<(), &'static str> {
     let slots = v["slots"]
         .as_array()
         .filter(|a| (1..=3).contains(&a.len()))
@@ -299,20 +329,54 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
             return Err(INVALID);
         }
     }
-    Ok(Source {
-        id,
-        name,
-        url,
-        header,
-        prefix,
-        revision: format!("{:x}", Sha256::digest(v.to_string())),
-        allow_private: req["allowPrivate"] != false,
-        config: v,
-    })
+    Ok(())
+}
+
+// Preserve exact amounts for labels. A plot may use f64, but no arithmetic or
+// conversion to a percentage is performed here. Reject exponents and non-ASCII.
+fn decimal(input: &str) -> bool {
+    let raw = input.strip_prefix('-').unwrap_or(input);
+    let (whole, fraction) = match raw.split_once('.') {
+        Some((_, "")) => return false,
+        Some(pair) => pair,
+        None => (raw, ""),
+    };
+    (1..=12).contains(&whole.len())
+        && fraction.len() <= 12
+        && whole.len() + fraction.len() <= 15
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|ch| ch.is_ascii_digit())
+}
+
+fn balances(rows: &Value) -> Option<Value> {
+    let rows = rows.as_array()?;
+    if !(1..=2).contains(&rows.len()) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for row in rows {
+        let currency = row["currency"].as_str()?;
+        if !matches!(currency, "CNY" | "USD") || !seen.insert(currency) {
+            return None;
+        }
+        let amount = row["total_balance"].as_str().filter(|s| decimal(s))?;
+        result.push(json!({"currency":currency, "amount":amount}));
+    }
+    Some(json!({"windows":[], "balances":result}))
 }
 
 impl Source<'_> {
     pub fn map(&self, data: &Value, now: u64) -> Result<Value, &'static str> {
+        if self.config["adapter"] == "deepseek-balance" {
+            // is_available describes API usability, not request success.
+            if !data["is_available"].is_boolean() {
+                return Err(RESPONSE);
+            }
+            return balances(&data["balance_infos"]).ok_or(RESPONSE);
+        }
         if let Some(s) = self.config.get("success") {
             let value = read(data, &s["path"]).ok_or(RESPONSE)?;
             let success = if s["truthy"] == true {
@@ -430,7 +494,7 @@ impl Source<'_> {
         Ok(result)
     }
     pub fn request_identity(&self) -> [u8; 32] {
-        let fields = json!([
+        let mut fields = json!([
             self.id,
             "GET",
             self.url,
@@ -439,6 +503,10 @@ impl Source<'_> {
             self.header,
             self.prefix
         ]);
+        // Keep existing quota authorizations intact, but never reuse one for money.
+        if self.config["adapter"] == "deepseek-balance" {
+            fields = json!(["deepseek-balance", fields]);
+        }
         Sha256::digest(fields.to_string()).into()
     }
     pub fn website(&self) -> Option<&str> {
@@ -450,12 +518,17 @@ impl Source<'_> {
         let mut canonical = self.config.clone();
         canonical.sort_all_objects();
         let view = format!("{:x}", Sha256::digest(canonical.to_string()));
-        let slots: Vec<_> = self.config["slots"].as_array().into_iter().flatten()
-            .map(|slot| json!({"id":slot["id"],"label":slot["label"]})).collect();
-        json!({"id":self.id,"name":self.name,"url":self.url,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
+        let slots: Vec<_> = self.config["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|slot| json!({"id":slot["id"],"label":slot["label"]}))
+            .collect();
+        let balance_only = self.config["adapter"] == "deepseek-balance";
+        json!({"id":self.id,"name":self.name,"balanceOnly":balance_only,"url":self.url,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
         "display":{
             "daily":self.config["display"]["daily"]==true,
-            "balance":self.config["display"]["balance"]==true,
+            "balance":self.config["display"]["balance"].as_bool().unwrap_or(balance_only),
             "rate":self.config["display"]["rate"]==true
         }})
     }
@@ -501,6 +574,123 @@ pub fn public_ipv4(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn deepseek() -> Value {
+        serde_json::from_str(include_str!("../../examples/deepseek-balance.json")).unwrap()
+    }
+
+    #[test]
+    fn deepseek_preset_requires_explicit_import_and_separate_authorization() {
+        let active = deepseek();
+        let admin = json!({"providers":[],"examples":{"deepseek":active}});
+        assert!(visible(&admin).unwrap().is_empty());
+        let mut legacy = active.clone();
+        legacy.as_object_mut().unwrap().remove("adapter");
+        legacy["slots"] = config()["slots"].clone();
+        assert_ne!(
+            parse(&active).unwrap().request_identity(),
+            parse(&legacy).unwrap().request_identity()
+        );
+    }
+
+    #[test]
+    fn deepseek_opt_in_keeps_only_amounts_in_the_original_currency() {
+        let config = json!({"providers":[deepseek(),config()]});
+        let sources = visible(&config).unwrap();
+        assert_eq!(sources.len(), 2);
+        let source = &sources[0];
+        assert!(!source.allow_private);
+        assert_eq!(source.meta()["balanceOnly"], true);
+        assert_eq!(
+            source.meta()["display"],
+            json!({"daily":false,"balance":true,"rate":false})
+        );
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../examples/deepseek-response.fixture.json"
+        ))
+        .unwrap();
+        body["debug"] = json!("synthetic-private");
+        assert_eq!(
+            source.map(&body, 0).unwrap(),
+            json!({"windows":[], "balances":[
+              {"currency":"CNY","amount":"110.00"},{"currency":"USD","amount":"0.005"}
+            ]})
+        );
+        body["is_available"] = json!(false);
+        for val in ["0", "0.00", "-0.01", "-123.123456789012"] {
+            body["balance_infos"][0]["total_balance"] = json!(val);
+            assert_eq!(source.map(&body, 0).unwrap()["balances"][0]["amount"], val);
+        }
+    }
+
+    #[test]
+    fn deepseek_rejects_unknown_currencies_duplicates_and_missing_or_unsafe_amounts() {
+        let cfg = deepseek();
+        let source = parse(&cfg).unwrap();
+        for val in [
+            json!(null),
+            json!(1),
+            json!(""),
+            json!("1."),
+            json!("1e3"),
+            json!("1.2.3"),
+            json!(" 0"),
+            json!("1234567890123"),
+            json!("0.1234567890123"),
+            json!("NaN"),
+            json!("--4"),
+            json!(".1"),
+            json!("1\n"),
+        ] {
+            let body = json!({"is_available":true,"balance_infos":[{"currency":"USD","total_balance":val}]});
+            assert_eq!(source.map(&body, 0), Err(RESPONSE));
+        }
+        let row = json!({"currency":"CNY","total_balance":"50"});
+        for invalid in [
+            json!([row, row]),
+            json!([]),
+            json!([{"currency":"EUR","total_balance":"50"}]),
+            json!([{"currency":"CNY"}]),
+        ] {
+            assert_eq!(
+                source.map(&json!({"is_available":true,"balance_infos":invalid}), 0),
+                Err(RESPONSE)
+            );
+        }
+        assert_eq!(
+            source.map(&json!({"balance_infos":[row]}), 0),
+            Err(RESPONSE)
+        );
+    }
+
+    #[test]
+    fn deepseek_adapter_rejects_unreviewed_targets_or_percentage_fields() {
+        for (path, val) in [
+            ("/adapter", json!("unsupported")),
+            (
+                "/request/url",
+                json!("https://api.example.com/user/balance"),
+            ),
+            ("/request/allowPrivate", json!(true)),
+            ("/auth/header", json!("X-API-Key")),
+            ("/auth/prefix", json!("")),
+        ] {
+            let mut cfg = deepseek();
+            *cfg.pointer_mut(path).unwrap() = val;
+            assert!(parse(&cfg).is_err());
+        }
+        for field in ["slots", "details", "plan", "success"] {
+            let mut cfg = deepseek();
+            cfg[field] = config()[field].clone();
+            assert!(parse(&cfg).is_err());
+        }
+        let mut cfg = deepseek();
+        cfg["request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allowPrivate");
+        assert!(parse(&cfg).is_err());
+    }
+
     fn config() -> Value {
         json!({"id":"example","name":"Example","auth":{"env":"EXAMPLE_KEY","header":"X-API-Key"},
         "request":{"url":"https://quota.example.org/usage"},"success":{"path":["ok"],"equals":true},
