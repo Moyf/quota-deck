@@ -56,11 +56,6 @@ pub async fn observe(
     if let Some(glm) = crate::follow::glm(&frame, now) {
         result.display["providers"]["glm"] = glm;
     }
-    // The Antigravity key appears only when the collecting window has it;
-    // owners without the client simply never publish it.
-    if let Some(antigravity) = crate::follow::antigravity(&frame, now) {
-        result.display["providers"]["antigravity"] = antigravity;
-    }
     if let Some(at) = wait_until {
         result.display["takeoverAt"] = at.into();
         result.display["historyNotice"] = "已接管采集，等待上次采集的刷新间隔结束".into();

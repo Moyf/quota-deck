@@ -127,10 +127,9 @@ impl Lease {
                 });
             }
             *frame = json!({"v":1,"minutes":minutes.clamp(1,60),
-                "glm":display(&providers["glm"],true,now),
-                "antigravity":display(&providers["antigravity"],false,now),"extra":extra});
+                "glm":display(&providers["glm"],true,now),"extra":extra});
         }
-        if let Some(at) = ["codex", "glm", "antigravity"]
+        if let Some(at) = ["codex", "glm"]
             .iter()
             .map(|id| &providers[*id])
             .filter(|p| p["data"].is_object() && p["error"].is_null() && p["stale"] != true)
@@ -192,23 +191,6 @@ pub(crate) async fn receive(profile: &Path) -> Value {
 
 pub(crate) fn glm(frame: &Value, now: u64) -> Option<Value> {
     display(&frame["glm"], true, now)
-}
-
-/// Antigravity windows cross the relay without labels; re-attach the fixed
-/// local labels here, exactly like the follower side of custom sources.
-pub(crate) fn antigravity(frame: &Value, now: u64) -> Option<Value> {
-    let mut p = display(&frame["antigravity"], false, now)?;
-    if let Some(windows) = p["data"]["windows"].as_array_mut() {
-        for w in windows {
-            let Some(id) = w["id"].as_str() else {
-                continue;
-            };
-            if let Some(label) = quota_deck_core::antigravity::window_label(id) {
-                w["label"] = json!(label);
-            }
-        }
-    }
-    Some(p)
 }
 
 pub(crate) fn extra(frame: &Value, meta: &Value, now: u64) -> Option<Value> {

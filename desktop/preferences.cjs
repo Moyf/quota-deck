@@ -1,6 +1,6 @@
 'use strict'
 
-const PROVIDER_IDS = ['glm', 'codex', 'antigravity']
+const PROVIDER_IDS = ['glm', 'codex']
 const CHART_HEIGHTS = { high: '高', medium: '中', low: '低', off: '关闭' }
 const DAILY_USAGE_MODES = { off: '关闭', percent: '%', rate: '% / h' }
 const CHART_KEYS = ['balanceChart', 'rateChart']
@@ -122,7 +122,7 @@ function normalizePreferences(value, extraIds = []) {
     predictRate: false,
     cardOpacity: 'medium',
     visible: [...ids],
-    collapsed: { glm: false, codex: false, antigravity: false },
+    collapsed: { glm: false, codex: false },
     order: [...ids]
   }
   if (!value || typeof value !== 'object') return preferences

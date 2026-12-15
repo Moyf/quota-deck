@@ -16,7 +16,7 @@ window.quotaControls = function (host) {
   const choose=(id,label,values)=>group(id,label,radios(id,values,s.preferences[id],v=>patch({[id]:v})))
   const named=items=>Object.fromEntries(Object.entries(items).map(([id,p])=>[id,p.label]))
   const p=s.preferences, mode=host.mode, tuning=host.tuning
-  const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],['antigravity','Google Antigravity'],...host.sources.map(x=>[x.id,x.name])]
+  const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],['_antigravity','Google Antigravity'],...host.sources.map(x=>[x.id,x.name])]
   const visible=(id,label)=>check('visible-'+id,label,p.visible.includes(id),()=>patch({
     visible:p.visible.includes(id)?p.visible.filter(k=>k!==id):[...p.visible,id]
   }),!p.visible.includes(id)||p.visible.length>1)
@@ -29,11 +29,11 @@ window.quotaControls = function (host) {
       /429/.test(error)?'请求过于频繁':/超时|未运行/.test(error)?'请求超时':/未检测到/.test(error)?'客户端未启动':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
       provider?.data ? {kind:'ok',text:'已连接',updated:provider.dataAt?window.QuotaFormat.formatClock(provider.dataAt):null} :
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
-      id==='antigravity'&&!provider&&!s.refreshing?{kind:'idle',text:'未安装'}:
+      id==='_antigravity'&&!p.visible.includes(id)?{kind:'idle',text:'开启后读取本机客户端额度'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
   const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
-  for(const [id,label] of [['glm','GLM'],['codex','Codex'],['antigravity','Antigravity']]){
+  for(const [id,label] of [['glm','GLM'],['codex','Codex'],['_antigravity','Antigravity']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
     notices.push(label+'：'+(error.length>48?error.slice(0,48)+'…':error))
@@ -50,10 +50,24 @@ window.quotaControls = function (host) {
         {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
       ]),
       item('openConfig','打开配置文件',()=>shell('config')),
+      group('provider-_antigravity','Google Antigravity',
+        [['balance','余额线'],['rate','消耗线']].map(([key,label])=>{
+          const source={id:'_antigravity',display:{balance:true,rate:true}}
+          const enabled=displayFor(source)[key]
+          return check(source.id+':'+key,label,enabled,()=>setDisplay(source,key,!enabled))
+        })),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
         const {id,name}=source
         const option=(key,label,fn,enabled)=>({...item(id+':'+key,label,fn,enabled),id:key})
         const view=displayFor(source)
+        const plots=host.plots.get(id)??[]
+        const hasCycle=plots.some(plot=>plot.naturalDay)
+        const natural=host.overrides.get(id)?.naturalDay===true || !hasCycle
+        const weekly=!natural && plots.some(plot=>plot.naturalDay && plot.end-plot.start===7*86400000)
+        const period=(key,label,active,enabled)=>({
+          ...option('period:'+key,label,()=>setDisplay(source,'naturalDay',key==='day'),enabled),
+          type:'radio',checked:active
+        })
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
           option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
@@ -61,7 +75,13 @@ window.quotaControls = function (host) {
           }),!s.observer),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
-            ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
+            group('chartPeriod','图表周期',[
+              period('cycle','重置周期',!natural,hasCycle),
+              period('day','自然日',natural,true)
+            ]),
+            check(id+':daily',weekly?'按天分隔':'按天分隔（仅限周重置图）',
+              weekly && view.daily,()=>setDisplay(source,'daily',!view.daily),weekly),
+            ...[['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
           ])

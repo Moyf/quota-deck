@@ -5,7 +5,20 @@
   const appWindow = window.__TAURI__?.window?.getCurrentWindow()
   const directions = { n:'North', s:'South', w:'West', e:'East', ne:'NorthEast', nw:'NorthWest', se:'SouthEast', sw:'SouthWest' }
   const listeners = new Set()
-  const { normalizePreferences, applyPreferencesPatch } = window.QdPrefs
+  // External JSON IDs must start with a letter. Keep pre-existing custom
+  // 'antigravity' entries distinct, and leave Electron's built-ins untouched.
+  const localId='_antigravity'
+  window.QdPrefs.PROVIDER_IDS.push(localId)
+  const { applyPreferencesPatch } = window.QdPrefs
+  function normalizePreferences(values, extras) {
+    const pref=window.QdPrefs.normalizePreferences(values,extras)
+    // An invalid saved list otherwise falls back to *all* built-ins.
+    if (!Array.isArray(values?.visible) || !values.visible.includes(localId)) {
+      pref.visible=pref.visible.filter(id=>id!==localId)
+      if(!pref.visible.length)pref.visible=['codex']
+    }
+    return pref
+  }
 
   const dark = matchMedia('(prefers-color-scheme: dark)')
   const storeKey = 'quota-deck-rust-display-v1'
@@ -60,6 +73,31 @@
     return Object.fromEntries(['daily','balance','rate'].map(k=>[k,
       typeof values?.[k] === 'boolean' ? values[k] : source.display?.[k] === true]))
   }
+  const localSource={id:localId,display:{balance:true,rate:true}}
+  let localGeneration=0
+  function forgetLocal() {
+    ++localGeneration
+    clearExtra(localId)
+    delete state.extraCharts[localId]
+  }
+  async function refreshLocal(){
+    if(state.demo||state.observer||state.disconnected||!state.preferences.visible.includes(localId))return
+    const generation=++localGeneration
+    try{
+      const row=await invoke('refresh_antigravity',{intervalMinutes:state.intervalMinutes,
+        smoothMinutes:state.preferences.tuning.smoothMinutes,weighted:tuning()})
+      if(generation!==localGeneration)return
+      extraPlots.set(localId,row.charts??[])
+      state.providers[localId]=row.provider
+      extraResults.set(localId,row.provider)
+    }catch(error){
+      if(generation!==localGeneration)return
+      clearExtra(localId)
+      state.providers[localId]={data:null,error:typeof error==='string'?error:'本机 Antigravity 查询失败'}
+    }
+    chart()
+    emit()
+  }
   function clearExtra(id) {
     extraResults.delete(id)
     extraPlots.delete(id)
@@ -83,10 +121,9 @@
     for (let i=0;i<enabled.length;i+=4) {
       await Promise.all(enabled.slice(i,i+4).map(async source=>{
         try {
-          const display = displayFor(source)
           const result = await invoke('refresh_extra_source', {
             id:source.id, revision:source.revision, intervalMinutes:state.intervalMinutes,
-            smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning(), showBalance:display.balance, showRate:display.rate
+            smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning()
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
           extraResults.set(source.id,result.provider)
@@ -122,6 +159,7 @@
     state.observer = false
     state.takeoverAt = null
     liveEpoch += 1
+    forgetLocal()
     extraResults.clear()
     extraPlots.clear()
     state.extraProviders = []
@@ -178,8 +216,11 @@
     }
     // Only authorized sources can supply readings or measured chart data.
     const active=new Set(['codex','glm',...state.extraProviders.map(x=>x.id)])
-    // The Antigravity card exists only when the local client reports quota.
-    if(state.providers?.antigravity)active.add('antigravity')
+    active.add(localId)
+    if(result.preferences.visible.includes(localId)) {
+      result.extraProviders.push({id:localId,name:'Google Antigravity',
+        display:displayFor(localSource),dailyWindowIds:['gemini_weekly','claude_gpt_weekly']})
+    }
     result.preferences.order=result.preferences.order.filter(id=>active.has(id))
     result.preferences.visible=result.preferences.visible.filter(id=>active.has(id))
     if(!result.preferences.visible.length)result.preferences.visible=['codex']
@@ -198,9 +239,21 @@
     publish()
   }
   function chart() {
-    state.extraCharts = Object.fromEntries(state.extraProviders.map(s => [
-      s.id, s.display.balance || s.display.rate ? (extraPlots.get(s.id) ?? []).map(plot=>({...plot,owner:s.id})) : []
-    ]))
+    state.extraCharts = Object.fromEntries(state.extraProviders.map(s => {
+      const byDay = extraDisplay.get(s.id)?.naturalDay === true
+      const plots = extraPlots.get(s.id) ?? []
+      s.dailyWindowIds = s.display.daily && !byDay ? plots.filter(
+        plot => plot.naturalDay && plot.end - plot.start === 7 * 86400000
+      ).map(plot => plot.id) : []
+      const visible = s.display.balance || s.display.rate
+      return [s.id, visible ? plots.map(({naturalDay,...cycle}) => ({
+        ...(byDay && naturalDay ? naturalDay : cycle), owner:s.id
+      })) : []]
+    }))
+    const local=displayFor(localSource)
+    if((local.balance||local.rate)&&state.preferences.visible.includes(localId)&&extraPlots.has(localId)) {
+      state.extraCharts[localId]=extraPlots.get(localId).map(({naturalDay,...plot})=>({...plot,owner:localId}))
+    }
   }
 
   // Only compute from the current native snapshot. Ignore late results after
@@ -238,10 +291,12 @@
   async function replotSuppliers() {
     if (state.disconnected || !extraPlots.size) return
     const version = chartVersion, epoch = liveEpoch
+    const requested = new Map(extraPlots)
     const datasets = await invoke('supplier_charts', {smoothMinutes:state.preferences.tuning.smoothMinutes,weighted:tuning(),intervalMinutes:state.intervalMinutes}).catch(()=>null)
     if (!datasets || version !== chartVersion || epoch !== liveEpoch || state.disconnected) return
     for (const [id, rows] of Object.entries(datasets)) {
-      if (extraPlots.has(id)) extraPlots.set(id,rows)
+      // A delayed drawing must not reinstate an old source revision or erase a newer reading.
+      if (requested.has(id) && extraPlots.get(id) === requested.get(id)) extraPlots.set(id,rows)
     }
     chart()
   }
@@ -284,19 +339,20 @@
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
         state.charts = []
       } else {
-        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,extraDisplay:Object.fromEntries(extraDisplay),automatic:automatic===true})
+        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,automatic:automatic===true})
         if (r.observer && Number.isSafeInteger(r.takeoverAt)) state.takeoverAt=r.takeoverAt
         const wasFollowing = state.observer
         state.observer = r.observer === true
         if (state.observer || wasFollowing) {
+          forgetLocal()
           extraResults.clear()
           extraPlots.clear()
           state.extraProviders = []
           if (state.observer) {
             for (const {provider,...source} of r.followed ?? []) {
-              state.extraProviders.push(source)
+              state.extraProviders.push({...source,display:displayFor(source)})
               extraResults.set(source.id,provider)
-              if (source.display?.balance || source.display?.rate) extraPlots.set(source.id,[])
+              extraPlots.set(source.id,[])
             }
             state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(s=>s.id))
           }
@@ -317,13 +373,16 @@
         await replot()
         chart()
         emit()
-        if (state.observer) await replotSuppliers()
-        else await refreshExtras()
+        if (state.observer) {
+          if(state.preferences.visible.includes(localId))state.providers[localId]={data:null,error:'仅在主采集窗口提供 Antigravity 额度'}
+          await replotSuppliers()
+        } else await Promise.all([refreshExtras(),refreshLocal()])
       }
       // Replotting or displaying stale data does not advance its acquisition time.
       state.fetchedAt = Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
     } catch {
       if (state.observer) { extraResults.clear(); extraPlots.clear(); state.extraProviders=[] }
+      forgetLocal()
       // Don't retain a previous account after an unsuccessful refresh.
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null
@@ -367,6 +426,23 @@
   function patch(update) {
     const previous=state.preferences
     state.preferences=applyPreferencesPatch(previous,update,knownSources.map(s=>s.id))
+    // A patch unrelated to visibility must not enable discovery by fallback
+    // when the only previous custom source disappears.
+    if(!previous.visible.includes(localId)&&!update?.visible?.includes?.(localId)) {
+      state.preferences.visible=state.preferences.visible.filter(id=>id!==localId)
+      if(!state.preferences.visible.length)state.preferences.visible=['codex']
+    }
+    if(previous.visible.includes(localId)!==state.preferences.visible.includes(localId)){
+      if(!state.preferences.visible.includes(localId)){
+        forgetLocal()
+        void invoke('clear_charts',{id:localId}).catch(()=>{})
+      }else if(state.observer){
+        state.providers[localId]={data:null,error:'仅在主采集窗口提供 Antigravity 额度'}
+      }else if(!state.disconnected){
+        if(state.refreshing)reloadAfterRefresh=true
+        else void refreshLocal()
+      }
+    }
     persisted()
     // Low/medium/high are heights, not different data sets. Keep the existing
     // charts mounted rather than producing a short, empty intermediate frame.
@@ -386,6 +462,11 @@
     state.previewNextWeek = false
     weeklyOffset = 0
     if (!received || typeof received !== 'object') return
+    // An imported Electron layout never grants/revokes local collection.
+    if(Array.isArray(received.visible)){
+      received.visible=received.visible.filter(id=>id!==localId)
+      if(state.preferences.visible.includes(localId))received.visible.push(localId)
+    }
     const order = received.order
     const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
     if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
@@ -420,7 +501,7 @@
     state.configNotice=Array.isArray(sources)?null:configFailure
     if(!Array.isArray(sources))return
     knownSources=sources
-    const ids=new Set(sources.map(s=>s.id))
+    const ids=new Set([localId,...sources.map(s=>s.id)])
     for(const id of extraDisplay.keys())if(!ids.has(id))extraDisplay.delete(id)
     state.extraProviders=state.extraProviders.filter(s=>ids.has(s.id))
     state.preferences=normalizePreferences(saved.preferences && !sourceGeneration && !hasSnapshot && !state.fetchedAt ?
@@ -440,10 +521,8 @@
     const next=displayFor(source)
     const card=state.extraProviders.find(x=>x.id===id)
     if(card)card.display=next
-    if(!next.balance&&!next.rate){
-      extraPlots.delete(id)
-      void invoke('clear_charts',{id}).catch(()=>{})
-    }
+    // chart() masks hidden plots. Keep the last drawing for instant re-enable;
+    // revocation, revision changes and disconnect still invalidate it.
     persisted();chart();emit()
   }
   function adjust(key,value){
@@ -486,7 +565,7 @@
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
-      tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
+      tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
@@ -515,7 +594,7 @@
     for(const id of state.preferences.visible){
       const p=state.providers[id]
       const w=p?.data?.tokenWindow||p?.data?.weeklyWindow||p?.data?.windows?.[0]
-      const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
+      const name=id==='glm'?'GLM':id==='codex'?'Codex':id===localId?'Antigravity':knownSources.find(x=>x.id===id)?.name
       if(!name)continue
       let value=p?.error?'离线':state.disconnected?'未连接':'…'
       if(Number.isFinite(w?.usedPercent)){

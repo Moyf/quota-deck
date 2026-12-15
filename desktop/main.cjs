@@ -99,8 +99,6 @@ let dockTimer = null
 let foldTimer = null
 let alwaysOnTop = true
 let preferences = normalizePreferences(null)
-// Antigravity 采集只在 Tauri 客户端（Rust 后端）实现；Electron 后端不采集，设置页与托盘不展示该行。
-const SUPPORTED_PROVIDER_IDS = PROVIDER_IDS.filter((id) => id !== 'antigravity')
 let providers = { glm: { data: null, error: null, needsAuthorization: true }, codex: null }
 let extraProviders = []
 let blockedExtraIds = new Set()
@@ -1043,7 +1041,7 @@ function menuTemplate({ forSettings = false } = {}) {
     { type: 'separator' },
     {
       id: 'visible', label: '显示供应商',
-      submenu: [...SUPPORTED_PROVIDER_IDS, ...extraIds()].map((id) => ({
+      submenu: [...PROVIDER_IDS, ...extraIds()].map((id) => ({
         id: 'visible-' + id, label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
         type: 'checkbox',
         checked: effectiveVisible(preferences.visible, extraProviders).includes(id),
@@ -1259,7 +1257,7 @@ function settingsModel(actions = new Map()) {
   return {
     theme: resolvedTheme(), refreshing, items: describe(menuTemplate({ forSettings: true })),
     page: settingsView.page, chartPage: settingsView.chartPage,
-    statuses: Object.fromEntries([...SUPPORTED_PROVIDER_IDS, ...extraIds()].map(id => [id, providerStatus(id, providers[id])])),
+    statuses: Object.fromEntries([...PROVIDER_IDS, ...extraIds()].map(id => [id, providerStatus(id, providers[id])])),
     version: require('../package.json').version, repositoryUrl,
     appearance: { ...appearanceValues(preferences), edgeLength },
     ranges: { ...APPEARANCE_RANGES, edgeLength: EDGE_LENGTH },
@@ -1931,7 +1929,7 @@ async function runDragSmoke() {
       'losing pointer capture must not end the drag'
     )
     await pull(await aboveMiddle('glm'))
-    await probeWhen('p => p.order.join() === "codex,glm,antigravity" && p.dom.cardOrder.join() === "codex,glm"')
+    await probeWhen('p => p.order.join() === "codex,glm" && p.dom.cardOrder.join() === "codex,glm"')
 
     const title = await center('[data-provider="glm"] .card-head')
     const target = { x: title.x - 28, y: title.y }
@@ -2327,8 +2325,7 @@ async function runSmoke() {
   nativeTheme.themeSource = originalThemeSource
   selectTheme(0)
   await probeWhen('p => p.theme === "dark"')
-  // 演示数据没有 Antigravity，其卡片保持隐藏，DOM 只渲染 glm 与 codex。
-  expect('dom order', JSON.stringify(probe.dom.cardOrder), JSON.stringify(['glm', 'codex']))
+  expect('dom order', JSON.stringify(probe.dom.cardOrder), JSON.stringify(PROVIDER_IDS))
   expect('glm used', probe.glm.used, 47)
   expect('glm level', probe.glm.level, 'lite')
   expect('glm error', probe.glm.error, null)
@@ -2521,21 +2518,21 @@ async function runSmoke() {
   setPreferences({ collapsed: { glm: true } })
   const collapsedProbe = await probeWhen('p => p.collapsed.glm === true && p.dom.glmCollapsed === true')
   expect('glm collapsed', collapsedProbe.dom.glmCollapsed, true)
-  // 调整卡片顺序：order 必须是完整排列；antigravity 无数据不渲染。
-  setPreferences({ order: ['codex', 'antigravity', 'glm'] })
-  const wantedOrder = JSON.stringify(['codex', 'antigravity', 'glm'])
-  const wantedDom = JSON.stringify(['codex', 'glm'])
+  // 调整卡片顺序。
+  setPreferences({ order: ['codex', 'glm'] })
+  const wantedOrder = JSON.stringify(['codex', 'glm'])
+  const wantedLiteral = JSON.stringify(wantedOrder)
   const orderedProbe = await probeWhen(
-    `p => JSON.stringify(p.order) === ${JSON.stringify(wantedOrder)} && JSON.stringify(p.dom.cardOrder) === ${JSON.stringify(wantedDom)}`
+    `p => JSON.stringify(p.order) === ${wantedLiteral} && JSON.stringify(p.dom.cardOrder) === ${wantedLiteral}`
   )
-  expect('reordered dom', JSON.stringify(orderedProbe.dom.cardOrder), wantedDom)
+  expect('reordered dom', JSON.stringify(orderedProbe.dom.cardOrder), wantedOrder)
   setPreferences({ collapsed: { glm: false } })
   await probeWhen('p => p.collapsed.glm === false && p.dom.glmCollapsed === false')
   // 回归：局部偏好更新（折叠/展开）不得重置已保存的卡片顺序。
   expect(
     'order survives partial update',
     JSON.stringify(orderedProbe.order),
-    JSON.stringify(['codex', 'antigravity', 'glm'])
+    JSON.stringify(['codex', 'glm'])
   )
   expect('countdown text', QuotaFormat.formatCountdown(3725000), '1小时02分')
   await captureSmokeOutput()
@@ -2552,7 +2549,7 @@ async function runSmoke() {
   const after = await fs.readFile(historyFile, 'utf8')
   assert.ok(after.startsWith(before), 'refresh appends to existing history')
   const added = after.slice(before.length).trim().split('\n').map((line) => JSON.parse(line))
-  assert.deepEqual(added.map((record) => record.provider).sort(), process.platform === 'linux' ? ['glm'] : [...SUPPORTED_PROVIDER_IDS].sort())
+  assert.deepEqual(added.map((record) => record.provider).sort(), process.platform === 'linux' ? ['glm'] : [...PROVIDER_IDS].sort())
   for (const record of added) {
     const provider = providers[record.provider]
     assert.equal(record.timestampMs, provider.dataAt)

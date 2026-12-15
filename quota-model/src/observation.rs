@@ -30,9 +30,11 @@ pub struct Capabilities {
 impl Source {
     /// Capabilities describe semantics, never user preferences or sample quality.
     pub fn capabilities(self, meter: &crate::Meter) -> Capabilities {
+        // Custom JSON mappings accept windows up to 366 days. Codex remains weekly at most.
+        let max_period = if self == Self::Custom { 366 * 86_400_000 } else { WEEK };
         let history = self != Self::Glm
             && meter.id.as_deref().is_some_and(|id| !id.is_empty())
-            && meter.period_ms.is_some_and(|p| (1..=WEEK).contains(&p))
+            && meter.period_ms.is_some_and(|p| (1..=max_period).contains(&p))
             && crate::history::Span::for_meter(meter, false).is_some();
         let scoped = history && self == Self::Codex;
         Capabilities {

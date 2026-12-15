@@ -82,6 +82,51 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
         .collect()
 }
 
+// Ship both measured views from the same immutable sampling snapshot. The host
+// can change one provider's axis without querying it again or dropping history.
+pub fn supplier(dataset: &Dataset, now: u64, options: Options) -> Vec<Value> {
+    let mut cycles = series(dataset.analyze(now, options));
+    let days = series(dataset.natural_day(now, options));
+    days.into_iter()
+        .map(|mut day| {
+            day["calendar"] = json!(true);
+            day["weekOffset"] = Value::Null;
+            if let Some(index) = cycles.iter().position(|c| {
+                c["id"] == day["id"]
+                    && c["start"].as_u64().is_some_and(|t| t <= now)
+                    && c["end"].as_u64().is_some_and(|t| now < t)
+            }) {
+                let mut cycle = cycles.swap_remove(index);
+                cycle["naturalDay"] = day;
+                cycle
+            } else {
+                day
+            }
+        })
+        .collect()
+}
+
+// An underscore cannot occur in an external supplier ID. Keep the native
+// session fingerprint out of all return values, the follow relay and disk.
+pub const AG_ID: &str = "_antigravity";
+pub fn record_antigravity(
+    cache: &mut quota_app::supplier::Suppliers,
+    provider: &Value,
+    scope: Option<&[u8; 32]>,
+    interval: u64,
+) -> Option<std::sync::Arc<Dataset>> {
+    let Some(scope) = scope else {
+        cache.remove(AG_ID);
+        return None;
+    };
+    // A missing bucket is an explicit interruption, not merely a longer
+    // polling interval. Never interpolate through it, even at gapFactor 5.
+    let ids: Vec<_> = provider["data"]["windows"].as_array()?.iter()
+        // A newly reported reset must not retroactively anchor old samples.
+        .filter_map(|w| Some((w["id"].as_str()?, w["resetAt"].is_u64()))).collect();
+    cache.record(&json!({"id":AG_ID,"revision":[scope,ids]}), provider, interval)
+}
+
 pub fn codex(
     snapshot: &Dataset,
     mode: Mode,
@@ -108,6 +153,119 @@ pub fn codex(
 mod tests {
     use super::*;
     use quota_model::history::WEEK;
+
+    #[test]
+    fn antigravity_four_independent_series_identity_and_resetless_fallback() {
+        use chrono::{Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .single().unwrap().timestamp_millis() as u64;
+        let ids = ["gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"];
+        let mut cache = quota_app::supplier::Suppliers::default();
+        let mut plots = vec![];
+        for i in 0..=8 {
+            let t = now - (8-i)*300_000;
+            let windows: Vec<_> = ids.iter().enumerate().map(|(k,id)| {
+                let period = if k % 2 == 0 {18_000_000} else {WEEK};
+                json!({"id":id,"label":id,"periodMs":period,
+                   "resetAt": if k == 3 {None} else {Some(now+3_600_000)},
+                   "usedPercent": 10*k as u64+i})
+            }).collect();
+            let provider = json!({"dataAt":t, "data":{"windows":windows}});
+            let scope = if i == 8 { [2;32] } else { [1;32] };
+            if i == 0 {
+                assert!(record_antigravity(&mut cache,&provider,None,5).is_none());
+                assert!(!cache.datasets().contains_key(AG_ID));
+            }
+            let data = record_antigravity(&mut cache,&provider,Some(&scope),5).unwrap();
+            plots = supplier(&data,now,Options::default());
+            assert_eq!(plots.len(),4);
+            for (k, id) in ids.iter().enumerate() {
+                let series = plots.iter().find(|plot| plot["id"] == *id).unwrap();
+                assert_eq!(series["calendar"] == true,k==3);
+                let points = series["balance"][0].as_array().unwrap();
+                assert_eq!(points.len(),if i == 8 {1} else {(i+1) as usize});
+                assert_eq!(points.last().unwrap()[0],t);
+                assert!((points.last().unwrap()[1].as_f64().unwrap() - (100-10*k as u64-i) as f64).abs()<0.001);
+                if i == 7 { assert!(series["rate"][0][0][1].as_f64().unwrap() > 0.); }
+            }
+        }
+        assert!(!plots.is_empty());
+        assert!(!cache.datasets().contains_key("antigravity"));
+        assert!(cache.datasets().contains_key(AG_ID));
+        // Missing windows and both reset-mode transitions break continuity.
+        for (i,reset) in [Some(now+3_600_000),None,Some(now+3_600_000)].iter().enumerate() {
+            let t = now + (i as u64+1)*300_000;
+            let partial = json!({"dataAt":t,"data":{"windows":[{
+                "id":"gemini_5h","label":"Gemini","periodMs":18_000_000,
+                "resetAt":reset,"usedPercent":12+i
+            }]}});
+            let short = record_antigravity(&mut cache,&partial,Some(&[2;32]),5).unwrap();
+            let short = supplier(&short,t,Options::default());
+            assert_eq!(short.len(),1);
+            assert_eq!(short[0]["balance"][0].as_array().unwrap().len(),1);
+        }
+        assert!(record_antigravity(&mut cache,&json!({}),None,5).is_none());
+        assert!(!cache.datasets().contains_key(AG_ID));
+    }
+
+    #[test]
+    fn supplier_days_need_no_reset_and_never_imply_a_budget() {
+        use chrono::{Local, TimeZone};
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis() as u64;
+        let data = |used| {
+            json!({"windows":[
+                {"id":"free","label":"No cycle","usedPercent":used},
+                {"id":"month","label":"Month","periodMs":30 * 86_400_000u64,"resetAt":now + WEEK,"usedPercent":used}
+            ]})
+        };
+        let rows: Vec<_> = [(86400u64,5),(5400,4),(5100,5),(4800,6),(4500,7),(4200,8),(3900,9),(3600,10),(3300,11),(3000,12),(2700,1),(300,3),(0,4)]
+            .into_iter().map(|(ago, used)| json!({"timestampMs":now-ago*1000,"sampleIntervalMs":300000,"data":data(used)})).collect();
+        let dataset = Dataset::custom(&json!({"dataAt":now,"data":data(4)}), &rows);
+        let out = supplier(&dataset, now, Default::default());
+        let day = &out[0];
+        assert_eq!(day["calendar"], true);
+        assert_eq!(
+            day["start"],
+            Local
+                .with_ymd_and_hms(2026, 12, 15, 0, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            day["end"],
+            Local
+                .with_ymd_and_hms(2026, 12, 16, 0, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            day["balance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_array().unwrap().len())
+                .collect::<Vec<_>>(),
+            vec![9, 1, 2]
+        );
+        assert!(!day["rate"].as_array().unwrap().is_empty());
+        assert_eq!(day["resets"], json!([]));
+        for key in [
+            "backfill",
+            "projection",
+            "recommended",
+            "budget",
+            "weekOffset",
+        ] {
+            assert!(day[key].is_null());
+        }
+        assert_eq!(out[1]["end"], now + WEEK);
+        assert_eq!(out[1]["naturalDay"]["balance"], day["balance"]);
+        let tomorrow = supplier(&dataset, now + 86_400_000, Default::default());
+        assert_eq!(tomorrow[0]["balance"], json!([]));
+    }
 
     #[test]
     fn cycle_boundary_uses_previous_reading_only_for_the_marker() {

@@ -50,6 +50,7 @@ mod desktop {
         following: AtomicBool,
         pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
+        local_epoch: std::sync::atomic::AtomicU64,
     }
     pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
         let state = app.state::<AppState>();
@@ -152,7 +153,7 @@ mod desktop {
             .lock()
             .map_err(|_| "供应商图表不可用")?
             .retain(|id| {
-                sources
+                (id == crate::charts::AG_ID && !following) || sources
                     .iter()
                     .any(|s| s["id"] == id && (following || s["saved"] == true))
             });
@@ -287,12 +288,49 @@ mod desktop {
         invalidate_source(&app, &id);
         Ok(())
     }
+    // Do not join local discovery into the Codex/GLM refresh. A disabled,
+    // simulated or following window must never collect from the local client.
+    #[tauri::command]
+    async fn refresh_antigravity(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, AppState>,
+        smooth_minutes: u16,
+        weighted: quota_deck_forecast::WeightedOptions,
+        interval_minutes: u64,
+    ) -> Result<Value, &'static str> {
+        if window.label() != "main" || smoke_test() || state.following.load(Ordering::Acquire)
+            || state.collector.active().is_none()
+        {
+            return Err("请在主采集窗口启用 Antigravity");
+        }
+        let epoch = state.local_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let result = quota_deck_rust::antigravity::read_quota().await;
+        let (provider, data) = {
+            let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+            if epoch != state.local_epoch.load(Ordering::Acquire)
+                || state.following.load(Ordering::Acquire) || state.collector.active().is_none()
+            {
+                return Err("Antigravity 查询已取消");
+            }
+            let observation = result.inspect_err(|_| cache.remove(charts::AG_ID))?;
+            let mut provider = providers::sample(Ok(observation.data));
+            if observation.scope.is_none() {
+                provider["historyUnavailable"] = json!(true);
+            }
+            let data = charts::record_antigravity(&mut cache, &provider, observation.scope.as_ref(), interval_minutes);
+            (provider, data)
+        };
+        let plots = data.map(|d| charts::supplier(&d, providers::clock(), Options {
+            smooth_minutes, weighted, interval_minutes: interval_minutes.clamp(1,60),
+            ..Default::default()
+        })).unwrap_or_default();
+        Ok(json!({"provider":provider, "charts":plots}))
+    }
+
     #[tauri::command]
     async fn refresh_extra_source(
         smooth_minutes: u16,
         weighted: quota_deck_forecast::WeightedOptions,
-        show_balance: bool,
-        show_rate: bool,
         interval_minutes: u64,
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
@@ -315,18 +353,12 @@ mod desktop {
         }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
-        if !show_balance && !show_rate {
-            cache.remove(&id);
-            result["charts"] = json!([]);
-            return Ok(result);
-        }
-        let mut source = result["source"].clone();
-        source["display"] = json!({"balance":show_balance, "rate":show_rate});
-        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        let dataset = cache.record(&result["source"], &result["provider"], interval_minutes);
         drop(cache);
         result["charts"] = json!(
             dataset
-                .map(|d| charts::series(d.analyze(
+                .map(|d| charts::supplier(
+                    &d,
                     providers::clock(),
                     Options {
                         smooth_minutes,
@@ -334,7 +366,7 @@ mod desktop {
                         interval_minutes,
                         ..Default::default()
                     }
-                )))
+                ))
                 .unwrap_or_default()
         );
         Ok(result)
@@ -385,7 +417,6 @@ mod desktop {
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
         interval_minutes: u64,
-        extra_display: Option<Value>,
         automatic: Option<bool>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
@@ -402,6 +433,7 @@ mod desktop {
                 Turn::WaitUntil(at) => (None, Some(at)),
             };
         if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
+            state.local_epoch.fetch_add(1, Ordering::AcqRel);
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
         let mut data = if let Some(lease) = lease {
@@ -414,19 +446,13 @@ mod desktop {
             let (mut data, rows) =
                 quota_app::refresh::observe(&state.collector, &profile, wait_until).await;
             let minutes = data.display["sampleMinutes"].as_u64().unwrap_or(5);
-            let overrides = extra_display.unwrap_or_default();
             let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
             cache.retain(|id| rows.iter().any(|s| s.meta["id"] == id));
             let mut cards = Vec::new();
-            for mut item in rows {
-                let Some(id) = item.meta["id"].as_str().map(str::to_owned) else {
+            for item in rows {
+                let Some(id) = item.meta["id"].as_str() else {
                     continue;
                 };
-                for key in ["balance", "rate", "daily"] {
-                    if let Some(flag) = overrides[&id][key].as_bool() {
-                        item.meta["display"][key] = json!(flag);
-                    }
-                }
                 cache.record(&item.meta, &item.provider, minutes);
                 cards.push(
                     json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
@@ -464,7 +490,7 @@ mod desktop {
             let at = providers::clock();
             let mut output = json!({});
             for (id, dataset) in sources {
-                output[id] = json!(charts::series(dataset.analyze(at, options)));
+                output[id] = json!(charts::supplier(&dataset, at, options));
             }
             output
         })
@@ -507,6 +533,9 @@ mod desktop {
         id: Option<String>,
     ) -> Result<(), &'static str> {
         let mut suppliers = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+        if id.as_deref().is_none_or(|id| id == charts::AG_ID) {
+            state.local_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(id) = id {
             suppliers.remove(&id);
         } else {
@@ -587,6 +616,7 @@ mod desktop {
                 following: AtomicBool::new(false),
                 snapshot: Mutex::default(),
                 suppliers: Mutex::default(),
+                local_epoch: Default::default(),
             })
             .invoke_handler(tauri::generate_handler![
                 refresh,
@@ -625,6 +655,7 @@ mod desktop {
                 authorize_extra_source,
                 clear_extra_source,
                 open_extra_website,
+                refresh_antigravity,
                 refresh_extra_source
             ]);
         #[cfg(not(target_os = "macos"))]
