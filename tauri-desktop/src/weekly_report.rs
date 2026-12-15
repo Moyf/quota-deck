@@ -107,7 +107,7 @@ fn sections(
             let cycles: Vec<_> = data
                 .cycles
                 .iter()
-                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"partial":c.partial,"reset":c.reset}))
+                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"reset":c.reset}))
                 .collect();
             Some(json!({
                 "title": title, "range": interval, "start": span.start, "end": span.end,
@@ -214,7 +214,7 @@ impl Format {
         }
     }
     fn accepts(self, bytes: &[u8]) -> bool {
-        const HEADER: &str = "\u{feff}窗口,记录,起始时间,结束时间,实耗(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注\r\n";
+        const HEADER: &str = "\u{feff}窗口,记录,起始时间,结束时间,用量(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注\r\n";
         match self {
             Self::Png => {
                 bytes.len() <= 16 * 1024 * 1024
@@ -402,6 +402,33 @@ mod tests {
     }
 
     #[test]
+    fn cycle_readings_and_time_attributed_consumption_are_distinct() {
+        let reset = 1_800_000_000_000u64;
+        let row = |at: u64, deadline: u64, used: u32| {
+            json!({"provider":"codex","timestampMs":at,"sampleIntervalMs":300_000,
+                "data":{"windows":[{"id":"weekly","periodMs":WEEK,
+                    "resetAt":deadline,"usedPercent":used}]}})
+        };
+        let last = row(reset + 900_000, reset + WEEK, 70);
+        let data = Dataset::codex(&json!({
+            "providers":{"codex":{"data":last["data"]}},
+            "history":[row(reset-600_000,reset,80), row(reset+600_000,reset+WEEK,4), last]
+        }));
+        let report = sections(&data, reset + 900_000, "cycles", 20, Default::default());
+        let section = &report[0];
+        assert_eq!(section["cycles"][0]["used"], 80.);
+        assert_eq!(section["cycles"][0]["end"], reset - 600_000);
+        assert_eq!(section["cycles"][1]["used"], 70.);
+        assert_eq!(section["cycles"][1]["reset"], true);
+        let days = section["days"].as_array().unwrap();
+        assert_eq!(
+            days.iter().filter_map(|d| d["used"].as_f64()).sum::<f64>(),
+            66.
+        );
+        assert_eq!(section["balance"][1][0][1], 96.);
+    }
+
+    #[test]
     fn range_is_bounded_and_month_uses_local_dates() {
         let now = 1_800_000_000_000;
         let meter = Meter {
@@ -425,7 +452,7 @@ mod tests {
 
     #[test]
     fn export_types_are_not_interchangeable() {
-        let csv="\u{feff}窗口,记录,起始时间,结束时间,实耗(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注\r\n某窗口,每日,,,,,,,,\r\n";
+        let csv="\u{feff}窗口,记录,起始时间,结束时间,用量(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注\r\n某窗口,每日,,,,,,,,\r\n";
         assert!(Format::Csv.accepts(csv.as_bytes()));
         assert!(!Format::Png.accepts(csv.as_bytes()));
         assert!(!Format::Csv.accepts(b"not a report"));

@@ -61,8 +61,6 @@ th,td.missing,.missing td,td small {color:var(--muted)}
 td small {display:block}
 td.track {width:45%; min-width:24px; padding-inline:14px}
 .cycles .track {width:30%}
-.cycles time {white-space:nowrap}
-.cycles time+time {margin-left:.3em}
 td:nth-child(n+3),th:nth-child(n+3) {white-space:nowrap; padding-left:6px}
 .bar,.bar span {display:block; height:6px; background:var(--line); border-radius:4px}
 .bar span {background:var(--accent)}
@@ -73,15 +71,12 @@ legend {padding:0; margin-bottom:5px; font-size:12px; color:var(--muted)}
 label {display:flex; align-items:center; gap:9px; padding:5px 0; cursor:pointer}
 input {accent-color:var(--accent); width:15px; height:15px; margin:0}
 .actions {justify-content:flex-end}
-@media(max-width:625px){
-  .cycles time {display:block}
-  .cycles time+time {color:var(--muted); font-size:12px; margin-left:0}
-}
 @media(max-width:505px){
   nav button {font-size:12px}
   section h2 strong {font-size:16px}
   td.track {width:35%; padding-inline:8px}
-  .cycles .track {width:22%}
+  .cycles .track {width:18%}
+  .cycles {font-size:12px}
 }
 @media(max-width:365px){
   nav {grid-template-columns:repeat(3,1fr)}

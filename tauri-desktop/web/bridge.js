@@ -430,7 +430,7 @@
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
       await invoke('open_weekly_report',{smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
-    } catch { state.historyNotice='无法打开上周用量';emit() }
+    } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,

@@ -11,7 +11,7 @@ const section = {
   title:'每周', range:'11-01 至 12-01', start, end:start+hour*24*30,
   days:[{date:'11-01', used:0, rate:0}, {date:'11-02', used:null, rate:null}, {date:'11-03',used:120,rate:6}]
     .map((day,i)=>({...day,start:start+i*hour*24,end:start+(i+1)*hour*24})),
-  cycles:[{start,end:start+hour,used:50,partial:true},{start:start+hour,end:start+hour*2,used:70,partial:false,reset:true}],
+  cycles:[{start,end:start,used:80,reset:false},{start:start+hour,end:start+hour*2,used:70,reset:true}],
   balance:[[[start,100],[start+hour,90]],[[start+hour*4,75],[start+hour*5,65]]],
   rate:[[[start,0],[start+hour,10]],[[start+hour*5,6]]]
 }
@@ -41,11 +41,26 @@ test('lists only detected resets and distinguishes zero from a gap',()=>{
   assert.equal(view.rows[2].fraction,1)
   assert.equal(view.events.length,1)
   assert.equal(view.events[0].at,start+hour)
-  assert.match(view.events[0].label,/本期实耗 70.00%/)
+  assert.match(view.events[0].label,/已用 70.00%/)
   const cycles=formatSection(section,true)
-  assert.equal(cycles.rows[0].detail,'部分记录')
+  assert.equal(cycles.rows[0].detail,cycles.rows[0].name)
+  assert.equal(cycles.rows[0].used,'80.00%')
+  assert.equal(cycles.rows[0].fraction,.8)
   assert.equal(cycles.rows[1].used,'70.00%')
-  assert.equal(cycles.total,view.total)
+  assert.equal(cycles.total,null)
+})
+
+test('cycle PNG and CSV keep the last counter without summing across boundaries',async()=>{
+  const {formatSection,png,csv,texts}=api()
+  const report=[formatSection(section,true)]
+  const selected={summary:true,balance:false,rate:false}
+  await png(report,selected,'按周期','')
+  assert.ok(texts.some(v=>v.text==='70.00%'))
+  assert.ok(!texts.some(v=>v.text.includes('150.00%')))
+  const rows=new TextDecoder().decode(csv(report,selected)).trim().split('\r\n')
+  assert.match(rows[1],/"周期累计".*,80,.*"截至末次采样"/)
+  assert.match(rows[2],/"周期累计".*,70,.*"截至末次采样"/)
+  assert.match(rows[3],/"周期重置".*已用 70.00%/)
 })
 
 test('PNG honors the chosen layers and preserves gaps and isolated samples',async()=>{
@@ -55,15 +70,15 @@ test('PNG honors the chosen layers and preserves gaps and isolated samples',asyn
   assert.equal(points.length,1)
   assert.ok(texts.some(v=>v.text==='余额'))
   assert.ok(texts.some(v=>v.text==='消耗速率'))
-  assert.ok(!texts.some(v=>v.text==='部分记录'))
+  assert.ok(!texts.some(v=>v.text==='周期已用'))
 })
 
 test('full-length PNG includes events and the last rows outside the visible area',async()=>{
   const {formatSection,png,canvas,texts,strokes}=api()
-  const cycles = Array.from({length:144},(_,i)=>({start:start+i*hour*5,end:start+(i+1)*hour*5,used:i,partial:i===143,reset:true}))
+  const cycles = Array.from({length:144},(_,i)=>({start:start+i*hour*5,end:start+(i+1)*hour*5,used:i===143?99:20,reset:true}))
   await png([formatSection({...section,cycles},true)],{summary:true,balance:false,rate:false},'按周期','')
   assert.equal(strokes.length,0)
-  assert.ok(texts.some(v=>v.text==='143.00%'))
+  assert.ok(texts.some(v=>v.text==='99.00%'))
   assert.ok(texts.some(v=>v.text==='周期重置记录'))
   assert.ok(canvas.height<=16000)
   assert.ok(texts.at(-1).y<canvas.height)
@@ -75,7 +90,7 @@ test('CSV keeps runs separate, skips unselected layers and neutralizes formula c
   const bytes=csv(data,{rate:true})
   assert.deepEqual([...bytes.subarray(0,3)],[239,187,191])
   const [heading,...rows]=new TextDecoder().decode(bytes).trim().split('\r\n')
-  assert.equal(heading,'窗口,记录,起始时间,结束时间,实耗(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注')
+  assert.equal(heading,'窗口,记录,起始时间,结束时间,用量(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注')
   assert.equal(rows.length,3)
   assert.ok(rows.every(line=>line.startsWith('"\' =1+1,""x"""') && line.includes('消耗速率')))
   assert.match(rows[2],/,6,2,""$/)

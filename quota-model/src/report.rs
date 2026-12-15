@@ -1,5 +1,5 @@
-//! A report only sums measured declines inside continuous runs. Recovery
-//! timestamps are the first observations of a change, not a guessed reset.
+//! Cycle usage is the provider's cumulative reading. Continuous runs are
+//! needed only for allocating consumption over time and drawing curves.
 use crate::{
     Meter,
     history::{Sample, Span, WEEK},
@@ -13,13 +13,13 @@ pub struct UsageReport {
 }
 
 pub struct Cycle {
+    /// First and last samples in the report, not inferred reset times.
     pub start: u64,
     pub end: u64,
     /// False when the first visible sample is already mid-cycle.
     pub reset: bool,
-    /// A single point does not establish zero consumption.
-    pub used: Option<f64>,
-    pub partial: bool,
+    /// Official usedPercent as of end. The final value before reset may be unknown.
+    pub used: f64,
 }
 
 fn starts_cycle(a: &Observation, b: &Observation) -> bool {
@@ -79,41 +79,28 @@ pub fn usage_report(
         let continuous = adjacent
             && !reset
             && same.is_some_and(|q| p.used >= q.used && p.reset.abs_diff(q.reset) <= 1_000);
-        let boundary = same.is_none() || reset;
-        if boundary || report.cycles.is_empty() {
-            if let Some(last) = report.cycles.last_mut() {
-                last.partial |= !adjacent || p.used != 0.;
-                if adjacent {
-                    last.end = p.time;
-                }
-            }
+        if let Some(cycle) = report
+            .cycles
+            .last_mut()
+            .filter(|_| same.is_some() && !reset)
+        {
+            cycle.end = p.time;
+            cycle.used = p.used;
+        } else {
             report.cycles.push(Cycle {
                 start: p.time,
                 end: p.time,
                 reset,
-                used: None,
-                partial: p.used != 0.,
+                used: p.used,
             });
         }
-        let cycle = report.cycles.last_mut().unwrap();
-        cycle.end = p.time;
-        if continuous {
-            let old = same.unwrap();
-            *cycle.used.get_or_insert(0.) += p.used - old.used;
-        } else {
-            if !boundary && cycle.start != p.time {
-                cycle.partial = true;
-            }
+        if !continuous {
             report.runs.push(Vec::new());
         }
         report.runs.last_mut().unwrap().push(Sample {
             time: p.time,
             remaining: 100. - p.used,
         });
-    }
-    if let Some(last) = report.cycles.last_mut() {
-        // No observation of the next boundary in this range.
-        last.partial = true;
     }
     report
 }
@@ -166,14 +153,13 @@ mod tests {
         let r = report(&rows, 1, 8);
         assert!(r.cycles.iter().all(|c| c.reset));
         assert_eq!(r.cycles.len(), 2);
-        assert_eq!(r.cycles[0].used, Some(36.));
-        assert!(!r.cycles[0].partial);
-        assert_eq!(r.cycles[1].used, Some(27.));
-        assert!(r.cycles[1].partial);
+        assert_eq!(r.cycles[0].used, 36.);
+        assert_eq!(r.cycles[0].end, 3 * STEP);
+        assert_eq!(r.cycles[1].used, 9.);
         assert_eq!(r.runs.len(), 3);
     }
     #[test]
-    fn first_full_row_is_not_a_recovery_and_missing_usage_is_not_zero() {
+    fn first_full_row_is_not_a_reset_and_one_reading_is_enough_for_cycle_usage() {
         let rows = [
             row(1, 0, WEEK),
             row(2, 0, WEEK),
@@ -183,26 +169,38 @@ mod tests {
         let r = report(&rows, 0, 11);
         assert!(!r.cycles[0].reset && r.cycles[1].reset);
         assert_eq!(r.cycles[1].start, 10 * STEP);
-        assert_eq!(r.cycles[0].used, Some(0.));
-        assert!(r.cycles[0].partial);
-        assert!(r.cycles[1].used.is_none());
+        assert_eq!(r.cycles[0].used, 40.);
+        assert_eq!(r.cycles[1].used, 4.);
         assert_eq!(r.runs.len(), 3);
     }
     #[test]
-    fn missed_reset_counts_even_when_the_first_new_balance_is_96_percent() {
+    fn a_gap_across_reset_keeps_both_counters_at_their_last_observed_times() {
         let end = WEEK / STEP;
         let rows = [
-            row(end - 10, 2, WEEK),
+            row(end - 10, 80, WEEK),
             row(end + 4, 4, 2 * WEEK),
-            row(end + 5, 7, 2 * WEEK),
+            row(end + 5, 70, 2 * WEEK),
         ];
         let r = report(&rows, end - 20, end + 6);
         assert!(!r.cycles[0].reset && r.cycles[1].reset);
         assert_eq!(r.cycles[1].start, (end + 4) * STEP);
         assert_eq!(r.cycles.len(), 2);
-        assert_eq!(r.cycles[1].used, Some(3.));
-        assert!(r.cycles[1].partial);
+        assert_eq!(r.cycles[0].used, 80.);
+        assert_eq!(r.cycles[0].end, (end - 10) * STEP);
+        assert_eq!(r.cycles[1].used, 70.);
+        assert_eq!(r.runs.len(), 2);
         assert_eq!(r.runs[1][0].remaining, 96.);
+        assert_eq!(r.runs[1][1].remaining, 30.);
+    }
+
+    #[test]
+    fn a_clipped_cycle_keeps_its_counter_across_a_gap() {
+        let rows = [row(1, 12, WEEK), row(2, 24, WEEK), row(4, 65, WEEK)];
+        let r = report(&rows, 2, 5);
+        assert_eq!(r.cycles.len(), 1);
+        assert!(!r.cycles[0].reset);
+        assert_eq!(r.cycles[0].used, 65.);
+        assert_eq!(r.runs.len(), 2);
     }
 
     #[test]
@@ -226,8 +224,8 @@ mod tests {
         let rows = [row(2, 0, WEEK), row(1, 4, WEEK), row(2, 14, WEEK), changed];
         let r = report(&rows, 1, 4);
         assert!(r.cycles.iter().all(|c| !c.reset));
-        assert_eq!(r.cycles[0].used, Some(10.));
-        assert!(r.cycles[1].used.is_none());
+        assert_eq!(r.cycles[0].used, 14.);
+        assert_eq!(r.cycles[1].used, 0.);
         assert_eq!(r.runs.len(), 2);
     }
 }

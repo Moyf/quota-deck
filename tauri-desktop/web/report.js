@@ -16,19 +16,20 @@ const seriesNames = {balance:'余额',rate:'消耗速率'}
 function formatSection(section, byCycle) {
   const events = section.cycles.filter(c => c.reset).map(c => ({
     date: timestamp(c.start), at: c.start,
-    label: Number.isFinite(c.used) ? '本期实耗 '+percent(c.used)+(c.partial?'（部分）':'') : '暂无连续记录'
+    label: '截至 '+timestamp(c.end)+' 已用 '+percent(c.used)
   }))
   const data = byCycle ? section.cycles : section.days
   const measured = data.filter(row => Number.isFinite(row.used))
-  const total = measured.length ? percent(measured.reduce((sum,row) => sum+row.used,0)) : '暂无记录'
-  const peak = measured.reduce((max,row) => Math.max(max,row.used),0)
+  // The first cycle may include usage before the report range.
+  const total = byCycle ? null : measured.length ? percent(measured.reduce((sum,row) => sum+row.used,0)) : '暂无记录'
+  const peak = byCycle ? 100 : measured.reduce((max,row) => Math.max(max,row.used),0)
   const rows = data.map(row => ({
-    name: byCycle ? timestamp(row.start)+' 至 '+timestamp(row.end) : row.date,
+    name: byCycle ? timestamp(row.start) : row.date,
     fraction: !Number.isFinite(row.used) ? null : peak ? row.used / peak : 0,
     used: Number.isFinite(row.used) ? percent(row.used) : '无记录',
-    detail: byCycle ? (row.partial ? '部分记录' : '完整') : percent(row.rate)
+    detail: byCycle ? timestamp(row.end) : percent(row.rate)
   }))
-  const columns = byCycle ? ['额度周期','','实耗','记录范围'] : ['日期','','实耗','每小时均耗']
+  const columns = byCycle ? ['首次采样','','周期已用','末次采样'] : ['日期','','实耗','每小时均耗']
   return {...section, byCycle, events, rows, columns, total}
 }
 
@@ -115,19 +116,22 @@ function render(section, main, observer) {
   const { title, range, total, events, columns, rows, byCycle } = section
   const card = append(main,'section')
   const heading = append(card,'h2',title)
-  const stat = append(heading,'strong')
-  append(stat,'small','实耗合计')
-  stat.append(total)
+  if (total !== null) {
+    const stat = append(heading,'strong')
+    append(stat,'small','连续采样实耗')
+    stat.append(total)
+  }
   append(card,'p',range)
   if (events.length) {
     const panel = append(card,'details')
     panel.className = 'events'
-    const line = append(panel,'summary','周期重置记录')
+    const line = append(panel,'summary','检测到周期重置')
     append(line,'time','最近 '+events.at(-1).date)
     const list = append(panel,'ul')
     for (const event of events) {
-      const item = append(list,'li',event.label)
+      const item = append(list,'li')
       append(item,'time',event.date)
+      append(item,'span',event.label)
     }
   }
   const plots = append(card,'div')
@@ -155,12 +159,7 @@ function render(section, main, observer) {
   const body = table.createTBody()
   for (const row of rows) {
     const tr = body.insertRow()
-    const label = append(tr,'td')
-    if (byCycle) {
-      const [start,end] = row.name.split(' 至 ')
-      append(label,'time',start)
-      append(label,'time','至 '+end)
-    } else label.textContent = row.name
+    append(tr,'td',row.name)
     const track = append(tr,'td')
     track.className = 'track'
     if (row.fraction==null) tr.className = 'missing'
@@ -174,7 +173,7 @@ function render(section, main, observer) {
   }
 }
 
-const csvHeading = '窗口,记录,起始时间,结束时间,实耗(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注'
+const csvHeading = '窗口,记录,起始时间,结束时间,用量(%),每小时均耗(%),余额(%),消耗速率(%/h),分段,备注'
 function csvCell(value) {
   if (value==null) return ''
   if (typeof value==='number') return Number.isFinite(value)?String(value):''
@@ -195,9 +194,9 @@ function csv(sections, selected) {
     function line(...cells) { lines.push([s.title,...cells].map(csvCell).join(',')) }
     if (selected.summary) {
       if (s.byCycle) {
-        for (const c of s.cycles) line('周期',date(c.start),date(c.end),c.used,null,null,null,null,c.partial?'部分记录':'完整')
+        for (const c of s.cycles) line('周期累计',date(c.start),date(c.end),c.used,null,null,null,null,'截至末次采样')
       } else {
-        for (const d of s.days) line('每日',date(d.start),date(d.end),d.used,d.rate,null,null,null,d.used==null?'无记录':'')
+        for (const d of s.days) line('每日实耗',date(d.start),date(d.end),d.used,d.rate,null,null,null,d.used==null?'无记录':'连续采样')
       }
       for (const e of s.events) line('周期重置',date(e.at),null,null,null,null,null,null,e.label)
     }
@@ -249,7 +248,7 @@ async function png(sections, selected, caption, note) {
     ctx.fillStyle = panel
     ctx.fillRect(20,top,width-40,heights[i])
     text(s.title,40,top+31,ink,17,'left',370)
-    text('实耗合计 '+s.total,width-40,top+31,balance,17,'right',250)
+    if (s.total !== null) text('连续采样实耗 '+s.total,width-40,top+31,balance,17,'right',250)
     text(s.range,40,top+54,muted,13)
     let y = top+68
     for (const key of Object.keys(seriesNames)) if (selected[key]) {
@@ -263,8 +262,8 @@ async function png(sections, selected, caption, note) {
       if (s.events.length) text('周期重置记录',40,y+17,ink)
       y += 22
       for (const event of s.events) {
-        text(event.label,40,y+16,muted,13)
-        text(event.date,width-40,y+16,muted,13,'right')
+        text(event.date,40,y+16,muted,13)
+        text(event.label,width-40,y+16,muted,13,'right')
         y += 23
       }
       y += 10
@@ -273,7 +272,7 @@ async function png(sections, selected, caption, note) {
       text(s.columns[2],usedX,y+17,muted,13,'right')
       text(s.columns[3],width-40,y+17,muted,13,'right')
       y += rowHeight
-      const barX = s.byCycle?288:120
+      const barX = s.byCycle?160:120
       for (const row of s.rows) {
         const color = row.fraction==null?muted:ink
         text(row.name,40,y+17,color,14,'left',barX-52)
@@ -323,9 +322,10 @@ function startReport() {
       tab.setAttribute('aria-pressed',String(selected))
       if (selected) caption = tab.textContent
     }
-    note = range.startsWith('week')
-      ? '从各窗口本期起点向前分周，最多回看 30 天。仅计连续采样实耗。'
-      : '近 30 天仅计连续采样实耗。重置记录显示首次检测到新周期的时间。'
+    note = byCycle
+      ? '近 30 天内各周期的末次已用读数。断采后，旧周期的最终用量可能未知。'
+      : (range.startsWith('week') ? '从各窗口本期起点向前分周，最多回看 30 天。' : '近 30 天。')+
+        '每日实耗仅计连续采样。'
     sections = []
     main.replaceChildren()
     window.scrollTo(0,0)
