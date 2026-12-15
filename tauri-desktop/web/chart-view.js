@@ -128,8 +128,8 @@ window.quotaCharts = (() => {
   }
 
   function dayHoverRect(x, right, top) {
-    // Keep the painted column unchanged; make even tiny samples easy to hover.
-    const y = Math.min(top, 65)
+    // Include the top stroke without widening the date interval.
+    const y = Math.max(0, top - 2)
     return { x, y, width: Math.max(0, right - x), height: 97 - y }
   }
 

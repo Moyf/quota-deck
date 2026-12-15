@@ -1,3 +1,12 @@
+// A child can briefly inherit open descriptors between process creation and
+// exec, delaying release of a file lock even after the parent drops its file.
+// Isolate only subprocess tests and fixtures that immediately reacquire locks.
+#[cfg(all(test, feature = "providers"))]
+fn isolate_test_file_locks() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 pub mod credentials;
 pub mod custom_source;
 #[cfg(feature = "providers")]

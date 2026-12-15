@@ -1,10 +1,13 @@
 //! Saved supplier consent binds one Key to an exact config revision and address set.
-//! No provider can use another provider's entry, a proxy, a redirect, or an
+//! No provider can use another provider's entry, an implicit proxy, a redirect, or an
 //! unreviewed DNS answer. The API exposes reviews and normalized data only.
 use crate::{
     credentials,
     custom_source::{self, Source},
-    providers,
+    providers::{
+        self,
+        network::{ExtraRoute, Route},
+    },
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,6 +22,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 mod draft;
+mod tunnel;
 pub use draft::{AuthHeader, SlotDraft, SupplierDraft};
 
 const CONFIG_LIMIT: usize = custom_source::MAX_SOURCES * custom_source::SOURCE_BYTES;
@@ -48,7 +52,10 @@ fn config(profile: &Path) -> Result<Value, &'static str> {
 /// provider credentials, network bindings or the leader's settings.
 pub fn display_sources(profile: &Path) -> Result<Vec<Value>, &'static str> {
     let config = config(profile)?;
-    Ok(custom_source::visible(&config)?.into_iter().map(|s|s.meta()).collect())
+    Ok(custom_source::visible(&config)?
+        .into_iter()
+        .map(|s| s.meta())
+        .collect())
 }
 
 fn source<'a>(config: &'a Value, id: &str) -> Result<Source<'a>, &'static str> {
@@ -267,11 +274,66 @@ impl ExtraService {
         let _guard = l.lock().await;
         credentials::clear(&name).map_err(|_| "无法清除已保存的供应商凭据")
     }
+    fn network_route(profile: &Path, id: &str, revision: &str) -> Result<ExtraRoute, &'static str> {
+        target(id)?;
+        let value = config(profile)?;
+        let s = source(&value, id)?;
+        if s.revision != revision {
+            return Err(REAUTHORIZE);
+        }
+        Ok(ExtraRoute::new(&s.request_identity()))
+    }
+
+    pub fn network_settings(
+        &self,
+        profile: &Path,
+        id: &str,
+        revision: &str,
+    ) -> Result<Value, &'static str> {
+        Self::network_route(profile, id, revision)?.settings(profile)
+    }
+
+    pub async fn save_network(
+        &self,
+        profile: &Path,
+        id: &str,
+        revision: &str,
+        draft: &Value,
+    ) -> Result<Value, &'static str> {
+        let lock = self.lock(id)?;
+        let _guard = lock.lock().await;
+        Self::network_route(profile, id, revision)?.save(profile, draft)
+    }
+
+    pub async fn test_network(
+        &self,
+        profile: &Path,
+        id: &str,
+        revision: &str,
+        draft: &Value,
+    ) -> Result<(), &'static str> {
+        // Only return success or a static error. Never cache, adopt a new DNS
+        // set, revoke a credential, or save a route during a network probe.
+        self.query(profile, id, revision, Some(draft))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn refresh(
         &self,
         profile: &Path,
         id: &str,
         revision: &str,
+    ) -> Result<Value, &'static str> {
+        self.query(profile, id, revision, None).await
+    }
+
+    async fn query(
+        &self,
+        profile: &Path,
+        id: &str,
+        revision: &str,
+        draft: Option<&Value>,
     ) -> Result<Value, &'static str> {
         let name = target(id)?;
         let l = self.lock(id)?;
@@ -282,54 +344,67 @@ impl ExtraService {
             return Err(REAUTHORIZE);
         }
         let rev = s.request_identity();
+        let route = ExtraRoute::new(&rev).resolve(profile, draft)?;
+        let revoke_if_collecting = |err| {
+            if draft.is_none() {
+                credentials::clear(&name).map_err(|_| err)?;
+            }
+            Ok::<(), &'static str>(())
+        };
         let row = credentials::get_blob(&name)
             .map_err(|_| "供应商凭据不可用，请重新授权")?
             .ok_or(MISSING)?;
         if credential(&row, &rev, None).is_none() {
-            credentials::clear(&name).map_err(|_| "配置已变更且无法清除旧授权")?;
+            revoke_if_collecting("配置已变更且无法清除旧授权")?;
             return Err(REAUTHORIZE);
         }
         // Resolve every time; comparison and TLS pinning both use this snapshot.
         let end = endpoint(&s).await?;
         let Some(key) = credential(&row, &rev, Some(&end.fingerprint)) else {
-            credentials::clear(&name).map_err(|_| "网络已变更且无法清除旧授权")?;
+            revoke_if_collecting("网络已变更且无法清除旧授权")?;
             return Err(REAUTHORIZE);
         };
         if !current(profile, id, revision) {
             if !same_request(profile, id, &rev) {
-                credentials::clear(&name).map_err(|_| "配置已变更且无法清除旧授权")?;
+                revoke_if_collecting("配置已变更且无法清除旧授权")?;
             }
             return Err("配置已更新，本次结果不再使用");
         }
-        let host = end.url.host_str().ok_or("供应商地址无效")?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .https_only(true)
-            .no_proxy()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve(host, SocketAddr::from((end.addresses[0], 443)))
-            .build()
-            .map_err(|_| "供应商连接不可用")?;
         let header = Zeroizing::new(format!("{}{key}", s.prefix));
         let mut header =
             reqwest::header::HeaderValue::from_str(&header).map_err(|_| "Key 格式无效")?;
         header.set_sensitive(true);
-        let response = providers::fetch_with_encoding_policy(
-            client
-                .get(end.url.clone())
-                .header(s.header, header)
-                .header("Accept", "application/json")
-                .header("Accept-Encoding", "identity"),
-            true,
-        )
-        .await;
+        let response = match route {
+            Route::Manual(proxy) => tunnel::get(&proxy, &end, s.header, header).await,
+            Route::Auto => return Err("自定义供应商不支持自动代理"),
+            Route::Direct => {
+                let host = end.url.host_str().ok_or("供应商地址无效")?;
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(12))
+                    .https_only(true)
+                    .no_proxy()
+                    .no_gzip()
+                    .no_brotli()
+                    .no_deflate()
+                    .no_zstd()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve(host, SocketAddr::from((end.addresses[0], 443)))
+                    .build()
+                    .map_err(|_| "供应商连接不可用")?;
+                providers::fetch_with_encoding_policy(
+                    client
+                        .get(end.url.clone())
+                        .header(s.header, header)
+                        .header("Accept", "application/json")
+                        .header("Accept-Encoding", "identity"),
+                    true,
+                )
+                .await
+            }
+        };
         if !current(profile, id, revision) {
             if !same_request(profile, id, &rev) {
-                credentials::clear(&name).map_err(|_| "配置已变更且无法清除旧授权")?;
+                revoke_if_collecting("配置已变更且无法清除旧授权")?;
             }
             return Err("配置已更新，本次结果不再使用");
         }
@@ -426,6 +501,19 @@ mod tests {
         .unwrap();
         let rev = custom_source::parse(&cfg).unwrap().revision;
         let service = ExtraService::default();
+        let draft = json!({"mode":"manual", "address":"http://127.0.0.1:12345"});
+        assert_eq!(
+            service
+                .test_network(&dir, &id, &rev, &draft)
+                .await
+                .unwrap_err(),
+            REAUTHORIZE
+        );
+        assert!(credentials::get_blob(&name).unwrap().is_some());
+        assert_eq!(
+            service.network_settings(&dir, &id, &rev).unwrap()["mode"],
+            "direct"
+        );
         assert_eq!(
             service.refresh(&dir, &id, &rev).await.unwrap_err(),
             REAUTHORIZE
