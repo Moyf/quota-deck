@@ -1,8 +1,15 @@
 #tooltip { white-space:pre-line }
-.settings [data-key="addSource"] {
+.settings .provider-toolbar {
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  gap:8px 12px;margin-bottom:16px;
+}
+.settings .provider-toolbar h2 {padding-bottom:0}
+.settings .provider-toolbar .actions {display:flex;gap:8px;justify-content:flex-end;margin-left:auto}
+.settings .provider-toolbar .action {min-height:32px;font-weight:500}
+.settings .provider-toolbar [data-key="addSource"] {
   background:var(--green);color:rgb(var(--panel-rgb));border-color:transparent;font-weight:650;
 }
-.settings [data-key="addSource"]:enabled:hover {
+.settings .provider-toolbar [data-key="addSource"]:enabled:hover {
   background:color-mix(in srgb,var(--green) 88%,var(--foreground));
 }
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}

@@ -295,10 +295,12 @@ settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaM
     const fields = selected === 'daily' ? ['historyDays'] : ['historyDays','sigmaMinutes','halfLifeDays']
     if (selected === 'adaptive') fields.push('deadlineMinutes')
     parameters('消耗预测线',fields)`)
-settings=section(settings,"  const heading = element('h2', '', items.visible.label)",'  const visibleCount =',
-  "  controls(group('自定义供应商'), [{ ...items.addSource, label: '＋ 新增供应商' }, config].filter(Boolean))\n")
-settings=replace(settings,'    const panel = group()',
-  '    const panel = group(provider === items.visible.children[0] ? items.visible.label : null)')
+settings=replace(settings,'  if (config) heading.append(action(config))',`  const toolbar = element('div', 'provider-toolbar')
+  const buttons = element('div', 'actions')
+  if (config) buttons.append(action(config))
+  buttons.append(action(items.addSource, '＋ 新增供应商'))
+  toolbar.append(element('h2', '', '自定义供应商'), buttons)
+  content.append(toolbar)`)
 settings=replace(settings,"refresh.querySelector('.row').append(refreshButton)", "refresh.previousElementSibling.append(refreshButton)")
 settings=replace(settings,"  actions.append(action(items.hide)", "  actions.append(action(items.inherit), action(items.hide)")
 await put('settings.js',settings)
