@@ -572,6 +572,21 @@ function updateCardBody(card, provider, now) {
   if (note) {
     const noteNode = el('div', 'note', note.text)
     noteNode.dataset.kind = note.kind
+    const id = card.dataset.provider
+    const missingKey = id === 'glm'
+      ? /请在设置中配置 GLM API Key|请在右键菜单配置 API Key/.test(provider?.error || '')
+      : id !== 'codex' && (provider?.needsAuthorization || ['未授权此供应商', '供应商凭据不可用，请重新授权'].includes(provider?.error))
+    if (missingKey && window.quotaDeck.configureProvider && !state.observer) {
+      if (note.kind === 'error') noteNode.textContent = id === 'glm' ? '未配置 API Key' : '供应商未授权'
+      const configure = el('button', 'configure-key', '配置 API Key')
+      configure.type = 'button'
+      configure.addEventListener('pointerdown', event => event.stopPropagation())
+      configure.addEventListener('click', event => {
+        event.stopPropagation()
+        window.quotaDeck.configureProvider(id)
+      })
+      noteNode.append(configure)
+    }
     body.append(noteNode)
     if (note.kind !== 'stale') {
       if (card.dataset.provider === 'codex') {
