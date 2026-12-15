@@ -170,7 +170,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and ![Text.Encoding]::ASCII.GetString($bytes).Contains($env:QUOTA_DECK_UPDATER_PUBLIC_KEY)) {
             throw 'Release executable missing updater public key'
           }
-          node ../scripts/smoke-tauri-package.mjs $exe
+          node ../scripts/smoke-tauri-package.mjs $exe ${{ matrix.platform == 'windows-x64-portable' && '--portable' || '' }}
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Mount the macOS package and check its WebView startup
         if: runner.os == 'macOS'

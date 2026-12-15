@@ -647,7 +647,9 @@
     state.preferences.visible = ['glm','codex']
     live.disabled = true
     await refresh()
-    requestAnimationFrame(() => {
+    // A hidden portable upgrade probe may never receive animation frames.
+    const afterRender = document.hidden ? callback => setTimeout(callback,0) : requestAnimationFrame
+    afterRender(() => {
       if (document.getElementById('cards').children.length === 2)
         void invoke('renderer_ready').catch(()=>{})
     })
