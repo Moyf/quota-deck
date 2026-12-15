@@ -448,7 +448,13 @@ impl ExtraService {
         }
         let response = response?;
         let now = providers::clock();
-        let mut data = s.map(&response, now)?;
+        let (sampled_at, stale) = if s.loopback {
+            local_sample_time(&response, now)?
+        } else {
+            (now, false)
+        };
+        // Relative resets belong to the measurement, not the time we read the cache.
+        let mut data = s.map(&response, sampled_at)?;
         // Only these labels originate in the untrusted response; never echo an
         // accidentally reflected credential in them. Leave fixed window IDs alone.
         let redact = |r: &mut Value| {
@@ -473,16 +479,10 @@ impl ExtraService {
         }
         let mut provider = providers::sample(Ok(data));
         if s.loopback {
-            if let Some(at) = response.get("sampledAtMs") {
-                let at = at
-                    .as_u64()
-                    .filter(|t| *t > 0 && *t <= providers::clock())
-                    .ok_or("本机接口采集时间无效")?;
-                provider["dataAt"] = json!(at);
-                if response["stale"] == true {
-                    provider["stale"] = json!(true);
-                    provider["error"] = json!("本机采集未更新");
-                }
+            provider["dataAt"] = json!(sampled_at);
+            if stale {
+                provider["stale"] = json!(true);
+                provider["error"] = json!("本机采集未更新");
             }
         }
         let mut result = json!({"source":s.meta(),"provider":provider});
@@ -493,6 +493,22 @@ impl ExtraService {
         }
         Ok(result)
     }
+}
+
+fn local_sample_time(response: &Value, now: u64) -> Result<(u64, bool), &'static str> {
+    let stale = match response.get("stale") {
+        Some(v) => v.as_bool().ok_or("本机接口缓存状态无效")?,
+        None => false,
+    };
+    let at = match response.get("sampledAtMs") {
+        Some(v) => v
+            .as_u64()
+            .filter(|t| *t > 0 && *t <= now)
+            .ok_or("本机接口采集时间无效")?,
+        None if stale => return Err("本机旧数据缺少采集时间"),
+        None => now,
+    };
+    Ok((at, stale))
 }
 
 // Only numeric, in-cycle observations can enter the native chart cache.
@@ -511,14 +527,16 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
     }
     let mut rows = Vec::with_capacity(points.len() + 1);
     let mut earliest = start;
-    let mut interval = 1_800_000;
+    // Elapsed time is not a sampling schedule. A missed poll must not
+    // widen its own gap threshold. None uses the app's configured interval.
+    let interval = match response.get("sampleIntervalMs") {
+        Some(v) => Some(v.as_u64().filter(|i| (1..=3_600_000).contains(i))?),
+        None => None,
+    };
     for pair in points {
         let [time, used] = pair.as_array()?.as_slice() else { return None };
         let time = time.as_u64().filter(|t| (earliest..now).contains(t))?;
         let used = used.as_f64().filter(|v| (0.0..=100.0).contains(v))?;
-        if !rows.is_empty() {
-            interval = (time - (earliest - 1)).min(3_600_000);
-        }
         earliest = time + 1;
         let mut meter = window.clone();
         meter["usedPercent"] = json!(used);
@@ -534,6 +552,26 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
 mod tests {
     use super::*;
     #[test]
+    fn cached_local_time_anchors_relative_resets_and_requires_stale_timestamp() {
+        let cfg = json!({"id":"test","name":"Test","auth":{"env":"TEST_KEY","header":"X-API-Key"},
+            "request":{"allowLocal":true,"url":"http://localhost:18765/test"},
+            "slots":[{"id":"primary","label":"Sample","used":{"path":["used"],"unit":"percent"},
+            "reset":{"path":["reset"],"unit":"in-seconds"}}]});
+        let source = custom_source::parse(&cfg).unwrap();
+        let snapshot = json!({"sampledAtMs":3_600_000,"stale":true,"used":20,"reset":3600});
+        for now in [3_600_000, 4_800_000] {
+            let (at, stale) = local_sample_time(&snapshot, now).unwrap();
+            assert!(stale);
+            assert_eq!(source.map(&snapshot, at).unwrap()["windows"][0]["resetAt"], 7_200_000.0);
+        }
+        assert_eq!(local_sample_time(&json!({}), 100), Ok((100, false)));
+        for bad in [json!({"stale":true}), json!({"stale":1}), json!({"sampledAtMs":0}),
+                    json!({"sampledAtMs":101})] {
+            assert!(local_sample_time(&bad, 100).is_err());
+        }
+    }
+
+    #[test]
     fn local_samples_are_bounded_and_end_with_the_live_measurement() {
         let provider = json!({"dataAt":300,"data":{"windows":[{"id":"primary",
             "periodMs":300.0,"resetAt":400.0,"usedPercent":3}]}});
@@ -541,6 +579,12 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2]["timestampMs"], 300);
         assert_eq!(rows[2]["data"]["windows"][0]["usedPercent"], 3);
+        assert!(rows.iter().all(|row| row["sampleIntervalMs"].is_null()));
+        let mut response = json!({"usageHistory":[[100,0],[200,2]],"sampleIntervalMs":50});
+        let samples = local_history(&response, &provider).unwrap();
+        assert!(samples.iter().all(|row| row["sampleIntervalMs"] == 50));
+        response["sampleIntervalMs"] = json!(0);
+        assert!(local_history(&response, &provider).is_none());
         for bad in [json!([[99,0]]), json!([[300,0]]), json!([[100,0],[100,1]]),
                     json!([[100,101]]), json!([[150,"private"]])] {
             assert!(local_history(&json!({"usageHistory":bad}), &provider).is_none());

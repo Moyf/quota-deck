@@ -318,12 +318,12 @@ mod desktop {
         }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
-        let samples = result.as_object_mut().and_then(|r| r.remove("samples"));
+        let mut samples = result.as_object_mut().and_then(|r| r.remove("samples"));
         let dataset = cache.record_with_samples(
             &result["source"],
             &result["provider"],
             interval_minutes,
-            samples.as_ref().and_then(Value::as_array).map(Vec::as_slice),
+            samples.as_mut().and_then(Value::as_array_mut).map(Vec::as_mut_slice),
         );
         drop(cache);
         result["charts"] = json!(
