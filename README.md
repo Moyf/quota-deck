@@ -26,10 +26,12 @@
 
 ### 从命令行退出（Windows Tauri）
 
-在 PowerShell 中运行以下命令，等待当前 Windows 会话中的挂件保存窗口布局并正常退出。自定义安装或升级后沿用旧版目录时，请将示例路径改为实际安装路径。
+在 PowerShell 中运行以下命令，等待当前 Windows 会话中的挂件保存窗口布局并正常退出。以下示例读取安装程序登记的实际目录，适用于全新安装、自定义路径和升级后沿用旧目录的情况。
 
 ```powershell
-$exe = Join-Path $env:LOCALAPPDATA 'Quota Deck\quota-deck-tauri.exe'
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Quota Deck'
+$dir = (Get-ItemPropertyValue -LiteralPath $key -Name InstallLocation -ErrorAction Stop).Trim('"')
+$exe = Join-Path $dir 'quota-deck-tauri.exe'
 $quit = Start-Process -FilePath $exe -ArgumentList '--quit' -Wait -PassThru
 if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 ```
