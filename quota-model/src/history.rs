@@ -186,7 +186,7 @@ fn classify_break(
     } else if advanced {
         BalanceEvent::NewCycle
     } else if p.used < old.used && both_visible {
-        if !gap && p.used == 0. && p.time < old.reset {
+        if same && !gap && p.used == 0. && p.time < old.reset {
             BalanceEvent::Restored
         } else {
             BalanceEvent::Rise
@@ -236,6 +236,7 @@ mod tests {
             event(BalanceEvent::EarlyCycle, false)
         );
         assert_eq!(classify(60_000, 5_000, 27), None);
+        assert_eq!(classify(60_000, 5_000, 0), event(BalanceEvent::Rise, false));
         assert_eq!(classify(0, 0, 0), None);
     }
 }
