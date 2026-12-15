@@ -14,6 +14,11 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
             let span = facts.span;
             let history = &facts.history;
             let previous = span.previous;
+            let week_offset = if facts.meter.period_ms == Some(quota_model::history::WEEK) {
+                facts.meter.reset_at.map(|end| end.saturating_sub(span.end) / quota_model::history::WEEK)
+            } else {
+                None
+            };
             let balance: Vec<Vec<_>> = history
                 .runs
                 .iter()
@@ -64,7 +69,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                 })
                 .collect();
             Some(json!({
-                "id":id, "start":span.start, "end":span.end, "lastWeek":previous,
+                "id":id, "start":span.start, "end":span.end, "lastWeek":previous, "weekOffset":week_offset,
                 "balance":balance, "gaps":gaps, "resets":resets, "daily":daily,
                 "rate":a.rates.as_ref(), "recommended":a.recommended, "backfill":facts.backfill,
                 "lookbackMs":green.map(|line|line.lookback_ms),
@@ -80,7 +85,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
 pub fn codex(
     snapshot: &Dataset,
     mode: Mode,
-    previous: bool,
+    weekly_offset: u8,
     now: u64,
     interval: u64,
     weighted: quota_deck_forecast::WeightedOptions,
@@ -91,7 +96,8 @@ pub fn codex(
         Options {
             mode,
             weighted,
-            previous,
+            previous: false,
+            weekly_offset: Some(weekly_offset),
             smooth_minutes,
             interval_minutes: interval,
         },
@@ -120,7 +126,7 @@ mod tests {
         let charts = codex(
             &Dataset::codex(&snapshot),
             Mode::Off,
-            false,
+            0,
             now,
             5,
             Default::default(),
@@ -133,6 +139,49 @@ mod tests {
             "from":90.0,"to":85.0,"kind":"scheduled","due":start,"gap":false}])
         );
         assert_eq!(charts[0]["gaps"], json!([]));
+    }
+
+    #[test]
+    fn weeks_page_back_from_reset_without_moving_the_short_window() {
+        let reset = 1_800_000_000_000u64;
+        let now = reset - 86_400_000;
+        let weekly = |end: u64| json!({
+            "id":"week","label":"Week","periodMs":WEEK,"resetAt":end,"usedPercent":35
+        });
+        let current = json!({"windows":[weekly(reset), {
+            "id":"short","label":"5h","periodMs":18_000_000,"resetAt":now+60_000,"usedPercent":10
+        }]});
+        let rows: Vec<_> = (0..=2).map(|n| {
+            let end = reset - n * WEEK;
+            json!({"provider":"codex", "timestampMs":end-WEEK, "sampleIntervalMs":300_000,
+                "data":{"windows":[weekly(end)]}})
+        }).collect();
+        let input = Dataset::codex(&json!({
+            "providers":{"codex":{"dataAt":now,"data":current}}, "history":rows
+        }));
+        assert_eq!(input.weekly_depth(), 2);
+        for n in [0u8, 1, 2, 1, 0] {
+            let charts = codex(&input, Mode::Off, n, now, 5, Default::default(), 20);
+            let start = reset - (u64::from(n) + 1) * WEEK;
+            assert_eq!(charts[0]["start"], start);
+            assert_eq!(charts[0]["end"], start + WEEK);
+            assert_eq!(charts[0]["weekOffset"], n);
+            assert_eq!(charts[0]["lastWeek"], n > 0);
+            assert_eq!(charts[0]["balance"], json!([[[start,65.0]]]));
+            // A previous observation can mark a reset at this page's left
+            // edge, but must not duplicate data or leak into the prior week.
+            if n < 2 {
+                assert_eq!(charts[0]["resets"].as_array().unwrap().len(), 1);
+                assert_eq!(charts[0]["resets"][0]["kind"], "scheduled");
+                assert_eq!(charts[0]["resets"][0]["t"], start);
+                assert_eq!(charts[0]["resets"][0]["gap"], true);
+            } else {
+                assert_eq!(charts[0]["resets"], json!([]));
+            }
+            assert_eq!(charts[1]["end"], now + 60_000);
+            assert_eq!(charts[1]["lastWeek"], false);
+            assert!(charts[1]["weekOffset"].is_null());
+        }
     }
 
     #[test]
@@ -154,7 +203,7 @@ mod tests {
         let current = codex(
             &dataset,
             Mode::Advanced,
-            false,
+            0,
             now,
             5,
             Default::default(),
@@ -173,14 +222,14 @@ mod tests {
             chart["guide"].as_array().unwrap().len() > 2,
             "four hours of valid use fit the advanced profile"
         );
-        let off = codex(&dataset, Mode::Off, false, now, 5, Default::default(), 20);
+        let off = codex(&dataset, Mode::Off, 0, now, 5, Default::default(), 20);
         assert_eq!(off[0]["guide"], json!([]));
         assert_eq!(off[0]["rate"], chart["rate"]);
         assert_eq!(off[0]["forecastRate"], chart["forecastRate"]);
         let prior = codex(
             &dataset,
             Mode::Adaptive,
-            true,
+            1,
             now,
             5,
             Default::default(),

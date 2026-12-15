@@ -71,3 +71,33 @@ test('the rate scale is stable for minor changes and separate between views',()=
   assert.equal(hours[0].start,hour)
   assert.equal(hours.at(-1).end,6*hour)
 })
+
+test('weekly heading arrows flank the label and disable at the history limits',()=>{
+  const calls=[]
+  const document={createElement:()=>({dataset:{},children:[],setAttribute(){},
+    append(...children){this.children.push(...children)},addEventListener(type,fn){this[type]=fn}})}
+  const browser={quotaDeck:{stepWeek:step=>calls.push(step)}}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser, document})
+  const nav=browser.quotaCharts.weekNav
+  const win={periodMs:week,resetAt:week*4,label:'每周'}
+  assert.equal(nav({...win,periodMs:5*hour},{codex:true},2),null)
+  assert.equal(nav(win,{codex:false},2),null)
+  for(const offset of [0,1,2]){
+    const [left,text,right]=nav(win,{codex:true,series:{weekOffset:offset}},2).children
+    assert.equal(text,['本周','上周','2 周前'][offset])
+    assert.equal(left.disabled,offset===2)
+    assert.equal(right.disabled,false)
+    if(!left.disabled)left.click()
+    if(!right.disabled)right.click()
+  }
+  const [older,latest,future]=nav({},{historyOnly:true},2).children
+  assert.equal(latest,'最近记录周')
+  assert.equal(older.disabled,false)
+  assert.equal(future.disabled,true)
+  const [back,title,forward]=nav(win,{codex:true},0,true).children
+  assert.equal(title,'下周')
+  assert.equal(back.disabled,false)
+  assert.equal(forward.disabled,true)
+  back.click()
+  assert.deepEqual(calls,[1,-1,1,-1,-1,1])
+})

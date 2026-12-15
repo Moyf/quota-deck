@@ -31,7 +31,7 @@ window.quotaControls = function (host) {
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
-  const notices=[s.configNotice,s.historyNotice,s.storageNotice].filter(Boolean)
+  const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
   for(const [id,label] of [['glm','GLM'],['codex','Codex']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
@@ -43,7 +43,6 @@ window.quotaControls = function (host) {
     group('interval','刷新间隔',radios('interval',Object.fromEntries([1,5,10,30].map(n=>[n,n+' 分钟'])),s.intervalMinutes,id=>interval(Number(id)))),
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
     group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
-      toggle('showLastWeek','显示上周用量'),
       item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
       group('provider-codex','OpenAI Codex',[

@@ -60,6 +60,36 @@ window.quotaCharts = (() => {
     return result
   }
 
+  function weekNav(win, options, depth, preview = false) {
+    const series = options.series
+    const weekly = options.codex && win.periodMs === week && Number.isFinite(win.resetAt)
+    if (!weekly && !options.historyOnly && !(series?.lastWeek && Number.isInteger(series.weekOffset))) return null
+    const offset = preview && weekly ? -1 : series?.weekOffset ?? 0
+    const nav = document.createElement('span')
+    nav.className = 'week-nav window-label'
+    nav.setAttribute('role', 'group')
+    nav.setAttribute('aria-label', '切换额度周次')
+    function arrow(delta, label, disabled) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = delta > 0 ? 'week-older' : 'week-newer'
+      button.disabled = disabled
+      button.setAttribute('aria-label', label)
+      if (!disabled) button.dataset.tooltip = label
+      button.addEventListener('click', () => window.quotaDeck.stepWeek(delta))
+      return button
+    }
+    const label = !weekly ? (offset ? format.formatMonthDay(series.start) + ' 起' : '最近记录周') :
+      offset === -1 ? '下周' : offset === 0 ? '本周' : offset === 1 ? '上周' : offset + ' 周前'
+    nav.append(
+      arrow(1, offset === -1 ? '返回本周' : '查看前一周', offset >= depth),
+      label,
+      arrow(-1, !weekly ? '查看后一周' : offset === 1 ? '返回本周' : offset === 0 ? '查看下周' : '查看后一周',
+        offset === -1 || (!weekly && offset === 0))
+    )
+    return nav
+  }
+
   function switcher(selected) {
     const group = document.createElement('div')
     group.className = 'week-switch'
@@ -162,5 +192,5 @@ window.quotaCharts = (() => {
     }
   }
 
-  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents}
+  return {credit,until,axis,ticks,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents}
 })()

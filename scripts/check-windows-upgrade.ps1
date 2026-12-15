@@ -66,6 +66,41 @@ foreach ($pass in 1, 2) {
 }
 node ../scripts/smoke-tauri-package.mjs "$oldDir\$binary"
 if ($LASTEXITCODE) { throw 'Upgraded WebView failed' }
+# Check the installed binary, not a build-directory copy. Smoke launches bypass
+# the instance guard, so use a disposable local-session receiver instead of
+# starting a live provider session on CI.
+function Test-QuitCommand([string]$Exe) {
+    foreach ($case in @(
+        @{ Args = '--quit'; Expected = 0 },
+        @{ Args = '--quit --smoke-test'; Expected = 2 }
+    )) {
+        $client = Start-Process -FilePath $Exe -ArgumentList $case.Args -WindowStyle Hidden -PassThru
+        if (!$client.WaitForExit(20000) -or $client.ExitCode -ne $case.Expected) {
+            throw "Unexpected result for $($case.Args)"
+        }
+    }
+    $prefix = 'Local\io.github.moyf.quota-deck-tauri'
+    $show = $null
+    $quit = $null
+    try {
+        $created = $false
+        $show = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "$prefix.show", [ref]$created)
+        if (!$created) { throw 'Unexpected existing widget on the disposable runner' }
+        $quit = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "$prefix.quit", [ref]$created)
+        if (!$created) { throw 'Unexpected quit event on the disposable runner' }
+        $client = Start-Process -FilePath $Exe -ArgumentList '--quit' -WindowStyle Hidden -PassThru
+        if (!$quit.WaitOne(15000) -or $show.WaitOne(0) -or $client.HasExited) {
+            throw 'Expected a quit signal, no activation and a wait for shutdown'
+        }
+    } finally {
+        if ($quit) { $quit.Dispose() }
+        if ($show) { $show.Dispose() }
+    }
+    if (!$client.WaitForExit(15000) -or $client.ExitCode -ne 0) {
+        throw 'Quit command did not confirm shutdown'
+    }
+}
+Test-QuitCommand (Join-Path $oldDir $binary)
 # Avoid leaving a competing uninstall registration for the subsequent /D smoke.
 Invoke-Setup "$oldDir\uninstall.exe" "/S _?=$oldDir"
 if ((Test-Path "$uninstall\$new") -or (Test-Path "$oldDir\$binary")) { throw 'Removal failed' }

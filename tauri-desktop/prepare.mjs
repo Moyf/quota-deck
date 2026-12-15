@@ -23,6 +23,10 @@ if (legacyWidget) {
   preferences=replace(preferences,'codexDaily: true,','codexDaily: true, showRemaining: false,')
   preferences=replace(preferences,"'predictRate', 'showLastWeek']","'predictRate', 'showLastWeek', 'showRemaining']")
 }
+// Only Electron still uses a persistent last-week toggle. The Tauri widget
+// navigates with arrows and starts on the current week, including on upgrade.
+preferences=replace(preferences,'    showLastWeek: false,\n','')
+preferences=replace(preferences,", 'showLastWeek'",'')
 await put('upstream.js',exportModule('QdPrefs',preferences)+exportModule('QdDemo',await read('demo.cjs')))
 function replace(text,from,to) {
   if (!text.includes(from)) throw Error('Upstream integration point changed: '+from)
@@ -168,6 +172,34 @@ adapt("      forecast.dataset.tooltip = reachesZero", "      forecast.dataset.to
 adapt("        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis",
       "        : (series.coupon ? '预计券到期时剩余 ' : '预计重置时剩余 ') + format.formatNumber(endBalance) + '%' + basis)")
 adapt("    plot.append(el('span', 'chart-empty', empty))", "    if (!initialGuide.length) plot.append(el('span', 'chart-empty', empty))")
+// With a scoped offline snapshot there is no live window block. Keep the
+// local history entry point even if both optional plots are disabled.
+adapt('        for (const series of state.charts || []) {', `        if (state.weeklyDepth > 0 && !state.charts?.some(series => series.lastWeek)) {
+          body.append(window.quotaCharts.weekNav({}, {historyOnly:true}, state.weeklyDepth))
+        }
+        for (const series of state.charts || []) {`)
+adapt('function windowBlock(win, now, options = {}) {', `function windowBlock(win, now, options = {}) {
+  const weekNav = window.quotaCharts.weekNav(win, options, state.weeklyDepth, state.previewNextWeek)
+  if (state.previewNextWeek && weekNav && options.codex) {
+    const node = el('div', 'window window-next-week window-daily')
+    node.dataset.resetAt = String(win.resetAt + win.periodMs)
+    node.dataset.periodMs = String(win.periodMs)
+    node.dataset.creditExpiries = JSON.stringify(options.credits > 0 ? options.creditExpiries : [])
+    const head = el('div', 'window-head')
+    head.append(weekNav, el('span', 'week-expiry-summary'))
+    const row = el('div', 'bar-row')
+    const bar = el('div', 'bar')
+    bar.append(el('div', 'bar-seps'))
+    row.append(bar, el('div', 'bar-resets'))
+    node.append(head, row, el('div', 'bar-days'), el('div', 'window-meta'))
+    updateWindowMeta(node, now)
+    return node
+  }`)
+adapt("    el('span', 'window-label', win.label),", "    weekNav ?? el('span', 'window-label', win.label),")
+adapt("node.append(el('div', 'window-label', win.label + ' · 上周'))",
+      "node.append(weekNav ?? el('div', 'window-label', win.label + ' · 上周'))")
+adapt('上周暂无记录', '该周暂无记录')
+adapt('上周暂无连续有效采样', '该周暂无连续有效采样')
 adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const expiry = window.quotaCharts.credit(win, options, now)
   const deadline = expiry && state.weeklyView === 'untilExpiry' ? expiry : null
@@ -190,11 +222,24 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   const deadline = Number(node.dataset.creditEnd)
   const end = deadline || resetAt
   const periodMs = end - start
-  updateTimeProgress(node, now)
+  const preview = node.classList.contains('window-next-week')
+  if (!preview) updateTimeProgress(node, now)
   const segments = window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))`)
 adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
       "...(deadline ? [{percent:100, at:deadline}] : format.inPeriodResets(expiries, resetAt, periodMs, now)).map")
 adapt("format.formatMonthDay(at)} 到期", "format.formatDateTime(at)} 到期")
+adapt('marker.dataset.tooltip = `本周期内有重置券可用：',
+      "marker.dataset.tooltip = preview ? '重置券 ' + format.formatDateTime(at) + ' 到期' : `本周期内有重置券可用：")
+adapt("  // 倒计时居左、重置时间居右", `  if (preview) {
+    node.querySelector('.week-expiry-summary').textContent = resets.childElementCount
+      ? '重置券到期' : '暂无已知到期券'
+    meta.replaceChildren(
+      el('span', 'meta-countdown', format.formatDateTime(start) + ' 开始'),
+      el('span', 'meta-reset-at', format.formatDateTime(end) + ' 结束')
+    )
+    return
+  }
+  // 倒计时居左、重置时间居右`)
 adapt("    el('span', 'meta-reset-at', format.formatDateTime(resetAt))", "    el('span', 'meta-reset-at', deadline ? '券到期 '+format.formatDateTime(deadline) : format.formatDateTime(resetAt))")
 adapt("  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)", `  if ([...cards.querySelectorAll('[data-next-credit]')].some(n => now >= Number(n.dataset.nextCredit))) {
     render(state)
