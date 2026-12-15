@@ -195,13 +195,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
         "hide" => {
             let _ = main.close();
         }
-        "quit" => {
-            let _ = shell::save(&main);
-            if let Some(w) = app.get_webview_window("settings") {
-                let _ = shell::save(&w);
-            }
-            app.exit(0);
-        }
+        "quit" => shell::quit(&app),
         #[cfg(any(windows, target_os = "macos"))]
         "app" | "data" | "config" | "github" | "glm" => {
             #[cfg(windows)]

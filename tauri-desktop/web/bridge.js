@@ -29,6 +29,7 @@
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
   const state = {
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
+    weeklyDepth:0, previewNextWeek:false,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
@@ -48,6 +49,7 @@
   const tuning=()=>({...state.preferences.tuning,...adaptive})
   state.preferences.showRecommended=mode!=='off'
   state.preferences.predictRate=mode!=='off'
+  let weeklyOffset = 0 // Temporary arrow navigation always starts on this week.
   let timer, pendingMove = false, chartVersion = 0, hasSnapshot = false
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
@@ -127,6 +129,9 @@
     live.setAttribute('aria-label',live.dataset.tooltip)
     live.textContent = state.disconnected ? '连接' : '断开'
     hasSnapshot = false
+    state.weeklyDepth = 0
+    state.previewNextWeek = false
+    weeklyOffset = 0
     ++chartVersion
     state.charts = []
     state.extraCharts = {}
@@ -198,8 +203,7 @@
   async function replot(keepOnError=false) {
     const version = ++chartVersion
     const p = state.preferences
-    const previous = p.showLastWeek
-    if (state.disconnected || (!previous && p.balanceChart==='off' && p.rateChart==='off')) {
+    if (state.disconnected || (!weeklyOffset && p.balanceChart==='off' && p.rateChart==='off')) {
       state.charts = []
       return
     }
@@ -207,7 +211,7 @@
     try {
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
-        previous, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
+        weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
       })
       if (version === chartVersion && !state.disconnected) state.charts = plots
     } catch {
@@ -290,6 +294,8 @@
           const n=typeof d === 'string' ? Date.parse(d) : d
           return Number.isFinite(n) && n>0 && n<=8.64e15 ? n : null
         })
+        state.weeklyDepth = Number.isInteger(r.weeklyDepth) ? Math.min(8, Math.max(0, r.weeklyDepth)) : 0
+        weeklyOffset = Math.min(weeklyOffset, state.weeklyDepth)
         hasSnapshot = true
         state.historyNotice = r.historyNotice
         await replot()
@@ -320,6 +326,23 @@
       }
     }
   }
+  function stepWeek(delta) {
+    if (state.disconnected || (!hasSnapshot && !state.refreshing) || ![-1, 1].includes(delta)) return
+    // Next week only needs the current reset and known coupon dates. Keep the
+    // current plots intact and never send negative offsets to the native API.
+    const current = state.previewNextWeek ? -1 : weeklyOffset
+    const next = current + delta
+    if (next < -1 || next > state.weeklyDepth) return
+    if (next === -1 || state.previewNextWeek) {
+      state.previewNextWeek = next === -1
+      emit()
+      return
+    }
+    weeklyOffset = next
+    if (!hasSnapshot) return // The in-flight refresh will render the selected week.
+    // Paging only uses the in-memory Codex snapshot; do not refresh suppliers.
+    void replot(true).then(emit)
+  }
   function patch(update) {
     const previous=state.preferences
     state.preferences=applyPreferencesPatch(previous,update,knownSources.map(s=>s.id))
@@ -327,7 +350,7 @@
     // Low/medium/high are heights, not different data sets. Keep the existing
     // charts mounted rather than producing a short, empty intermediate frame.
     const toggledChart=['balanceChart','rateChart'].some(key=>(previous[key]==='off')!==(state.preferences[key]==='off'))
-    const changedPlot = ['showRecommended','showLastWeek','tuning'].some(k=>Object.hasOwn(update,k))
+    const changedPlot = ['showRecommended','tuning'].some(k=>Object.hasOwn(update,k))
     if (toggledChart || changedPlot) updatePlots(toggledChart && !changedPlot)
     emit()
   }
@@ -336,6 +359,8 @@
   function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
   function inheritDisplay(saved) {
     const received = saved?.preferences
+    state.previewNextWeek = false
+    weeklyOffset = 0
     if (!received || typeof received !== 'object') return
     const order = received.order
     const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
@@ -518,7 +543,7 @@
   window.quotaDeck = {
     state: async()=>snapshot(),
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
-    weeklyView,
+    weeklyView, stepWeek,
     async contextMenu(){
       const items=nativeItems(controls().model)
       try { await invoke('widget_menu',{items}) } catch { await open() }
@@ -565,7 +590,7 @@
     const p = state.preferences
     if (state.disconnected || !hasSnapshot || state.refreshing) return
     const jobs = []
-    if (!p.showLastWeek && (p.balanceChart!=='off' || (p.rateChart!=='off' && p.showRecommended && mode!=='off'))) jobs.push(replot())
+    if (p.balanceChart!=='off' || (p.rateChart!=='off' && p.showRecommended && mode!=='off')) jobs.push(replot())
     if (extraPlots.size && p.rateChart!=='off' && p.showRecommended) jobs.push(replotSuppliers())
     if (jobs.length) void Promise.all(jobs).then(emit)
   },60000)
