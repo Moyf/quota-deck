@@ -2,7 +2,7 @@
 //! on the native side. No chart action performs a provider request.
 use quota_app::{Analysis, Dataset, Options};
 use quota_deck_forecast::Mode;
-use quota_model::history::BreakKind;
+use quota_model::history::{BalanceEvent, BreakKind};
 use serde_json::{json, Value};
 
 pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
@@ -30,8 +30,16 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                 let (a, b) = (edge.from, edge.to);
                 match edge.kind {
                     BreakKind::Gap => gaps.push([(a.time, a.remaining), (b.time, b.remaining)]),
-                    BreakKind::Reset => {
-                        resets.push(json!({"t":b.time, "from":a.remaining, "to":b.remaining}))
+                    BreakKind::Event { event, gap } => {
+                        let (kind, due) = match event {
+                            BalanceEvent::Scheduled { due } => ("scheduled", Some(due)),
+                            BalanceEvent::EarlyCycle => ("earlyCycle", None),
+                            BalanceEvent::NewCycle => ("newCycle", None),
+                            BalanceEvent::Restored => ("restored", None),
+                            BalanceEvent::Rise => ("rise", None),
+                        };
+                        resets.push(json!({"t":b.time, "fromTime":a.time, "from":a.remaining,
+                            "to":b.remaining, "kind":kind, "gap":gap, "due":due}))
                     }
                 }
             }
@@ -102,6 +110,38 @@ mod tests {
     use quota_model::history::WEEK;
 
     #[test]
+    fn cycle_boundary_uses_previous_reading_only_for_the_marker() {
+        let start = 1_800_000_000_000u64;
+        let data = |reset, used| {
+            json!({"windows":[{"id":"secondary_window","label":"Week",
+            "periodMs":WEEK,"resetAt":reset,"usedPercent":used}]})
+        };
+        let now = start + 60_000;
+        let current = data(start + WEEK, 15);
+        let snapshot = json!({"providers":{"codex":{"dataAt":now,"data":current}},"history":[
+            {"provider":"codex","timestampMs":start-60_000,"sampleIntervalMs":300_000,
+             "data":data(start,10)},
+            {"provider":"codex","timestampMs":now,"sampleIntervalMs":300_000,"data":current}
+        ]});
+        let charts = codex(
+            &Dataset::codex(&snapshot),
+            Mode::Off,
+            0,
+            now,
+            5,
+            Default::default(),
+            20,
+        );
+        assert_eq!(charts[0]["balance"], json!([[[now, 85.0]]]));
+        assert_eq!(
+            charts[0]["resets"],
+            json!([{"fromTime":start-60_000,"t":now,
+            "from":90.0,"to":85.0,"kind":"scheduled","due":start,"gap":false}])
+        );
+        assert_eq!(charts[0]["gaps"], json!([]));
+    }
+
+    #[test]
     fn weeks_page_back_from_reset_without_moving_the_short_window() {
         let reset = 1_800_000_000_000u64;
         let now = reset - 86_400_000;
@@ -128,6 +168,16 @@ mod tests {
             assert_eq!(charts[0]["weekOffset"], n);
             assert_eq!(charts[0]["lastWeek"], n > 0);
             assert_eq!(charts[0]["balance"], json!([[[start,65.0]]]));
+            // A previous observation can mark a reset at this page's left
+            // edge, but must not duplicate data or leak into the prior week.
+            if n < 2 {
+                assert_eq!(charts[0]["resets"].as_array().unwrap().len(), 1);
+                assert_eq!(charts[0]["resets"][0]["kind"], "scheduled");
+                assert_eq!(charts[0]["resets"][0]["t"], start);
+                assert_eq!(charts[0]["resets"][0]["gap"], true);
+            } else {
+                assert_eq!(charts[0]["resets"], json!([]));
+            }
             assert_eq!(charts[1]["end"], now + 60_000);
             assert_eq!(charts[1]["lastWeek"], false);
             assert!(charts[1]["weekOffset"].is_null());

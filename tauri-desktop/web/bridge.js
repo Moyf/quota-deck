@@ -29,6 +29,7 @@
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
   const state = {
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
+    edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
     weeklyDepth:0, previewNextWeek:false,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
@@ -137,6 +138,7 @@
     state.extraCharts = {}
     state.providers = {}
     state.historyNotice = null
+    state.chartNotice = null
     state.fetchedAt = null
     if (state.disconnected) {
       state.refreshing = true
@@ -158,6 +160,7 @@
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
+      edgeReverse:state.edgeReverse,edgePower:state.edgePower,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
@@ -181,7 +184,7 @@
     return result
   }
   function emit() {
-    const notices=[state.historyNotice,state.configNotice,state.storageNotice].filter(Boolean)
+    const notices=[state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
     note.hidden = !notices.length
     note.textContent = notices.join(' · ')
     // A page rendering failure must not turn a successful refresh into a
@@ -205,6 +208,7 @@
     const p = state.preferences
     if (state.disconnected || (!weeklyOffset && p.balanceChart==='off' && p.rateChart==='off')) {
       state.charts = []
+      state.chartNotice = null
       return
     }
     if (!hasSnapshot) return
@@ -213,11 +217,18 @@
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
         weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
       })
-      if (version === chartVersion && !state.disconnected) state.charts = plots
+      if (version === chartVersion && !state.disconnected) {
+        state.charts = plots
+        state.chartNotice = null
+      }
     } catch {
       if (version === chartVersion) {
         if (!keepOnError) state.charts = []
-        state.historyNotice = '图表计算失败'
+        // Rapid clicks may have advanced several pages. Resume from the week
+        // that is actually still visible, not the last attempted destination.
+        weeklyOffset = state.charts.find(s => Number.isInteger(s.weekOffset))?.weekOffset ?? 0
+        if (weeklyOffset) state.previewNextWeek = false
+        state.chartNotice = '图表计算失败'
       }
     }
   }
@@ -296,6 +307,9 @@
         })
         state.weeklyDepth = Number.isInteger(r.weeklyDepth) ? Math.min(8, Math.max(0, r.weeklyDepth)) : 0
         weeklyOffset = Math.min(weeklyOffset, state.weeklyDepth)
+        if (!data?.windows?.some(w => w.periodMs===7*86400000 && Number.isFinite(w.resetAt))) {
+          state.previewNextWeek = false
+        }
         hasSnapshot = true
         state.historyNotice = r.historyNotice
         await replot()
@@ -312,6 +326,10 @@
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null
       state.historyNotice = null
+      state.chartNotice = null
+      weeklyOffset = 0
+      state.previewNextWeek = false
+      state.weeklyDepth = 0
       hasSnapshot = false
       state.charts = []
       ++chartVersion
@@ -335,6 +353,7 @@
     if (next < -1 || next > state.weeklyDepth) return
     if (next === -1 || state.previewNextWeek) {
       state.previewNextWeek = next === -1
+      state.chartNotice = null
       emit()
       return
     }
@@ -354,7 +373,10 @@
     if (toggledChart || changedPlot) updatePlots(toggledChart && !changedPlot)
     emit()
   }
-  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:state.edgeLength})
+  // Keep a short standard length intact when the power tube needs more room.
+  const edgeMin = () => state.edgePower ? 112 : 80
+  const edgeLength = () => Math.max(edgeMin(), state.edgeLength)
+  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
     .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
   function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
   function inheritDisplay(saved) {
@@ -424,7 +446,7 @@
   }
   function adjust(key,value){
     if(key==='edgeLength') {
-      if(!validLength(value)||value===state.edgeLength)return
+      if(!validLength(value)||value<edgeMin()||value===edgeLength())return
       state.edgeLength=value
       persisted()
       if(state.edgeAutoHide)void dock('configure')
@@ -445,9 +467,10 @@
     emit()
   }
   function displayOption(key,value) {
-    if(!['balanceBackfill','floatingFooter','edgeAutoHide'].includes(key))return
+    if(!['balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
+    const before=edgeLength()
     state[key]=value===true
-    if(key==='edgeAutoHide')void dock('configure')
+    if(key==='edgeAutoHide'||(state.edgeAutoHide && before!==edgeLength()))void dock('configure')
     persisted()
     emit()
   }
@@ -459,6 +482,7 @@
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
+      edgeLength:edgeLength(),edgeMin:edgeMin(),
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
@@ -488,7 +512,7 @@
     const summary=[state.demo?'演示 · Quota Deck':'Quota Deck']
     for(const id of state.preferences.visible){
       const p=state.providers[id]
-      const w=p?.data?.tokenWindow||p?.data?.windows?.[0]
+      const w=p?.data?.tokenWindow||p?.data?.weeklyWindow||p?.data?.windows?.[0]
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
       if(!name)continue
       let value=p?.error?'离线':state.disconnected?'未连接':'…'

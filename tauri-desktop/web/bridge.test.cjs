@@ -675,6 +675,42 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal((await bridge.state()).disconnected,true)
 })
 
+test('mini direction and power are independent, persisted and apply the same minimum to native docking and settings',async()=>{
+  const {settings,bridge,calls,storage,native,trays}=mock(name=>assert.equal(name,'dock_widget'))
+  const model=await settings.read()
+  assert.equal(model.ranges.edgeLength.min,80)
+  assert.equal((await bridge.state()).edgePower,false)
+  assert.equal((await bridge.state()).edgeReverse,false)
+  let power
+  settings.subscribe(model=>{power=model})
+  assert.equal((await bridge.state()).edgeAutoHide,true)
+  settings.adjust('edgeLength',84)
+  settings.select('edgeDirection:reverse')
+  assert.equal((await bridge.state()).edgePower,false)
+  assert.equal(calls.at(-1)[1].length,84)
+  await native.get('quota-action')({payload:'edgeTheme:power'})
+  settings.adjust('edgeLength',95)
+  assert.equal(power.appearance.edgeLength,112)
+  assert.equal(power.ranges.edgeLength.min,112)
+  assert.equal(power.ranges.edgeLength.initial,112)
+  assert.equal(calls.at(-1)[1].length,112)
+  await tick()
+  assert.ok(JSON.stringify(trays.at(-1)).includes('edgeTheme:power'))
+  const restart=mock(name=>assert.equal(name,'dock_widget'),storage)
+  restart.settings.subscribe(model=>{power=model})
+  await restart.bridge.onDock(()=>{})
+  assert.equal(restart.calls.at(-1)[1].length,112)
+  assert.equal((await restart.bridge.state()).edgeReverse,true)
+  restart.settings.select('edgeTheme:standard')
+  assert.equal(restart.calls.at(-1)[1].length,84)
+  assert.equal((await restart.bridge.state()).edgeReverse,true)
+  restart.settings.adjust('edgeLength',540)
+  restart.settings.select('edgeDirection:forward')
+  restart.settings.select('edgeTheme:power')
+  assert.equal(power.appearance.edgeLength,540)
+  assert.equal((await restart.bridge.state()).edgeReverse,false)
+})
+
 test('native resize leaves edge attachment in place',async()=>{
   const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeAutoHide:true})]])
   const {bridge,calls}=mock(()=>[],storage)
@@ -699,6 +735,8 @@ test('the footer does not expose the connection button and the mini uses card op
   assert.equal(live.hidden,true)
   const css=read('dist/widget-layout.css')
   assert.match(css,/#edge-tab \{ background: rgb\(var\(--panel-rgb\) \/ var\(--card-alpha\)\)/)
+  const background=read('dist/edge-power.css').match(/background: linear-gradient\(110deg,[^;]+/)[0]
+  assert.equal(background.split('var(--card-alpha)').length-1,4)
   assert.match(css,/#edge-tab:hover:not\(:focus-visible\) \{ border-color: var\(--card-border-hover\)/)
   assert.match(css,/#footer \.footer-button\[hidden\] \{ display: none/)
 })
@@ -738,7 +776,7 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
     querySelector:s=>({'.edge-label':label,'.edge-meter':meter,'.edge-value':value})[s]}
   const source=read('dist/renderer.js')
   const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
-  const context={edgeTab,state,prefs:()=>prefs,format,el:(_,cls)=>({cls,style:{}})}
+  const context={edgeTab,state,prefs:()=>prefs,format,window:{quotaCreditTimer(){}},el:(_,cls)=>({cls,style:{}})}
   const update=vm.runInNewContext(fn('displayPercent')+'\n'+fn('updateEdgeTab')+'\nupdateEdgeTab',context)
   update(now)
   assert.equal(value.textContent,'92%')
@@ -753,6 +791,100 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   assert.equal(edgeTab.dataset.level,'red')
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)
+  state.edgePower=true
+  state.edgeReverse=true
+  let used
+  context.window.quotaPowerMeter=(node,n)=>{assert.equal(node,meter);used=n}
+  update(now)
+  assert.equal(edgeTab.dataset.reverse,'true')
+  assert.equal(edgeTab.dataset.power,'true')
+  assert.equal(used,92)
+  assert.equal(label.textContent,'周余')
+  assert.equal(value.textContent,'8%')
+  assert.deepEqual(marks.map(m=>m.style.left),ticks)
+  state.providers={}
+  update(now)
+  assert.equal(used,null)
+  assert.equal(value.textContent,'—')
+})
+
+test('power lamps sweep through amber, settle at solid endpoints and respect reduced motion',()=>{
+  const lamps=new Map()
+  const ctx={fillRect(x,y,w,h){if(y===7 && x>=5 && x<101)lamps.set(x,this.fillStyle)}}
+  const meter={clientWidth:96,prepend(){}}
+  let motion=false, frame
+  const window={}
+  vm.runInNewContext(read('dist/edge-power.js'),{
+    window,document:{createElement:()=>({getContext:()=>ctx})},
+    matchMedia:()=>({matches:!motion}),performance:{now:()=>0},
+    requestAnimationFrame:f=>{frame=f},cancelAnimationFrame:()=>{frame=null}
+  })
+  const update=value=>window.quotaPowerMeter(meter,value)
+  const colors=()=>[...new Set(lamps.values())]
+  update(null)
+  const idle=colors()[0]
+  update(0)
+  const green=colors()[0]
+  assert.equal(colors().length,1)
+  assert.notEqual(green,idle)
+  motion=true
+  update(100)
+  frame(210)
+  const [red,amber,remaining]=colors()
+  assert.equal(remaining,green)
+  assert.notEqual(red,amber)
+  assert.equal([...lamps.values()].filter(c=>c===green).length,15)
+  frame(420)
+  assert.deepEqual(colors(),[red])
+  motion=false
+  update(25)
+  assert.deepEqual(colors(),[red,amber,green])
+  assert.equal([...lamps.values()].filter(c=>c===green).length,23)
+  for(const value of [1,99]){
+    update(value)
+    assert.equal(colors()[0],red)
+    assert.equal(colors().at(-1),green)
+  }
+  update(0)
+  assert.deepEqual(colors(),[green])
+})
+
+test('coupon countdown skips used or expired entries, changes precision and releases its clock',()=>{
+  const window={},body={dataset:{dock:'left'}}
+  const tab={setAttribute(_,value){this.label=value},append(node){this.timer=node}}
+  let job,now=0
+  vm.runInNewContext(read('dist/edge-power.js'),{
+    window,Date:{now:()=>now},document:{body,createElement:()=>({
+      dataset:{},setAttribute(){},remove(){delete tab.timer}
+    })},clearTimeout:()=>{job=null},setTimeout:(fn,delay)=>{job={fn,delay}}
+  })
+  const data={credits:2,creditExpiries:[0,NaN,36*HOUR,1500]}
+  const update=()=>window.quotaCreditTimer(tab,data,now,'周 25%')
+  update()
+  assert.equal(tab.timer.textContent,'00时\n00分\n02秒')
+  assert.equal(job.delay,500)
+  now=500
+  job.fn()
+  assert.match(tab.label,/01秒到期/)
+  now=1500
+  job.fn()
+  assert.equal(tab.timer.textContent,'1天\n11时\n59分')
+  assert.equal(tab.timer.dataset.urgent,'false')
+  body.dataset.dock='top'
+  now=35*HOUR
+  update()
+  assert.equal(tab.timer.textContent,'01:00:00')
+  assert.equal(tab.timer.dataset.urgent,'true')
+  data.credits=0
+  update()
+  assert.equal(tab.timer,undefined)
+  assert.equal(tab.label,'周 25%')
+  assert.equal(job,null)
+  data.credits=1
+  update()
+  tab.hidden=true
+  job.fn()
+  assert.equal(job,null)
 })
 
 test('Codex network drafts stay in settings; testing is read-only and save refreshes once',async()=>{
@@ -984,4 +1116,40 @@ test('next week preview preserves live plots and coupon view without new request
   assert.deepEqual(after.charts,before.charts)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
+})
+
+test('a failed week request restores the displayed cursor without swallowing history warnings',async()=>{
+  const offsets=[]
+  let fail=true
+  const {bridge,live}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:2,historyNotice:'只读跟随'}
+    if(name==='codex_charts'){
+      offsets.push(args.weeklyOffset)
+      if(fail && args.weeklyOffset)throw Error('calculation failed')
+      return [{id:'5h',weekOffset:null},{id:'week',weekOffset:args.weeklyOffset}]
+    }
+    return []
+  })
+  bridge.preferences({balanceChart:'low'})
+  await live.events.click()
+  bridge.stepWeek(1)
+  await tick()
+  assert.equal((await bridge.state()).chartNotice,'图表计算失败')
+  bridge.stepWeek(-1)
+  assert.deepEqual(offsets,[0,1])
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  assert.equal((await bridge.state()).chartNotice,null)
+  bridge.stepWeek(1)
+  fail=false
+  bridge.stepWeek(1)
+  await tick()
+  fail=true
+  bridge.stepWeek(1)
+  await tick()
+  assert.equal((await bridge.state()).charts[1].weekOffset,1)
+  bridge.stepWeek(-1)
+  await tick()
+  assert.deepEqual(offsets,[0,1,1,2,0])
+  assert.equal((await bridge.state()).chartNotice,null)
+  assert.equal((await bridge.state()).historyNotice,'只读跟随')
 })
