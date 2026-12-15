@@ -136,7 +136,7 @@ test('forecast and range changes keep the last completed charts until the latest
     if(name==='codex_charts')return results.length===0
       ? (results.push(null),[{id:'original'}])
       : new Promise(resolve=>results.push(resolve))
-    if(name==='refresh')return {providers:{}}
+    if(name==='refresh')return {providers:{},weeklyDepth:1}
     return []
   })
   bridge.preferences({rateChart:'medium',balanceChart:'low'})
@@ -144,7 +144,7 @@ test('forecast and range changes keep the last completed charts until the latest
   const frames=[]
   bridge.subscribe(s=>frames.push(s.charts.map(chart=>chart.id).join()))
   bridge.preferences({showRecommended:false})
-  bridge.preferences({showLastWeek:true})
+  bridge.stepWeek(1)
   assert.equal((await bridge.state()).charts[0].id,'original')
   results[2]([{id:'latest'}])
   await tick()
@@ -316,11 +316,11 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
 test('native chart changes stay offline and stale replies cannot replace a newer view', async()=>{
   let release
   const {bridge,live,calls,settings}=mock((name,args)=>{
-    if(name==='refresh') return {providers:{}}
+    if(name==='refresh') return {providers:{},weeklyDepth:1}
     if(name==='glm_key_status') return {supported:false}
     if(name==='list_electron_sources') return []
     if(name==='codex_charts') {
-      if(args.previous) return new Promise(resolve=>{release=resolve})
+      if(args.weeklyOffset) return new Promise(resolve=>{release=resolve})
       return [{id:'week',mode:args.mode}]
     }
     assert.fail(name)
@@ -334,8 +334,8 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   settings.adjust('deadlineMinutes',90)
   assert.equal(calls.at(-1)[1].weighted.deadlineMinutes,90)
   assert.equal(calls.at(-1)[1].weighted.halfLifeDays,3)
-  bridge.preferences({showLastWeek:true})
-  bridge.preferences({showLastWeek:false})
+  bridge.stepWeek(1)
+  bridge.stepWeek(-1)
   release([{id:'old'}])
   await new Promise(resolve=>setImmediate(resolve))
   assert.deepEqual((await bridge.state()).charts,[{id:'week',mode:'adaptive'}])
@@ -443,7 +443,7 @@ test('widget and tray select the same week range without refreshing or replacing
   const {bridge,live,calls,settings,native,storage}=mock((name,args)=>{
     if (name==='refresh') return {providers:{}}
     if (name==='list_electron_sources') return []
-    if (name==='codex_charts') return [{id:'week',previous:args.previous}]
+    if (name==='codex_charts') return [{id:'week',weekOffset:args.weeklyOffset}]
     if (name==='widget_menu'||name==='open_weekly_report') return
     assert.fail(name)
   })
@@ -466,23 +466,32 @@ test('widget and tray select the same week range without refreshing or replacing
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
 })
 
-test('weekly display toggle persists beside the separate report and replots locally',async()=>{
-  const {native,settings,storage,live,calls,bridge}=mock((name,args)=>{
-    if(name==='refresh')return {providers:{}}
+test('old weekly preference is discarded and only the standalone report stays in menus',async()=>{
+  const key='quota-deck-rust-display-v1'
+  const storage=new Map([[key,JSON.stringify({preferences:{showLastWeek:true,balanceChart:'medium'}})]])
+  const {settings,live,calls,bridge,trays}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:1}
     if(name==='list_electron_sources')return []
-    if(name==='codex_charts')return [{lastWeek:args.previous}]
+    if(name==='codex_charts')return [{weekOffset:args.weeklyOffset}]
+    if(name==='widget_menu')return
     assert.fail(name)
-  })
-  const codex=(await settings.read()).items.find(i=>i.id==='codex').children
-  assert.equal(codex.find(i=>i.id==='showLastWeek').checked,false)
-  assert.ok(codex.some(i=>i.id==='weeklyReport'))
+  },storage)
   await live.events.click()
-  await native.get('quota-action')({payload:'showLastWeek'})
+  await bridge.contextMenu()
+  const menus=[(await settings.read()).items,calls.find(([name])=>name==='widget_menu')[1].items]
+  if(trays.length)menus.push(trays.at(-1).items)
+  for(const items of menus){
+    const codex=items.find(i=>i.id==='codex').children
+    assert.ok(!codex.some(i=>i.id==='showLastWeek'))
+    assert.ok(codex.some(i=>i.id==='weeklyReport'))
+  }
+  assert.equal((await bridge.state()).charts[0].weekOffset,0)
+  bridge.stepWeek(1)
   await tick()
-  assert.equal((await bridge.state()).charts[0].lastWeek,true)
+  assert.equal((await bridge.state()).charts[0].weekOffset,1)
+  bridge.preferences({cardOpacity:77})
+  assert.equal(Object.hasOwn(JSON.parse(storage.get(key)).preferences,'showLastWeek'),false)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
-  const restarted=mock(()=>assert.fail('network'),storage)
-  assert.equal((await restarted.bridge.state()).preferences.showLastWeek,true)
 })
 
 test('explicit tray connect reports configuration failures and clears notices on recovery',async()=>{
@@ -666,6 +675,42 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal((await bridge.state()).disconnected,true)
 })
 
+test('mini direction and power are independent, persisted and apply the same minimum to native docking and settings',async()=>{
+  const {settings,bridge,calls,storage,native,trays}=mock(name=>assert.equal(name,'dock_widget'))
+  const model=await settings.read()
+  assert.equal(model.ranges.edgeLength.min,80)
+  assert.equal((await bridge.state()).edgePower,false)
+  assert.equal((await bridge.state()).edgeReverse,false)
+  let power
+  settings.subscribe(model=>{power=model})
+  assert.equal((await bridge.state()).edgeAutoHide,true)
+  settings.adjust('edgeLength',84)
+  settings.select('edgeDirection:reverse')
+  assert.equal((await bridge.state()).edgePower,false)
+  assert.equal(calls.at(-1)[1].length,84)
+  await native.get('quota-action')({payload:'edgeTheme:power'})
+  settings.adjust('edgeLength',95)
+  assert.equal(power.appearance.edgeLength,112)
+  assert.equal(power.ranges.edgeLength.min,112)
+  assert.equal(power.ranges.edgeLength.initial,112)
+  assert.equal(calls.at(-1)[1].length,112)
+  await tick()
+  assert.ok(JSON.stringify(trays.at(-1)).includes('edgeTheme:power'))
+  const restart=mock(name=>assert.equal(name,'dock_widget'),storage)
+  restart.settings.subscribe(model=>{power=model})
+  await restart.bridge.onDock(()=>{})
+  assert.equal(restart.calls.at(-1)[1].length,112)
+  assert.equal((await restart.bridge.state()).edgeReverse,true)
+  restart.settings.select('edgeTheme:standard')
+  assert.equal(restart.calls.at(-1)[1].length,84)
+  assert.equal((await restart.bridge.state()).edgeReverse,true)
+  restart.settings.adjust('edgeLength',540)
+  restart.settings.select('edgeDirection:forward')
+  restart.settings.select('edgeTheme:power')
+  assert.equal(power.appearance.edgeLength,540)
+  assert.equal((await restart.bridge.state()).edgeReverse,false)
+})
+
 test('native resize leaves edge attachment in place',async()=>{
   const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeAutoHide:true})]])
   const {bridge,calls}=mock(()=>[],storage)
@@ -690,6 +735,8 @@ test('the footer does not expose the connection button and the mini uses card op
   assert.equal(live.hidden,true)
   const css=read('dist/widget-layout.css')
   assert.match(css,/#edge-tab \{ background: rgb\(var\(--panel-rgb\) \/ var\(--card-alpha\)\)/)
+  const background=read('dist/edge-power.css').match(/background: linear-gradient\(110deg,[^;]+/)[0]
+  assert.equal(background.split('var(--card-alpha)').length-1,4)
   assert.match(css,/#edge-tab:hover:not\(:focus-visible\) \{ border-color: var\(--card-border-hover\)/)
   assert.match(css,/#footer \.footer-button\[hidden\] \{ display: none/)
 })
@@ -729,7 +776,7 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
     querySelector:s=>({'.edge-label':label,'.edge-meter':meter,'.edge-value':value})[s]}
   const source=read('dist/renderer.js')
   const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
-  const context={edgeTab,state,prefs:()=>prefs,format,el:(_,cls)=>({cls,style:{}})}
+  const context={edgeTab,state,prefs:()=>prefs,format,window:{quotaCreditTimer(){}},el:(_,cls)=>({cls,style:{}})}
   const update=vm.runInNewContext(fn('displayPercent')+'\n'+fn('updateEdgeTab')+'\nupdateEdgeTab',context)
   update(now)
   assert.equal(value.textContent,'92%')
@@ -744,6 +791,100 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   assert.equal(edgeTab.dataset.level,'red')
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)
+  state.edgePower=true
+  state.edgeReverse=true
+  let used
+  context.window.quotaPowerMeter=(node,n)=>{assert.equal(node,meter);used=n}
+  update(now)
+  assert.equal(edgeTab.dataset.reverse,'true')
+  assert.equal(edgeTab.dataset.power,'true')
+  assert.equal(used,92)
+  assert.equal(label.textContent,'周余')
+  assert.equal(value.textContent,'8%')
+  assert.deepEqual(marks.map(m=>m.style.left),ticks)
+  state.providers={}
+  update(now)
+  assert.equal(used,null)
+  assert.equal(value.textContent,'—')
+})
+
+test('power lamps sweep through amber, settle at solid endpoints and respect reduced motion',()=>{
+  const lamps=new Map()
+  const ctx={fillRect(x,y,w,h){if(y===7 && x>=5 && x<101)lamps.set(x,this.fillStyle)}}
+  const meter={clientWidth:96,prepend(){}}
+  let motion=false, frame
+  const window={}
+  vm.runInNewContext(read('dist/edge-power.js'),{
+    window,document:{createElement:()=>({getContext:()=>ctx})},
+    matchMedia:()=>({matches:!motion}),performance:{now:()=>0},
+    requestAnimationFrame:f=>{frame=f},cancelAnimationFrame:()=>{frame=null}
+  })
+  const update=value=>window.quotaPowerMeter(meter,value)
+  const colors=()=>[...new Set(lamps.values())]
+  update(null)
+  const idle=colors()[0]
+  update(0)
+  const green=colors()[0]
+  assert.equal(colors().length,1)
+  assert.notEqual(green,idle)
+  motion=true
+  update(100)
+  frame(210)
+  const [red,amber,remaining]=colors()
+  assert.equal(remaining,green)
+  assert.notEqual(red,amber)
+  assert.equal([...lamps.values()].filter(c=>c===green).length,15)
+  frame(420)
+  assert.deepEqual(colors(),[red])
+  motion=false
+  update(25)
+  assert.deepEqual(colors(),[red,amber,green])
+  assert.equal([...lamps.values()].filter(c=>c===green).length,23)
+  for(const value of [1,99]){
+    update(value)
+    assert.equal(colors()[0],red)
+    assert.equal(colors().at(-1),green)
+  }
+  update(0)
+  assert.deepEqual(colors(),[green])
+})
+
+test('coupon countdown skips used or expired entries, changes precision and releases its clock',()=>{
+  const window={},body={dataset:{dock:'left'}}
+  const tab={setAttribute(_,value){this.label=value},append(node){this.timer=node}}
+  let job,now=0
+  vm.runInNewContext(read('dist/edge-power.js'),{
+    window,Date:{now:()=>now},document:{body,createElement:()=>({
+      dataset:{},setAttribute(){},remove(){delete tab.timer}
+    })},clearTimeout:()=>{job=null},setTimeout:(fn,delay)=>{job={fn,delay}}
+  })
+  const data={credits:2,creditExpiries:[0,NaN,36*HOUR,1500]}
+  const update=()=>window.quotaCreditTimer(tab,data,now,'周 25%')
+  update()
+  assert.equal(tab.timer.textContent,'00时\n00分\n02秒')
+  assert.equal(job.delay,500)
+  now=500
+  job.fn()
+  assert.match(tab.label,/01秒到期/)
+  now=1500
+  job.fn()
+  assert.equal(tab.timer.textContent,'1天\n11时\n59分')
+  assert.equal(tab.timer.dataset.urgent,'false')
+  body.dataset.dock='top'
+  now=35*HOUR
+  update()
+  assert.equal(tab.timer.textContent,'01:00:00')
+  assert.equal(tab.timer.dataset.urgent,'true')
+  data.credits=0
+  update()
+  assert.equal(tab.timer,undefined)
+  assert.equal(tab.label,'周 25%')
+  assert.equal(job,null)
+  data.credits=1
+  update()
+  tab.hidden=true
+  job.fn()
+  assert.equal(job,null)
 })
 
 test('Codex network drafts stay in settings; testing is read-only and save refreshes once',async()=>{
@@ -920,4 +1061,95 @@ test('unauthorized custom network stays direct when unreadable; stale tests cann
   assert.deepEqual(structuredClone(calls.at(-1)),['save_provider_network',{id:'pending',revision:'r2',config:{mode:'direct',address:''}}])
   assert.ok(label(dialog,'保存失败，请检查设置后重试。'))
   assert.equal(label(dialog,'internal failure'),undefined)
+})
+
+test('weekly arrows are bounded, local and keep the most recent request on rapid clicks',async()=>{
+  const pending=[]
+  const {bridge,live,calls}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:2}
+    if(name==='codex_charts')return new Promise(resolve=>pending.push({resolve,offset:args.weeklyOffset}))
+    return []
+  })
+  await live.events.click()
+  bridge.stepWeek(-1)
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  bridge.stepWeek(-1)
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  bridge.stepWeek(1)
+  assert.equal((await bridge.state()).previewNextWeek,false)
+  assert.equal(pending.length,0)
+  bridge.stepWeek(1)
+  bridge.stepWeek(1)
+  bridge.stepWeek(1)
+  assert.deepEqual(pending.map(p=>p.offset),[1,2])
+  pending[1].resolve([{weekOffset:2,lastWeek:true}])
+  await tick()
+  pending[0].resolve([{weekOffset:1,lastWeek:true}])
+  await tick()
+  assert.equal((await bridge.state()).charts[0].weekOffset,2)
+  bridge.stepWeek(-1)
+  pending[2].resolve([{weekOffset:1,lastWeek:true}])
+  await tick()
+  bridge.stepWeek(-1)
+  await tick()
+  assert.deepEqual((await bridge.state()).charts,[])
+  assert.equal(Object.hasOwn((await bridge.state()).preferences,'showLastWeek'),false)
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+})
+
+test('next week preview preserves live plots and coupon view without new requests',async()=>{
+  const {bridge,live,calls}=mock(name=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:0}
+    if(name==='codex_charts')return [{id:'week',weekOffset:0}]
+    return []
+  })
+  bridge.preferences({balanceChart:'low'})
+  bridge.weeklyView('untilExpiry')
+  await live.events.click()
+  const before=await bridge.state()
+  bridge.stepWeek(-1)
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  bridge.stepWeek(1)
+  const after=await bridge.state()
+  assert.equal(after.previewNextWeek,false)
+  assert.equal(after.weeklyView,'untilExpiry')
+  assert.deepEqual(after.charts,before.charts)
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+  assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
+})
+
+test('a failed week request restores the displayed cursor without swallowing history warnings',async()=>{
+  const offsets=[]
+  let fail=true
+  const {bridge,live}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:2,historyNotice:'只读跟随'}
+    if(name==='codex_charts'){
+      offsets.push(args.weeklyOffset)
+      if(fail && args.weeklyOffset)throw Error('calculation failed')
+      return [{id:'5h',weekOffset:null},{id:'week',weekOffset:args.weeklyOffset}]
+    }
+    return []
+  })
+  bridge.preferences({balanceChart:'low'})
+  await live.events.click()
+  bridge.stepWeek(1)
+  await tick()
+  assert.equal((await bridge.state()).chartNotice,'图表计算失败')
+  bridge.stepWeek(-1)
+  assert.deepEqual(offsets,[0,1])
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  assert.equal((await bridge.state()).chartNotice,null)
+  bridge.stepWeek(1)
+  fail=false
+  bridge.stepWeek(1)
+  await tick()
+  fail=true
+  bridge.stepWeek(1)
+  await tick()
+  assert.equal((await bridge.state()).charts[1].weekOffset,1)
+  bridge.stepWeek(-1)
+  await tick()
+  assert.deepEqual(offsets,[0,1,1,2,0])
+  assert.equal((await bridge.state()).chartNotice,null)
+  assert.equal((await bridge.state()).historyNotice,'只读跟随')
 })

@@ -12,6 +12,8 @@ fn main() {}
 
 #[cfg(feature = "desktop")]
 mod dock;
+#[cfg(all(windows, feature = "desktop"))]
+mod instance;
 #[cfg(all(target_os = "macos", any(feature = "desktop", test)))]
 mod mac_profile;
 #[cfg(feature = "desktop")]
@@ -402,7 +404,7 @@ mod desktop {
         if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
-        let data = if let Some(lease) = lease {
+        let mut data = if let Some(lease) = lease {
             let client = providers::network::glm_for_refresh(&profile).ok();
             let data =
                 quota_app::refresh::builtin(client.as_ref(), Ok(&profile), interval_minutes).await;
@@ -435,6 +437,7 @@ mod desktop {
             data.display["followed"] = Value::Array(cards);
             data
         };
+        data.display["weeklyDepth"] = json!(data.dataset.weekly_depth());
         *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
         Ok(data.display)
     }
@@ -475,7 +478,7 @@ mod desktop {
         mode: Mode,
         weighted: quota_deck_forecast::WeightedOptions,
         smooth_minutes: u16,
-        previous: bool,
+        weekly_offset: u8,
         interval_minutes: u64,
     ) -> Result<Vec<Value>, &'static str> {
         let snapshot = state.snapshot.lock().map_err(|_| "图表不可用")?.clone();
@@ -486,7 +489,7 @@ mod desktop {
             charts::codex(
                 &data,
                 mode,
-                previous,
+                weekly_offset,
                 providers::clock(),
                 interval_minutes.clamp(1, 60),
                 weighted,
@@ -553,7 +556,7 @@ mod desktop {
         let instance = if smoke_test() {
             None
         } else {
-            match super::shell::instance().expect("无法初始化窗口唤起事件") {
+            match crate::instance::Instance::start(crate::instance::NAME).expect("无法初始化窗口事件") {
                 Some(event) => Some(event),
                 None => return,
             }
@@ -649,5 +652,17 @@ mod desktop {
 
 #[cfg(feature = "desktop")]
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
+        // Handle this before Tauri, the single-instance show path and any profile access.
+        if std::env::args_os().len() != 2 {
+            std::process::exit(2);
+        }
+        if let Err(err) = instance::request_quit(instance::NAME, std::time::Duration::from_secs(10)) {
+            eprintln!("Quota Deck --quit: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     desktop::run();
 }

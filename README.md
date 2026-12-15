@@ -14,7 +14,7 @@
 
 - Windows x64：运行 `Quota-Deck-*-windows-x64-setup.exe`（Tauri + WebView2）。安装包未签名。
 - macOS：Apple Silicon 选 `macos-arm64.dmg`，Intel 选 `macos-x64.dmg`。将 Quota Deck 拖入「应用程序」。两款均为 Tauri + WKWebView，只有临时签名、未公证。
-- 从 Electron 切换前先从托盘或菜单栏退出旧版。旧版的历史和设置文件不会被新版本删除，也不会自动导入。需要回退，可下载 [v0.4.0](https://github.com/Moyf/quota-deck/releases/tag/v0.4.0)。
+- 从 Electron 切换前，请先从托盘或菜单栏退出旧版，避免重复查询。Tauri 沿用本机 Codex 登录，独立保存历史和设置。首次使用时从本次采样开始画图，旧版数据原样保留。详见[数据目录与升级](docs/data-and-privacy.md#数据目录与升级)。需要回退时可下载 [v0.4.0](https://github.com/Moyf/quota-deck/releases/tag/v0.4.0)。
 
 开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/quota-deck-tauri-reference.yml) 对应运行的 Artifacts 下载。
 
@@ -23,6 +23,20 @@
 1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
 2. 如需同时显示 **GLM Coding Plan**，在「设置 → 供应商 → GLM Coding Plan → 配置 API」保存 Key。再从挂件右键菜单的「显示供应商」开启 GLM 卡片；如已设置环境变量 `GLM_API_KEY`，则优先使用其值。
 3. 点击右下角齿轮、右键小组件或按 `Shift+F10` 打开设置。在「通用」中调整主题、字号、卡片不透明度和刷新间隔。托盘右键菜单仍可用。
+
+### 从命令行退出（Windows Tauri）
+
+在 PowerShell 中运行以下命令，等待当前 Windows 会话中的挂件保存窗口布局并正常退出。以下示例读取安装程序登记的实际目录，适用于全新安装、自定义路径和升级后沿用旧目录的情况。
+
+```powershell
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Quota Deck'
+$dir = (Get-ItemPropertyValue -LiteralPath $key -Name InstallLocation -ErrorAction Stop).Trim('"')
+$exe = Join-Path $dir 'quota-deck-tauri.exe'
+$quit = Start-Process -FilePath $exe -ArgumentList '--quit' -Wait -PassThru
+if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
+```
+
+单独传入 `--quit`。未运行时返回 0，不打开窗口。等待超过 10 秒或无法发送请求时返回 1，不强制结束进程。与其他参数混用时返回 2。首次升级前若旧版本仍在运行，请先从托盘退出旧版。
 
 ### 单独设置供应商网络
 
@@ -36,19 +50,22 @@
 
 ## 支持的功能
 
-- **额度一眼看清**：在「设置 → 通用 → 外观 → 额度进度条」切换主窗口和贴边条的显示方式。用量模式从时间轴起点填充已用比例，余量模式从终点反向填充剩余比例。百分比同步切换，日期和当前时间标记保持不变。Codex 还显示重置券和到期提示。
-- **查看用量趋势**：Codex 周额度默认按天分隔，在「图表 → 图表显示」中可选「显示上周用量」。余额趋势图和消耗速率图可独立开关；速率图可叠加每日消耗量或预测线。
-- **调整预测**：在「图表 → 图表显示」中开启相应图表后，选择余额预测线或消耗预测模式。消耗预测的「均摊」按剩余时间平均分配额度，「高级」按历史同时段消耗分配，没有有效消耗记录时回退到均摊。可在「图表 → 计算参数」中实时调整并重置参数。
-- **贴边自动隐藏**：在「设置 → 通用 → 窗口」中开启，通过滑块调整贴边条长度（80–400 px），也可输入更大的整数，实际长度不超过屏幕可用范围。解锁后把小组件拖到任一屏幕边缘并松手，迷你条优先显示 Codex 本周额度。分隔线对应本地零点，白线标出当前时间。竖条由下向上读，横条由左向右读。悬停或点击展开，移开后收起。拖离边缘或关闭开关即可取消停靠。
+- **额度一眼看清**。在「设置 → 通用 → 外观 → 额度进度条」切换用量或余量。主窗口和标准贴边条在用量模式下从起点填充已用比例，在余量模式下从终点反向填充剩余比例。Codex 还显示重置券和到期提示。
+- **查看用量趋势**：Codex 周额度默认按天分隔。点击「本周」两侧箭头，按 7×24 小时查看本地历史或回到本周。历史范围取决于近 8 周的记录。从本周向右可预览下周，白色菱形标出已知的重置券到期时间，悬停查看具体时刻。翻页不请求接口。余额趋势图和消耗速率图可独立开关；速率图可叠加每日消耗量或预测线。
+- **调整预测**。在「图表 → 图表显示」中独立控制余额预测线和消耗预测线。金线可关闭，也可选「均分预测」按每天的用量峰段分配、「高级预测」按历史同时段分配，或「自适应预测」结合近期作息、星期规律和剩余时间调整。切换模式不改变实测消耗或余额预测。详见[四档消耗指导](rust-forecast/README.md#四档消耗指导)。
+- **贴边自动隐藏**。默认开启，可在「设置 → 通用 → 窗口」中关闭。解锁后把挂件拖到屏幕边缘松手。悬停或点击展开，移开后收起。拖离边缘或关闭开关即可取消停靠。迷你条优先显示 Codex 本周额度，可调整长度、消耗方向和主题。
+- **红警电量管**。在「贴边条主题」中选用。绿灯表示剩余，红灯表示已用，白色指针表示时间进度。切换用量或余量只改变读数。有可用的 Codex 重置券且到期时间已知时，电量管显示最近一张券的倒计时，最后 24 小时精确到秒。
 - **桌面置顶**：卡片可拖动排序、折叠或隐藏；支持浅色、深色和跟随系统。
 
 ## 添加自定义供应商
 
 支持通过一次 **HTTPS GET** 返回 JSON、并使用固定认证请求头的额度接口，无需编写代码。
 
-1. 选择「设置 → 供应商 → 打开配置文件」。在 `extra-providers.json` 的 `providers` 数组里加入下面的对象。
-2. 换成供应商的正式接口，按实际响应调整字段路径和单位；保存配置后点「立即刷新」。
-3. 在「供应商」页找到新增的来源，选择「配置 API」，或通过 `auth.env` 指定的环境变量提供 Key。**不要把 Key 写进 JSON。**
+1. 在「设置 → 供应商」中选择「新增供应商」，填写名称、HTTPS 接口、认证方式和用量字段，按需添加周额度或月额度。选择「保存并核对」。
+2. 点击「核对地址」，确认接口、认证请求头和解析地址都符合预期，再输入 API Key，选择「保存并授权」。**不要把 Key 写进 JSON。**
+3. 在采集端选择「测试连接」。后续可在该来源的「配置 API 与管理」中修改配置或撤销授权。
+
+需要高级映射时，选择「打开配置文件」，在 `extra-providers.json` 的 `providers` 数组里加入来源，保存后刷新，再按上述步骤核对并授权。
 
 例如接口返回 `{"usage":{"usedPercent":38,"resetInSeconds":7200}}`，可用以下配置。域名和数据均为示例，不要向示例域名发送凭据：
 
@@ -70,7 +87,7 @@
 }
 ```
 
-更多字段说明、图表设置及离线校验命令见[自定义供应商配置指南](examples/README.md)。
+更多 JSON 字段示例见[旧版配置指南](examples/README.md)。Tauri 的授权和存储方式见[客户端说明](tauri-desktop/README.md#数据与授权)。
 
 ## 数据与隐私
 
@@ -105,7 +122,7 @@ pnpm desktop:demo
 
 ## Tauri 桌面版
 
-[Tauri 客户端](tauri-desktop/README.md)使用 Windows WebView2 或 macOS WKWebView 显示界面，由 Rust 采集额度并计算图表。启动即连接。默认使用独立数据目录，不会自动导入 Electron 历史或供应商密钥。已安装过 Tauri 测试版的用户升级时会沿用同一个数据目录。
+[Tauri 客户端](tauri-desktop/README.md)使用 Windows WebView2 或 macOS WKWebView 显示界面，由 Rust 采集额度并计算图表。启动即连接。升级时继续使用同一 Tauri 数据目录内的兼容记录。
 
 ## Star History
 

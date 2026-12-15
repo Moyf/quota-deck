@@ -101,7 +101,7 @@ function providerSummary(provider) {
   if (!provider) return { text: '…', level: null }
   if (provider.error && !provider.data) return { text: '离线', level: null }
   const data = provider.data
-  const window = data?.tokenWindow || data?.windows?.[0]
+  const window = data?.tokenWindow || data?.weeklyWindow || data?.windows?.[0]
   if (!window) return { text: '—', level: null }
   return {
     text: `${Math.round(displayPercent(window.usedPercent))}%`,
@@ -613,6 +613,8 @@ function updateCardBody(card, provider, now) {
   if (id === 'glm') {
     if (data.tokenWindow)
       body.append(windowBlock({ label: '5h 窗口', ...data.tokenWindow }, now))
+    if (data.weeklyWindow)
+      body.append(windowBlock({ label: '每周', ...data.weeklyWindow }, now))
     if (prefs().showMcp) {
       for (const other of data.others || []) {
         const line = el('div', 'quota-line')
@@ -790,7 +792,7 @@ function updateEdgeTab(now = Date.now()) {
   for (const id of ids) {
     const provider = state.providers?.[id]
     const data = provider?.data
-    const weekly = data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
+    const weekly = data?.weeklyWindow ?? data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
     const quota = weekly ?? data?.tokenWindow ?? data?.windows?.[0]
     if (!Number.isFinite(quota?.usedPercent)) continue
     percent = displayPercent(quota.usedPercent)

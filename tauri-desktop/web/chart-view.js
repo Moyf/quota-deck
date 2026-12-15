@@ -60,6 +60,36 @@ window.quotaCharts = (() => {
     return result
   }
 
+  function weekNav(win, options, depth, preview = false) {
+    const series = options.series
+    const weekly = options.codex && win.periodMs === week && Number.isFinite(win.resetAt)
+    if (!weekly && !options.historyOnly && !(series?.lastWeek && Number.isInteger(series.weekOffset))) return null
+    const offset = preview && weekly ? -1 : series?.weekOffset ?? 0
+    const nav = document.createElement('span')
+    nav.className = 'week-nav window-label'
+    nav.setAttribute('role', 'group')
+    nav.setAttribute('aria-label', '切换额度周次')
+    function arrow(delta, label, disabled) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = delta > 0 ? 'week-older' : 'week-newer'
+      button.disabled = disabled
+      button.setAttribute('aria-label', label)
+      if (!disabled) button.dataset.tooltip = label
+      button.addEventListener('click', () => window.quotaDeck.stepWeek(delta))
+      return button
+    }
+    const label = !weekly ? (offset ? format.formatMonthDay(series.start) + ' 起' : '最近记录周') :
+      offset === -1 ? '下周' : offset === 0 ? '本周' : offset === 1 ? '上周' : offset + ' 周前'
+    nav.append(
+      arrow(1, offset === -1 ? '返回本周' : '查看前一周', offset >= depth),
+      label,
+      arrow(-1, !weekly ? '查看后一周' : offset === 1 ? '返回本周' : offset === 0 ? '查看下周' : '查看后一周',
+        offset === -1 || (!weekly && offset === 0))
+    )
+    return nav
+  }
+
   function switcher(selected) {
     const group = document.createElement('div')
     group.className = 'week-switch'
@@ -133,5 +163,34 @@ window.quotaCharts = (() => {
     return { x, y, width: Math.max(0, right - x), height: 97 - y }
   }
 
-  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect}
+  function balanceEvents(plot, series, px, py, el) {
+    const labels = {scheduled:'周期重置', earlyCycle:'提前进入新周期', newCycle:'进入新周期',
+      restored:'提前恢复满额', rise:'额度回升'}
+    for (const event of series.resets) {
+      const {kind, t, fromTime, from, to, gap, due} = event
+      if (t < series.start || t > series.end) continue
+      const delta = to - from
+      const marker = el('span', 'chart-reset')
+      marker.style.left = (px(t) / 10) + '%'
+      marker.style.top = py(to) + '%'
+      // Never draw a measured slope or vertical gain across missing observations.
+      marker.style.height = (gap ? 0 : Math.max(0, py(from) - py(to))) + '%'
+      if (gap) marker.classList.add('event-gap')
+      if (kind === 'rise' && delta <= 1) marker.classList.add('event-small')
+      const stamp = format.formatDateTime
+      const when = gap ? stamp(fromTime) + ' 至 ' + stamp(t) + ' 期间缺测' : stamp(t) + ' 观测到' + labels[kind]
+      const detail = gap ? labels[kind] + ' · ' : ''
+      const change = delta <= 0 ? '' : delta < 0.01 ? '（回升不足 0.01 个百分点）' :
+        '（+' + format.formatNumber(delta) + ' 个百分点）'
+      const schedule = kind === 'scheduled' ? '\n原定重置时间 ' + stamp(due) : ''
+      marker.dataset.tooltip = when + '\n' + detail + format.formatNumber(from) + '% → ' +
+        format.formatNumber(to) + '%' + change + schedule
+      marker.setAttribute('aria-label', marker.dataset.tooltip)
+      marker.setAttribute('role', 'img')
+      marker.tabIndex = 0
+      plot.append(marker)
+    }
+  }
+
+  return {credit,until,axis,ticks,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents}
 })()

@@ -1,4 +1,10 @@
 #tooltip { white-space:pre-line }
+.chart-reset { padding-block: 5px; margin-top: -5px; box-sizing: content-box; }
+.chart-reset::before { top: 5px; bottom: 5px; }
+.chart-reset::after { top: 5px; }
+.chart-reset.event-gap::after { box-sizing: border-box; background: transparent; border: 1px solid currentColor; }
+.chart-reset.event-small:not(:hover):not(:focus) { opacity: .55; }
+.chart-reset.event-small::after { width: 4px; height: 4px; }
 .settings .provider-toolbar {
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
   gap:8px 12px;margin-bottom:16px;
@@ -118,6 +124,28 @@
 .settings dialog .actions,.settings .choices {flex-wrap:wrap}
 .settings-notice {position:fixed;bottom:12px;left:5%;right:5%;text-align:center;background:rgb(var(--panel-rgb));padding:10px;border:1px solid var(--card-border);border-radius:10px}
 
+.week-nav {
+  display:inline-grid;grid-template-columns:1.35em minmax(2.85em,auto) 1.35em;
+  align-items:center;text-align:center;align-self:center;white-space:nowrap
+}
+.week-nav button {
+  display:grid;place-items:center;width:1.35em;height:1.35em;border:0;border-radius:4px;
+  padding:0;background:transparent;color:inherit;font:inherit;cursor:pointer
+}
+.week-nav button::before {
+  content:'';width:.38em;height:.38em;border:solid currentColor;border-width:0 1.6px 1.6px 0
+}
+.week-older::before {transform:translateX(12%) rotate(135deg)}
+.week-newer::before {transform:translateX(-12%) rotate(-45deg)}
+.week-nav button:disabled {opacity:.26;cursor:default}
+.week-nav button:enabled:hover {color:var(--foreground);background:rgb(var(--ink-rgb) / .1)}
+.week-nav button:focus-visible {outline:1px solid var(--green);outline-offset:-1px}
+.window-head:has(.week-nav) {align-items:center;flex-wrap:wrap;row-gap:3px}
+.window-last-week .week-nav {align-self:flex-start}
+.window-next-week .week-expiry-summary {color:var(--muted);font-size:.82em}
+.window-next-week .bar-row {margin-top:3px}
+.window-next-week .bar-resets {z-index:3}
+.window-next-week .window-meta {flex-wrap:wrap;row-gap:2px}
 .week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
 .week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
 .week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}

@@ -1,5 +1,6 @@
 //! Shared validation and segmentation for balance and consumption charts.
 use crate::Meter;
+use crate::observation::Observation;
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
@@ -8,10 +9,19 @@ pub struct Sample {
     pub remaining: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BalanceEvent {
+    Scheduled { due: u64 },
+    EarlyCycle,
+    NewCycle,
+    Restored,
+    Rise,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakKind {
     Gap,
-    Reset,
+    Event { event: BalanceEvent, gap: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -102,59 +112,131 @@ pub fn analyze_with_gap(
     else {
         return History::default();
     };
-    let mut samples: Vec<_> = input
-        .window(id, period)
-        .filter(|p| {
-            p.time >= span.start && (p.time < span.end || (!span.previous && p.time == span.end))
-        })
-        .map(|p| (p.time, 100. - p.used, p.reset, p.interval))
-        .collect();
-    samples.sort_by_key(|sample| sample.0);
+    // Keep one predecessor for a cycle change at the left edge. It must never
+    // become a chart sample or contribute to this span's consumption.
+    let mut prior: Option<&Observation> = None;
+    let mut samples = Vec::new();
+    for p in input.window(id, period) {
+        if p.time < span.start {
+            if prior.is_none_or(|old| old.time <= p.time) {
+                prior = Some(p);
+            }
+        } else if p.time < span.end || (!span.previous && p.time == span.end) {
+            samples.push(p);
+        }
+    }
+    samples.sort_by_key(|p| p.time);
     let mut result = History::default();
-    let mut previous: Option<(u64, f64, u64)> = None;
-    for (time, remaining, reset, interval) in samples {
-        let continuous = previous.is_some_and(|(old_time, old_remaining, old_reset)| {
-            time > old_time
-                && time - old_time <= (interval as f64 * gap_factor.clamp(1., 5.)) as u64
-                && reset.abs_diff(old_reset) <= 1_000
-                && remaining <= old_remaining
+    let mut previous: Option<&Observation> = None;
+    for p in samples {
+        let limit = (p.interval as f64 * gap_factor.clamp(1., 5.)) as u64;
+        let continuous = previous.is_some_and(|old| {
+            p.time > old.time
+                && p.time - old.time <= limit
+                && p.reset.abs_diff(old.reset) <= 1_000
+                && p.used >= old.used
         });
         if !continuous {
-            if let Some((old_time, old_remaining, old_reset)) = previous {
-                if time > old_time {
-                    let gap = time - old_time > (interval as f64 * gap_factor.clamp(1., 5.)) as u64;
-                    let kind = if reset.abs_diff(old_reset) <= 1_000
-                        && gap
-                        && remaining <= old_remaining
-                    {
-                        Some(BreakKind::Gap)
-                    } else if !gap && remaining > old_remaining {
-                        Some(BreakKind::Reset)
-                    } else {
-                        None
-                    };
-                    if let Some(kind) = kind {
-                        result.breaks.push(Break {
-                            from: Sample {
-                                time: old_time,
-                                remaining: old_remaining,
-                            },
-                            to: Sample { time, remaining },
-                            kind,
-                        });
-                    }
+            if let Some(old) = previous.or(prior).filter(|old| old.time < p.time) {
+                let gap = p.time - old.time > limit;
+                if let Some(kind) = classify_break(old, p, gap, previous.is_some()) {
+                    result.breaks.push(Break {
+                        from: sample(old),
+                        to: sample(p),
+                        kind,
+                    });
                 }
             }
             result.runs.push(Vec::new());
         }
         if let Some(run) = result.runs.last_mut() {
-            run.push(Sample { time, remaining });
+            run.push(sample(p));
         }
-        previous = Some((time, remaining, reset));
+        previous = Some(p);
     }
     result
 }
 
+fn sample(p: &Observation) -> Sample {
+    Sample {
+        time: p.time,
+        remaining: 100. - p.used,
+    }
+}
+
+fn classify_break(
+    old: &Observation,
+    p: &Observation,
+    gap: bool,
+    both_visible: bool,
+) -> Option<BreakKind> {
+    let same = p.reset.abs_diff(old.reset) <= 1_000;
+    let start = p.reset.saturating_sub(p.period);
+    // A deadline correction alone is not evidence of a new cycle. Its inferred
+    // start must fall between the two observations. Neither proves coupon use.
+    let advanced = !same && p.reset > old.reset && old.time < start && start <= p.time;
+    let event = if advanced
+        && old.time <= old.reset
+        && old.reset <= p.time
+        && start.abs_diff(old.reset) <= 1_000
+    {
+        BalanceEvent::Scheduled { due: old.reset }
+    } else if advanced && start.saturating_add(1_000) < old.reset {
+        BalanceEvent::EarlyCycle
+    } else if advanced {
+        BalanceEvent::NewCycle
+    } else if p.used < old.used && both_visible {
+        if same && !gap && p.used == 0. && p.time < old.reset {
+            BalanceEvent::Restored
+        } else {
+            BalanceEvent::Rise
+        }
+    } else {
+        return (both_visible && same && gap).then_some(BreakKind::Gap);
+    };
+    Some(BreakKind::Event { event, gap })
+}
+
 pub fn runs(rows: &[Value], meter: &Meter, codex_only: bool) -> Vec<Vec<Sample>> {
     series(rows, meter, codex_only).runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn balance_events_distinguish_window_changes_from_rises() {
+        let due = 2 * WEEK;
+        let at = |now: u64, dt: u64, shift: u64, used: u64| {
+            let row = |time, reset, used| {
+                json!({"provider":"codex","timestampMs":time,
+                "sampleIntervalMs":60_000,"data":{"windows":[{"id":"week","label":"Week",
+                "periodMs":WEEK,"resetAt":reset,"usedPercent":used}]}})
+            };
+            let rows = [row(now - dt, due, 27), row(now, due + shift, used)];
+            let meter = crate::meters(&rows[1]["data"]).next().unwrap();
+            let history = series(&rows, &meter, true);
+            assert!(history.runs.iter().all(|run| run.len() == 1));
+            history.breaks.first().map(|edge| edge.kind)
+        };
+        let classify = |dt, shift, used| at(due - 60_000, dt, shift, used);
+        let event = |event, gap| Some(BreakKind::Event { event, gap });
+        assert_eq!(
+            at(due + 60_000, 180_000, WEEK + 30_000, 28),
+            event(BalanceEvent::NewCycle, true)
+        );
+        assert_eq!(classify(90_000, 0, 0), event(BalanceEvent::Restored, false));
+        assert_eq!(classify(60_000, 1000, 26), event(BalanceEvent::Rise, false));
+        assert_eq!(classify(90_001, 0, 0), event(BalanceEvent::Rise, true));
+        assert_eq!(classify(90_001, 0, 28), Some(BreakKind::Gap));
+        assert_eq!(
+            classify(60_000, WEEK - 90_000, 5),
+            event(BalanceEvent::EarlyCycle, false)
+        );
+        assert_eq!(classify(60_000, 5_000, 27), None);
+        assert_eq!(classify(60_000, 5_000, 0), event(BalanceEvent::Rise, false));
+        assert_eq!(classify(0, 0, 0), None);
+    }
 }

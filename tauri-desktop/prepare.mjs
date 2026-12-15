@@ -10,7 +10,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
+for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','edge-power.js','edge-power.css','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
@@ -23,6 +23,10 @@ if (legacyWidget) {
   preferences=replace(preferences,'codexDaily: true,','codexDaily: true, showRemaining: false,')
   preferences=replace(preferences,"'predictRate', 'showLastWeek']","'predictRate', 'showLastWeek', 'showRemaining']")
 }
+// Only Electron still uses a persistent last-week toggle. The Tauri widget
+// navigates with arrows and starts on the current week, including on upgrade.
+preferences=replace(preferences,'    showLastWeek: false,\n','')
+preferences=replace(preferences,", 'showLastWeek'",'')
 await put('upstream.js',exportModule('QdPrefs',preferences)+exportModule('QdDemo',await read('demo.cjs')))
 function replace(text,from,to) {
   if (!text.includes(from)) throw Error('Upstream integration point changed: '+from)
@@ -40,9 +44,9 @@ for (const page of ['index','settings']) {
   let html=(await read(page+'.html')).replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/,'')
     .replace('../assets/icon.png','icon.png')
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
-  if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n</head>')
+  if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n  <link rel="stylesheet" href="edge-power.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
-  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -63,6 +67,18 @@ if (legacyWidget) {
 adapt('window.quotaDeck.onDock(({ edge, folded, length }) => {',
       'window.quotaDeck.onDock(({ edge, folded, length, collapse }) => {')
 adapt('  edgeTab.hidden = !folded', '  window.quotaDockTab(edge, folded, collapse)')
+adapt("  const meter = edgeTab.querySelector('.edge-meter')", `  let edgeUsed = null
+  const meter = edgeTab.querySelector('.edge-meter')`)
+adapt('    percent = displayPercent(quota.usedPercent)', `    edgeUsed = Math.min(100, Math.max(0, quota.usedPercent))
+    percent = displayPercent(quota.usedPercent)`)
+adapt('  edgeTab.dataset.level = level', `  edgeTab.dataset.level = level
+  edgeTab.dataset.reverse = String(state.edgeReverse === true)
+  edgeTab.dataset.power = String(state.edgePower === true)
+  if (state.edgePower) window.quotaPowerMeter(meter, edgeUsed)`)
+adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quota Deck')",
+  `  const caption = label + ' ' + value + '，展开 Quota Deck'
+  const credits = state.edgePower && visible.includes('codex') ? state.providers?.codex?.data : null
+  window.quotaCreditTimer(edgeTab, credits, now, caption)`)
 // Native moves can consume pointerup. Clear a stale gesture before the
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
@@ -74,6 +90,8 @@ adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventLi
 surface.addEventListener('pointerdown', (event) => {`)
 // Daily overlays and the legacy history fallback both consume the same measured data.
 renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
+renderer=section(renderer,'    for (const reset of series.resets)', '  if (section.updateRecommendation || section.updateForecast)',
+  '    window.quotaCharts.balanceEvents(plot, series, px, py, el)\n  }\n')
 renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`  const showRecommendation = !series.lastWeek && !balance &&
     (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
   const predict = showRecommendation && codex
@@ -146,13 +164,42 @@ adapt("  section.append(caption, plot)", `  if (balance && series.coupon && sect
     prefs().tuning.gapFactor*state.intervalMinutes*60000)
   section.append(caption, plot)`)
 adapt("    const [t, v] = runs[0][0]", `    const [t, v] = runs[0][0]
-    if (state.balanceBackfill && series.backfill && !series.lastWeek) {
+    const boundary = series.resets.some(event => event.t === t)
+    if (!boundary && state.balanceBackfill && series.backfill && !series.lastWeek) {
       window.quotaCharts.origin(series, svg, svgEl, px, py, [t,v])
-    } else`)
+    } else if (!boundary)`)
 adapt("      forecast.dataset.tooltip = reachesZero", "      forecast.dataset.tooltip = (series.preliminary ? '初估 · ' : '') + (reachesZero")
 adapt("        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis",
       "        : (series.coupon ? '预计券到期时剩余 ' : '预计重置时剩余 ') + format.formatNumber(endBalance) + '%' + basis)")
 adapt("    plot.append(el('span', 'chart-empty', empty))", "    if (!initialGuide.length) plot.append(el('span', 'chart-empty', empty))")
+// With a scoped offline snapshot there is no live window block. Keep the
+// local history entry point even if both optional plots are disabled.
+adapt('        for (const series of state.charts || []) {', `        if (state.weeklyDepth > 0 && !state.charts?.some(series => series.lastWeek)) {
+          body.append(window.quotaCharts.weekNav({}, {historyOnly:true}, state.weeklyDepth))
+        }
+        for (const series of state.charts || []) {`)
+adapt('function windowBlock(win, now, options = {}) {', `function windowBlock(win, now, options = {}) {
+  const weekNav = window.quotaCharts.weekNav(win, options, state.weeklyDepth, state.previewNextWeek)
+  if (state.previewNextWeek && weekNav && options.codex) {
+    const node = el('div', 'window window-next-week window-daily')
+    node.dataset.resetAt = String(win.resetAt + win.periodMs)
+    node.dataset.periodMs = String(win.periodMs)
+    node.dataset.creditExpiries = JSON.stringify(options.credits > 0 ? options.creditExpiries : [])
+    const head = el('div', 'window-head')
+    head.append(weekNav, el('span', 'week-expiry-summary'))
+    const row = el('div', 'bar-row')
+    const bar = el('div', 'bar')
+    bar.append(el('div', 'bar-seps'))
+    row.append(bar, el('div', 'bar-resets'))
+    node.append(head, row, el('div', 'bar-days'), el('div', 'window-meta'))
+    updateWindowMeta(node, now)
+    return node
+  }`)
+adapt("    el('span', 'window-label', win.label),", "    weekNav ?? el('span', 'window-label', win.label),")
+adapt("node.append(el('div', 'window-label', win.label + ' · 上周'))",
+      "node.append(weekNav ?? el('div', 'window-label', win.label + ' · 上周'))")
+adapt('上周暂无记录', '该周暂无记录')
+adapt('上周暂无连续有效采样', '该周暂无连续有效采样')
 adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const expiry = window.quotaCharts.credit(win, options, now)
   const deadline = expiry && state.weeklyView === 'untilExpiry' ? expiry : null
@@ -175,11 +222,24 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   const deadline = Number(node.dataset.creditEnd)
   const end = deadline || resetAt
   const periodMs = end - start
-  updateTimeProgress(node, now)
+  const preview = node.classList.contains('window-next-week')
+  if (!preview) updateTimeProgress(node, now)
   const segments = window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))`)
 adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
       "...(deadline ? [{percent:100, at:deadline}] : format.inPeriodResets(expiries, resetAt, periodMs, now)).map")
 adapt("format.formatMonthDay(at)} 到期", "format.formatDateTime(at)} 到期")
+adapt('marker.dataset.tooltip = `本周期内有重置券可用：',
+      "marker.dataset.tooltip = preview ? '重置券 ' + format.formatDateTime(at) + ' 到期' : `本周期内有重置券可用：")
+adapt("  // 倒计时居左、重置时间居右", `  if (preview) {
+    node.querySelector('.week-expiry-summary').textContent = resets.childElementCount
+      ? '重置券到期' : '暂无已知到期券'
+    meta.replaceChildren(
+      el('span', 'meta-countdown', format.formatDateTime(start) + ' 开始'),
+      el('span', 'meta-reset-at', format.formatDateTime(end) + ' 结束')
+    )
+    return
+  }
+  // 倒计时居左、重置时间居右`)
 adapt("    el('span', 'meta-reset-at', format.formatDateTime(resetAt))", "    el('span', 'meta-reset-at', deadline ? '券到期 '+format.formatDateTime(deadline) : format.formatDateTime(resetAt))")
 adapt("  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)", `  if ([...cards.querySelectorAll('[data-next-credit]')].some(n => now >= Number(n.dataset.nextCredit))) {
     render(state)
@@ -198,7 +258,8 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
     window.quotaCharts.settle(neighbor, rect.top)
     card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
-adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric","label = provider.error ? '旧数据' : weekly ? '周' : metric")
+adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric",
+      "label = provider.error ? '旧数据' : weekly ? (state.edgePower && prefs().showRemaining ? '周余' : '周') : metric")
 adapt("  node.dataset.level = format.levelForUsed(win.usedPercent)", `  node.dataset.level = format.levelForUsed(win.usedPercent)
   node.dataset.used = Number.isFinite(win.usedPercent) ? String(win.usedPercent) : ''`)
 adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (percent === null) return
