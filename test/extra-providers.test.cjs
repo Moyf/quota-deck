@@ -148,11 +148,11 @@ test('重定向、错误响应、压缩、过大和无效 JSON 均安全失败',
 
 test('额外来源与原有卡片偏好共存', () => {
   const restored = normalizePreferences({ order: ['codex', 'glm'], visible: ['codex'] }, ['example'])
-  assert.deepEqual(restored.order, ['codex', 'glm', 'example'])
+  assert.deepEqual(restored.order, ['codex', 'glm', 'antigravity', 'example'])
   assert.deepEqual(restored.visible, ['codex', 'example'])
-  const updated = applyPreferencesPatch(restored, { collapsed: { example: true }, order: ['example', 'codex', 'glm'] }, ['example'])
+  const updated = applyPreferencesPatch(restored, { collapsed: { example: true }, order: ['example', 'codex', 'glm', 'antigravity'] }, ['example'])
   assert.equal(updated.collapsed.example, true)
-  assert.deepEqual(updated.order, ['example', 'codex', 'glm'])
+  assert.deepEqual(updated.order, ['example', 'codex', 'glm', 'antigravity'])
 })
 
 test('模拟完整连接流程：确认之前不联网，成功后只返回展示数据', async () => {

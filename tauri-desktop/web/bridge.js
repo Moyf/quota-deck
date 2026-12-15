@@ -178,6 +178,8 @@
     }
     // Only authorized sources can supply readings or measured chart data.
     const active=new Set(['codex','glm',...state.extraProviders.map(x=>x.id)])
+    // The Antigravity card exists only when the local client reports quota.
+    if(state.providers?.antigravity)active.add('antigravity')
     result.preferences.order=result.preferences.order.filter(id=>active.has(id))
     result.preferences.visible=result.preferences.visible.filter(id=>active.has(id))
     if(!result.preferences.visible.length)result.preferences.visible=['codex']

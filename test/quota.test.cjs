@@ -767,9 +767,9 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     rateLogScale: false,
     predictRate: false,
     cardOpacity: 'medium',
-    visible: ['glm', 'codex'],
-    collapsed: { glm: false, codex: false },
-    order: ['glm', 'codex']
+    visible: ['glm', 'codex', 'antigravity'],
+    collapsed: { glm: false, codex: false, antigravity: false },
+    order: ['glm', 'codex', 'antigravity']
   })
   assert.equal(FONT_SIZES[defaults.fontSize].px, 15)
   assert.equal(CARD_OPACITIES[defaults.cardOpacity].alpha, 0.82)
@@ -827,28 +827,28 @@ test('normalizePreferences 接受合法偏好', () => {
   })
   assert.equal(preferences.fontSize, 'large')
   assert.equal(preferences.showMcp, true)
-  assert.deepEqual(preferences.collapsed, { glm: true, codex: false })
-  assert.deepEqual(preferences.order, ['codex', 'glm'])
+  assert.deepEqual(preferences.collapsed, { glm: true, codex: false, antigravity: false })
+  assert.deepEqual(preferences.order, ['codex', 'glm', 'antigravity'])
 })
 
 test('applyPreferencesPatch 局部更新并校验顺序排列', () => {
   const base = normalizePreferences(null)
   const collapsed = applyPreferencesPatch(base, { collapsed: { codex: true } })
-  assert.deepEqual(collapsed.collapsed, { glm: false, codex: true })
+  assert.deepEqual(collapsed.collapsed, { glm: false, codex: true, antigravity: false })
   assert.equal(collapsed.fontSize, 'medium')
   const duplicate = applyPreferencesPatch(base, { order: ['glm', 'glm'] })
-  assert.deepEqual(duplicate.order, ['glm', 'codex'])
+  assert.deepEqual(duplicate.order, ['glm', 'codex', 'antigravity'])
   const reordered = applyPreferencesPatch(base, {
-    order: ['codex', 'glm'],
+    order: ['codex', 'antigravity', 'glm'],
     fontSize: 'small'
   })
-  assert.deepEqual(reordered.order, ['codex', 'glm'])
+  assert.deepEqual(reordered.order, ['codex', 'antigravity', 'glm'])
   assert.equal(reordered.fontSize, 'small')
 })
 
 test('applyPreferencesPatch 局部更新不重置已保存的卡片顺序', () => {
   const custom = applyPreferencesPatch(normalizePreferences(null), {
-    order: ['codex', 'glm']
+    order: ['codex', 'antigravity', 'glm']
   })
   for (const update of [
     { collapsed: { glm: true } },
@@ -858,7 +858,7 @@ test('applyPreferencesPatch 局部更新不重置已保存的卡片顺序', () =
     { visible: ['glm'] }
   ]) {
     const patched = applyPreferencesPatch(custom, update)
-    assert.deepEqual(patched.order, ['codex', 'glm'], JSON.stringify(update))
+    assert.deepEqual(patched.order, ['codex', 'antigravity', 'glm'], JSON.stringify(update))
   }
 })
 
@@ -866,5 +866,5 @@ test('visible subset is preserved when all cards are unchecked', () => {
   const one = normalizePreferences({ visible: ['codex'] })
   assert.deepEqual(one.visible, ['codex'])
   assert.deepEqual(applyPreferencesPatch(one, { visible: [] }).visible, ['codex'])
-  assert.deepEqual(normalizePreferences({ visible: ['invalid'] }).visible, ['glm', 'codex'])
+  assert.deepEqual(normalizePreferences({ visible: ['invalid'] }).visible, ['glm', 'codex', 'antigravity'])
 })

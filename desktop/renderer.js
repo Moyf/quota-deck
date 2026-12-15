@@ -52,7 +52,7 @@ window.addEventListener('blur', hideTooltip)
 cards.addEventListener('scroll', hideTooltip)
 surface.addEventListener('pointerdown', hideTooltip)
 
-const PROVIDER_TITLES = { glm: 'GLM Coding Plan', codex: 'OpenAI Codex' }
+const PROVIDER_TITLES = { glm: 'GLM Coding Plan', codex: 'OpenAI Codex', antigravity: 'Google Antigravity' }
 const cardNodes = new Map()
 let state = null
 let windowGesture = null
@@ -648,6 +648,10 @@ function updateCardBody(card, provider, now) {
       }
       body.append(line)
     }
+  } else if (id === 'antigravity') {
+    // Antigravity exposes a fixed set of windows; always show all of them.
+    for (const win of data.windows || [])
+      body.append(windowBlock(win, now, {}))
   } else {
     const windows = data.windows || []
     const display = state.extraProviders?.find(item => item.id === id)?.display || {}
@@ -694,9 +698,10 @@ function finishReorder(save = true) {
   if (!save) return
   const visibleOrder = [...cards.children].map((node) => node.dataset.provider)
   if (visibleOrder.every((id, index) => id === startOrder[index])) return
-  // 保存完整排列，隐藏卡保留原来的槽位。
+  // 保存完整排列；没有 DOM 槽位的卡（偏好隐藏或无数据不渲染）保留原位置。
+  const rendered = new Set(visibleOrder)
   const order = prefs().order.map((id) =>
-    prefs().visible.includes(id) ? visibleOrder.shift() : id
+    rendered.has(id) ? visibleOrder.shift() : id
   )
   state.preferences.order = order
   window.quotaDeck.preferences({ order })
@@ -846,17 +851,21 @@ function render(next) {
       !reorder.startOrder.every((id) => visible.includes(id)))
   )
     finishReorder(false)
+  // Built-in cards without a live entry (Antigravity when the client is not
+  // installed) stay hidden instead of rendering an empty card.
+  const renderable = (id) => id === 'codex' || id === 'glm' || Boolean(state.providers?.[id])
   for (const id of order) {
+    if (!renderable(id)) continue
     if (!cardNodes.has(id)) cardNodes.set(id, createCard(id))
   }
   for (const [id, node] of cardNodes) {
-    if (!order.includes(id) || !visible.includes(id)) node.remove()
+    if (!order.includes(id) || !visible.includes(id) || !renderable(id)) node.remove()
   }
   if (reorder) {
     // 拖动调序进行中：只更新内容，不动 DOM 顺序。
     for (const id of order) updateCard(cardNodes.get(id), state.providers?.[id], now)
   } else {
-    order.filter((id) => visible.includes(id)).forEach((id, index) => {
+    order.filter((id) => visible.includes(id) && renderable(id)).forEach((id, index) => {
       const node = cardNodes.get(id)
       updateCard(node, state.providers?.[id], now)
       if (cards.children[index] !== node) cards.insertBefore(node, cards.children[index] || null)

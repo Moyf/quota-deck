@@ -317,6 +317,86 @@ async fn glm(client: Option<&Client>) -> (Value, Option<zeroize::Zeroizing<Strin
     let credential = result["error"].is_null().then_some(key);
     (result, credential)
 }
+/// Loopback-only client for the local Antigravity language server. Never
+/// proxied. The server presents a self-signed certificate on its https port.
+fn antigravity_client() -> Result<Client, &'static str> {
+    Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .danger_accept_invalid_certs(true)
+        .build()
+        .map_err(|_| "Antigravity 网络配置无效")
+}
+
+async fn fetch_antigravity(
+    client: &Client,
+    endpoint: &crate::antigravity::Endpoint,
+) -> Result<Value, &'static str> {
+    let url = format!(
+        "{}://127.0.0.1:{}{}",
+        endpoint.scheme,
+        endpoint.port,
+        crate::antigravity::RPC_PATH
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("X-Codeium-Csrf-Token", endpoint.token.as_str())
+        .body(r#"{"forceRefresh":false}"#)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() || e.is_connect() {
+                "Antigravity 客户端未运行或响应超时"
+            } else {
+                "Antigravity 本地服务请求失败"
+            }
+        })?;
+    if resp.status().as_u16() != 200 {
+        return Err(match resp.status().as_u16() {
+            401 | 403 => "Antigravity 授权无效，请重启客户端",
+            _ => "Antigravity 本地服务返回错误",
+        });
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| "Antigravity 额度响应读取失败")?;
+    if bytes.len() > 262_144 {
+        return Err("Antigravity 额度响应过大");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Antigravity 响应不是有效 JSON")
+}
+
+/// Antigravity desktop quota through the local language server. Returns None
+/// only when Antigravity is not installed at all; otherwise always a sample
+/// (data or error), following the GLM pattern.
+pub async fn antigravity_sample() -> Option<Value> {
+    match crate::antigravity::probe() {
+        crate::antigravity::Probe::NotInstalled => None,
+        crate::antigravity::Probe::NoEndpoint => Some(sample(Err(
+            "未检测到 Antigravity 本地服务，请确认客户端已启动",
+        ))),
+        crate::antigravity::Probe::Endpoints(endpoints) => {
+            let Ok(client) = antigravity_client() else {
+                return Some(sample(Err("Antigravity 网络配置无效")));
+            };
+            let mut last = "Antigravity 额度查询失败，请确认客户端正在运行";
+            for endpoint in endpoints {
+                match fetch_antigravity(&client, &endpoint).await {
+                    Ok(body) => match crate::antigravity::parse_summary(&body) {
+                        Ok(data) => return Some(sample(Ok(data))),
+                        Err(error) => last = error,
+                    },
+                    Err(error) => last = error,
+                }
+            }
+            Some(sample(Err(last)))
+        }
+    }
+}
+
 async fn codex(
     profile: Result<&Path, &'static str>,
     interval: u64,
@@ -443,8 +523,8 @@ pub async fn refresh(
 ) -> Value {
     let interval = interval_minutes.clamp(1, 60) * 60_000;
     let login = auth();
-    let ((codex, rows, note), (glm, glm_key)) =
-        tokio::join!(codex(profile, interval, &login), glm(client));
+    let ((codex, rows, note), (glm, glm_key), antigravity) =
+        tokio::join!(codex(profile, interval, &login), glm(client), antigravity_sample());
     // Both reads have finished, so the two writers in this refresh cannot
     // contend for the same append lock. Do not write after a GLM key change.
     #[cfg(any(windows, target_os = "macos"))]
@@ -466,7 +546,13 @@ pub async fn refresh(
     // The GLM request can outlast Codex. Never return or cache an answer
     // for credentials that changed while this refresh was running.
     let (codex, rows, note) = recover_codex(login.as_ref().ok(), profile.ok(), codex, rows, note);
-    json!({"providers":{"codex":codex,"glm":glm},"history":rows,"historyNotice":note})
+    let mut providers = json!({"codex":codex,"glm":glm});
+    // The Antigravity card only exists when the client is installed; a fresh
+    // machine without Antigravity must not grow an empty error card.
+    if let Some(row) = antigravity {
+        providers["antigravity"] = row;
+    }
+    json!({"providers":providers,"history":rows,"historyNotice":note})
 }
 
 fn recover_codex(

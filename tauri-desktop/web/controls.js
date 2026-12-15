@@ -16,7 +16,7 @@ window.quotaControls = function (host) {
   const choose=(id,label,values)=>group(id,label,radios(id,values,s.preferences[id],v=>patch({[id]:v})))
   const named=items=>Object.fromEntries(Object.entries(items).map(([id,p])=>[id,p.label]))
   const p=s.preferences, mode=host.mode, tuning=host.tuning
-  const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],...host.sources.map(x=>[x.id,x.name])]
+  const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],['antigravity','Google Antigravity'],...host.sources.map(x=>[x.id,x.name])]
   const visible=(id,label)=>check('visible-'+id,label,p.visible.includes(id),()=>patch({
     visible:p.visible.includes(id)?p.visible.filter(k=>k!==id):[...p.visible,id]
   }),!p.visible.includes(id)||p.visible.length>1)
@@ -26,13 +26,14 @@ window.quotaControls = function (host) {
     const source=host.sources.find(x=>x.id===id)
     const error=provider?.error
     statuses[id]=error ? {kind:'error',text:/401|认证/.test(error)?'认证失败':/密钥|Key/.test(error)?'请检查 API Key':
-      /429/.test(error)?'请求过于频繁':/超时/.test(error)?'请求超时':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
+      /429/.test(error)?'请求过于频繁':/超时|未运行/.test(error)?'请求超时':/未检测到/.test(error)?'客户端未启动':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
       provider?.data ? {kind:'ok',text:'已连接',updated:provider.dataAt?window.QuotaFormat.formatClock(provider.dataAt):null} :
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
+      id==='antigravity'&&!provider&&!s.refreshing?{kind:'idle',text:'未安装'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
   const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
-  for(const [id,label] of [['glm','GLM'],['codex','Codex']]){
+  for(const [id,label] of [['glm','GLM'],['codex','Codex'],['antigravity','Antigravity']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
     notices.push(label+'：'+(error.length>48?error.slice(0,48)+'…':error))
