@@ -6,7 +6,6 @@ function timestamp(ms) {
   const d = new Date(ms)
   return pad(d.getMonth()+1)+'-'+pad(d.getDate())+' '+pad(d.getHours())+':'+pad(d.getMinutes())
 }
-const eventLabel = {full:'检测到回满 100%', increase:'余额回升', inferred:'推断周期切换'}
 const palette = {
   light:{panel:'#ffffff', ink:'#151d2c', muted:'#526174', grid:'#e1e7ed', balance:'#087853', rate:'#1763ba'},
   dark:{panel:'#20242b', ink:'#f4f4f5', muted:'#a9b5c5', grid:'#373e48', balance:'#56dda1', rate:'#7dbbff'}
@@ -15,13 +14,10 @@ const chartHeight = 105
 const seriesNames = {balance:'余额',rate:'消耗速率'}
 
 function formatSection(section, byCycle) {
-  const periods = new Map(section.cycles.map(c=>[c.start,c]))
-  const events = section.events.map(e => {
-    const cycle = e.kind!=='increase' && periods.get(e.at)
-    const amount = cycle && Number.isFinite(cycle.used) ? ' · 本期实耗 '+percent(cycle.used) : ''
-    return {...e, label:eventLabel[e.kind]+amount+(amount && cycle.partial?'（部分）':''), date:timestamp(e.at)}
-  })
-  const restored = events.filter(e => e.kind === 'full')
+  const events = section.cycles.filter(c => c.reset).map(c => ({
+    date: timestamp(c.start), at: c.start,
+    label: Number.isFinite(c.used) ? '本期实耗 '+percent(c.used)+(c.partial?'（部分）':'') : '暂无连续记录'
+  }))
   const data = byCycle ? section.cycles : section.days
   const measured = data.filter(row => Number.isFinite(row.used))
   const total = measured.length ? percent(measured.reduce((sum,row) => sum+row.used,0)) : '暂无记录'
@@ -33,8 +29,7 @@ function formatSection(section, byCycle) {
     detail: byCycle ? (row.partial ? '部分记录' : '完整') : percent(row.rate)
   }))
   const columns = byCycle ? ['额度周期','','实耗','记录范围'] : ['日期','','实耗','每小时均耗']
-  const summary = '检测到回满 '+restored.length+' 次'
-  return {...section, byCycle, events, summary, rows, columns, total}
+  return {...section, byCycle, events, rows, columns, total}
 }
 
 // Both outputs use the same data-space transforms. Separate runs never get a
@@ -117,7 +112,7 @@ function append(parent, tag, text = '') {
 }
 
 function render(section, main, observer) {
-  const { title, range, total, summary, events, columns, rows, byCycle } = section
+  const { title, range, total, events, columns, rows, byCycle } = section
   const card = append(main,'section')
   const heading = append(card,'h2',title)
   const stat = append(heading,'strong')
@@ -127,16 +122,14 @@ function render(section, main, observer) {
   if (events.length) {
     const panel = append(card,'details')
     panel.className = 'events'
-    const line = append(panel,'summary',summary+' · 查看明细')
-    const latest = events.findLast(e => e.kind==='full')
-    if (latest) append(line,'time','最近 '+latest.date)
+    const line = append(panel,'summary','周期重置记录')
+    append(line,'time','最近 '+events.at(-1).date)
     const list = append(panel,'ul')
     for (const event of events) {
       const item = append(list,'li',event.label)
-      item.className = event.kind
       append(item,'time',event.date)
     }
-  } else append(card,'p','没有检测到额度恢复')
+  }
   const plots = append(card,'div')
   plots.className = 'plots'
   const colors = document.documentElement.classList.contains('light') ? palette.light : palette.dark
@@ -206,7 +199,7 @@ function csv(sections, selected) {
       } else {
         for (const d of s.days) line('每日',date(d.start),date(d.end),d.used,d.rate,null,null,null,d.used==null?'无记录':'')
       }
-      for (const e of s.events) line('恢复',date(e.at),null,null,null,null,null,null,e.label)
+      for (const e of s.events) line('周期重置',date(e.at),null,null,null,null,null,null,e.label)
     }
     for (const key of Object.keys(seriesNames)) if (selected[key]) {
       s[key].forEach((run,i) => {
@@ -267,10 +260,10 @@ async function png(sections, selected, caption, note) {
       y += chartHeight+18
     }
     if (selected.summary) {
-      text(s.summary,40,y+17,ink)
+      if (s.events.length) text('周期重置记录',40,y+17,ink)
       y += 22
       for (const event of s.events) {
-        text(event.label,40,y+16,event.kind==='full'?balance:muted,13)
+        text(event.label,40,y+16,muted,13)
         text(event.date,width-40,y+16,muted,13,'right')
         y += 23
       }
@@ -332,7 +325,7 @@ function startReport() {
     }
     note = range.startsWith('week')
       ? '从各窗口本期起点向前分周，最多回看 30 天。仅计连续采样实耗。'
-      : '近 30 天仅计连续采样实耗。恢复时间为首次观测时间。'
+      : '近 30 天仅计连续采样实耗。重置记录显示首次检测到新周期的时间。'
     sections = []
     main.replaceChildren()
     window.scrollTo(0,0)

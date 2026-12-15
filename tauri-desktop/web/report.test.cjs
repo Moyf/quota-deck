@@ -11,8 +11,7 @@ const section = {
   title:'每周', range:'11-01 至 12-01', start, end:start+hour*24*30,
   days:[{date:'11-01', used:0, rate:0}, {date:'11-02', used:null, rate:null}, {date:'11-03',used:120,rate:6}]
     .map((day,i)=>({...day,start:start+i*hour*24,end:start+(i+1)*hour*24})),
-  cycles:[{start,end:start+hour,used:50,partial:true},{start:start+hour,end:start+hour*2,used:70,partial:false}],
-  events:[{kind:'full',at:start+hour},{kind:'increase',at:start+1.5*hour},{kind:'inferred',at:start+2*hour}],
+  cycles:[{start,end:start+hour,used:50,partial:true},{start:start+hour,end:start+hour*2,used:70,partial:false,reset:true}],
   balance:[[[start,100],[start+hour,90]],[[start+hour*4,75],[start+hour*5,65]]],
   rate:[[[start,0],[start+hour,10]],[[start+hour*5,6]]]
 }
@@ -32,7 +31,7 @@ function api() {
   return {...scope,canvas,texts,strokes,points}
 }
 
-test('separates actual recoveries from inferred changes and distinguishes zero from a gap',()=>{
+test('lists only detected resets and distinguishes zero from a gap',()=>{
   const {formatSection}=api()
   const view=formatSection(section,false)
   assert.equal(view.total,'120.00%')
@@ -40,7 +39,8 @@ test('separates actual recoveries from inferred changes and distinguishes zero f
   assert.equal(view.rows[1].used,'无记录')
   assert.equal(view.rows[1].fraction,null)
   assert.equal(view.rows[2].fraction,1)
-  assert.equal(view.summary,'检测到回满 1 次')
+  assert.equal(view.events.length,1)
+  assert.equal(view.events[0].at,start+hour)
   assert.match(view.events[0].label,/本期实耗 70.00%/)
   const cycles=formatSection(section,true)
   assert.equal(cycles.rows[0].detail,'部分记录')
@@ -60,12 +60,11 @@ test('PNG honors the chosen layers and preserves gaps and isolated samples',asyn
 
 test('full-length PNG includes events and the last rows outside the visible area',async()=>{
   const {formatSection,png,canvas,texts,strokes}=api()
-  const cycles = Array.from({length:144},(_,i)=>({start:start+i*hour*5,end:start+(i+1)*hour*5,used:i,partial:i===143}))
-  const events = cycles.map(c=>({at:c.start,kind:'full'}))
-  await png([formatSection({...section,cycles,events},true)],{summary:true,balance:false,rate:false},'按周期','')
+  const cycles = Array.from({length:144},(_,i)=>({start:start+i*hour*5,end:start+(i+1)*hour*5,used:i,partial:i===143,reset:true}))
+  await png([formatSection({...section,cycles},true)],{summary:true,balance:false,rate:false},'按周期','')
   assert.equal(strokes.length,0)
   assert.ok(texts.some(v=>v.text==='143.00%'))
-  assert.ok(texts.some(v=>v.text==='检测到回满 144 次'))
+  assert.ok(texts.some(v=>v.text==='周期重置记录'))
   assert.ok(canvas.height<=16000)
   assert.ok(texts.at(-1).y<canvas.height)
 })

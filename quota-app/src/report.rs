@@ -95,6 +95,6 @@ mod tests {
         let b = dataset.usage_report(&meters[1], span, 1.5);
         assert_eq!(a.runs[0][0].remaining, 90.);
         assert_eq!(b.runs[0][0].remaining, 30.);
-        assert!(a.events.is_empty() && b.events.is_empty());
+        assert!(!a.cycles[0].reset && !b.cycles[0].reset);
     }
 }

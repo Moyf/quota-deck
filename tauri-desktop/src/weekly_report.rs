@@ -107,16 +107,11 @@ fn sections(
             let cycles: Vec<_> = data
                 .cycles
                 .iter()
-                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"partial":c.partial}))
-                .collect();
-            let events: Vec<_> = data
-                .events
-                .iter()
-                .map(|e| json!({"at":e.at,"kind":e.kind.as_str()}))
+                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"partial":c.partial,"reset":c.reset}))
                 .collect();
             Some(json!({
                 "title": title, "range": interval, "start": span.start, "end": span.end,
-                "days": days, "balance": balance, "rate": rates, "cycles": cycles, "events": events
+                "days": days, "balance": balance, "rate": rates, "cycles": cycles
             }))
         })
         .collect()
