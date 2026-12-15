@@ -353,10 +353,21 @@ function startReport() {
   const observer = new ResizeObserver(entries => {
     for (const {target,contentRect} of entries) if (target.isConnected && contentRect.width>0) target.draw(contentRect.width)
   })
-  let preferences, sections=[], generation=0, saving=false, caption, note
+  let preferences, sections=[], generation=0, saving=false, caption, note, revision
   function sync() {
-    open.disabled = !sections.length || saving
+    open.disabled = !sections.length || !revision || saving
     save.disabled = csvButton.disabled = open.disabled || !checks.some(c=>c.checked)
+  }
+  window.expireReport = () => {
+    ++generation
+    observer.disconnect()
+    if (dialog.open) dialog.close()
+    revision = null
+    sections = []
+    main.replaceChildren()
+    get('#export-range').textContent = ''
+    status.textContent = '用量历史已失效，请重新打开。'
+    sync()
   }
   async function load(range) {
     const current = ++generation
@@ -378,6 +389,7 @@ function startReport() {
       ? '近 8 周 · 按实际周期列出末次读数。断采后最终用量可能未知。'
       : (range.startsWith('week') ? '从各窗口本期起点向前分周，最多回看 8 周。' : '近 30 天。')+
         '每日实耗仅计连续采样。'
+    revision = null
     sections = []
     main.replaceChildren()
     window.scrollTo(0,0)
@@ -386,7 +398,8 @@ function startReport() {
     try {
       const data = await invoke('weekly_report_data',{weighted,smoothMinutes,range})
       if (current!==generation) return
-      sections = data.map(section=>formatSection(section,byCycle))
+      revision = data.revision
+      sections = data.sections.map(section=>formatSection(section,byCycle))
       append(main,'p',note)
       for (const section of sections) render(section,main,observer)
       status.textContent = sections.length?'':'该范围没有可用的 Codex 窗口记录。'
@@ -399,7 +412,7 @@ function startReport() {
     sync()
   }
   async function saveReport(format) {
-    if (saving || !sections.length || !checks.some(c=>c.checked)) return
+    if (saving || !revision || !sections.length || !checks.some(c=>c.checked)) return
     const current = generation
     const selected = Object.fromEntries(checks.map(c=>[c.value,c.checked]))
     dialog.close()
@@ -411,10 +424,15 @@ function startReport() {
       const bytes = image ? await png(sections,selected,caption,note) : csv(sections,selected)
       if (current!==generation) return
       if (bytes.length>(image?16:32)*1024*1024) throw Error('文件过大，请分开导出')
-      const saved = await invoke(image?'save_weekly_png':'save_weekly_csv',bytes)
+      const saved = await invoke(image?'save_weekly_png':'save_weekly_csv',bytes,{
+        headers:{'x-qd-report-revision':revision}
+      })
       if (current===generation) status.textContent = saved?'已保存 '+format:'已取消保存'
     } catch (error) {
-      if (current===generation) status.textContent = String(error)
+      if (current===generation) {
+        if (String(error)==='用量历史已失效，请重新打开。') window.expireReport()
+        else status.textContent = String(error)
+      }
     } finally {
       saving = false
       sync()

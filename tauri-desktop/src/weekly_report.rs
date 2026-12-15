@@ -11,6 +11,105 @@ use quota_model::{
 };
 use serde_json::{json, Value};
 
+// The renderer only receives a process-local revision. Do not forward even a
+// hashed member/workspace identifier to a webview, a follower or an export.
+#[derive(Default)]
+struct OwnerEpoch<T> {
+    revision: u64,
+    window_epoch: u64,
+    owner: Option<T>,
+}
+
+impl<T: PartialEq> OwnerEpoch<T> {
+    fn replace(&mut self, next: Option<T>) -> bool {
+        if self.owner == next {
+            return false;
+        }
+        let invalidate = self.owner.is_some();
+        self.revision = self.revision.wrapping_add(1);
+        self.owner = next;
+        invalidate
+    }
+
+    fn open_window(&mut self) -> u64 {
+        self.window_epoch = self.window_epoch.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+        self.window_epoch
+    }
+
+    fn close_window(&mut self, epoch: u64) {
+        if self.window_epoch == epoch {
+            self.revision = self.revision.wrapping_add(1);
+            self.window_epoch = self.window_epoch.wrapping_add(1);
+        }
+    }
+
+    fn permits(&self, revision: u64, matches: impl FnOnce(&T) -> bool) -> bool {
+        self.revision == revision && self.owner.as_ref().is_some_and(matches)
+    }
+}
+
+#[cfg(feature = "desktop")]
+use quota_deck_rust::providers::Scope;
+
+#[cfg(feature = "desktop")]
+pub(crate) struct ReportSnapshot {
+    pub(crate) dataset: std::sync::Mutex<Option<std::sync::Arc<Dataset>>>,
+    binding: std::sync::Mutex<OwnerEpoch<Scope>>,
+}
+
+#[cfg(feature = "desktop")]
+impl Default for ReportSnapshot {
+    fn default() -> Self {
+        Self {
+            dataset: Default::default(),
+            binding: std::sync::Mutex::new(OwnerEpoch {
+                revision: 0,
+                window_epoch: 0,
+                owner: None,
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl ReportSnapshot {
+    // Owner is always acquired before data when both are needed. Export
+    // filesystem calls never hold either lock.
+    pub(crate) fn clear(&self) -> Result<(), &'static str> {
+        let mut binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
+        binding.replace(None);
+        *self.dataset.lock().map_err(|_| "图表不可用")? = None;
+        Ok(())
+    }
+
+    pub(crate) fn begin_refresh(&self) -> Result<bool, &'static str> {
+        let mut binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
+        *self.dataset.lock().map_err(|_| "图表不可用")? = None;
+        Ok(binding.owner.as_ref().is_some_and(|s| !s.is_current()) && binding.replace(None))
+    }
+
+    pub(crate) fn install(
+        &self,
+        data: std::sync::Arc<Dataset>,
+        owner: Option<Scope>,
+    ) -> Result<bool, &'static str> {
+        let mut binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
+        let changed = binding.replace(owner.filter(Scope::is_current));
+        *self.dataset.lock().map_err(|_| "图表不可用")? = Some(data);
+        Ok(changed)
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn expire_window(app: &tauri::AppHandle) {
+    if let Some(report) = app.get_webview_window("report") {
+        if report.eval("window.expireReport?.()").is_err() {
+            let _ = report.destroy();
+        }
+    }
+}
+
 fn local(time: u64) -> Option<DateTime<Local>> {
     Some(DateTime::from_timestamp_millis(time.try_into().ok()?)?.with_timezone(&Local))
 }
@@ -157,19 +256,31 @@ pub async fn open_weekly_report(
             .map_err(|_| "无法更新用量历史")?;
         return report.set_focus().map_err(|_| "无法显示用量历史");
     }
-    WebviewWindowBuilder::new(
-        window.app_handle(),
-        "report",
-        WebviewUrl::App("report.html".into()),
-    )
-    .initialization_script(format!("window.reportPreferences={prefs};"))
-    .title("Quota Deck · Codex 用量历史")
-    .inner_size(720., 740.)
-    .min_inner_size(410., 300.)
-    .always_on_top(pinned)
-    .center()
-    .build()
-    .map_err(|_| "无法打开用量历史")?;
+    let app = window.app_handle().clone();
+    let state = app.state::<crate::desktop::AppState>();
+    let epoch = state
+        .snapshot
+        .binding
+        .lock()
+        .map_err(|_| "用量历史不可用")?
+        .open_window();
+    let report = WebviewWindowBuilder::new(&app, "report", WebviewUrl::App("report.html".into()))
+        .initialization_script(format!("window.reportPreferences={prefs};"))
+        .title("Quota Deck · Codex 用量历史")
+        .inner_size(720., 740.)
+        .min_inner_size(410., 300.)
+        .always_on_top(pinned)
+        .center()
+        .build()
+        .map_err(|_| "无法打开用量历史")?;
+    report.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let state = app.state::<crate::desktop::AppState>();
+            if let Ok(mut binding) = state.snapshot.binding.lock() {
+                binding.close_window(epoch);
+            };
+        }
+    });
     Ok(())
 }
 
@@ -181,17 +292,30 @@ pub async fn weekly_report_data(
     range: String,
     smooth_minutes: u16,
     weighted: WeightedOptions,
-) -> Result<Vec<Value>, &'static str> {
+) -> Result<Value, &'static str> {
     use std::sync::Arc;
     if window.label() != "report" {
         return Err("请从用量历史窗口查看");
     }
-    let snapshot = state
-        .snapshot
-        .lock()
-        .map_err(|_| "用量历史不可用")?
-        .clone()
-        .ok_or("暂无额度快照，请在主窗口刷新后重新打开用量历史。")?;
+    let (snapshot, revision) = {
+        let current = state
+            .snapshot
+            .binding
+            .lock()
+            .map_err(|_| "用量历史不可用")?;
+        let snapshot = state
+            .snapshot
+            .dataset
+            .lock()
+            .map_err(|_| "图表不可用")?
+            .clone()
+            .ok_or("暂无额度快照，请在主窗口刷新后重新打开用量历史。")?;
+        let revision = current.revision;
+        if !current.permits(revision, Scope::is_current) {
+            return Err("暂无当前账号的可用历史。");
+        }
+        (snapshot, revision)
+    };
     let expected = Arc::downgrade(&snapshot);
     let data = tauri::async_runtime::spawn_blocking(move || {
         sections(
@@ -204,16 +328,23 @@ pub async fn weekly_report_data(
     })
     .await
     .map_err(|_| "无法计算用量历史")?;
+    let current = state
+        .snapshot
+        .binding
+        .lock()
+        .map_err(|_| "用量历史不可用")?;
     if !state
         .snapshot
+        .dataset
         .lock()
-        .map_err(|_| "用量历史不可用")?
+        .map_err(|_| "图表不可用")?
         .as_ref()
         .is_some_and(|s| expected.ptr_eq(&Arc::downgrade(s)))
+        || !current.permits(revision, Scope::is_current)
     {
         return Err("额度数据已更新，请重新打开用量历史。");
     }
-    Ok(data)
+    Ok(json!({"revision": revision.to_string(), "sections": data}))
 }
 
 #[derive(Clone, Copy)]
@@ -264,13 +395,20 @@ fn write_report(path: &std::path::Path, bytes: &[u8], format: Format) -> Result<
         ErrorKind::AlreadyExists => "文件已存在，请换一个文件名",
         _ => "无法创建导出文件",
     })?;
+    // Leave an explicitly reported partial file rather than risk deleting a
+    // destination that was swapped by another process after create_new.
     file.write_all(bytes)
         .and_then(|_| file.sync_all())
-        .map_err(|_| "文件写入失败，内容可能不完整")
+        .map_err(|_| "文件写入失败，可能留下不完整的文件")
 }
 
 #[cfg(all(feature = "desktop", windows))]
-fn save_dialog(window: WebviewWindow, bytes: &[u8], format: Format) -> Result<bool, &'static str> {
+fn save_dialog(
+    window: WebviewWindow,
+    bytes: &[u8],
+    format: Format,
+    revision: u64,
+) -> Result<bool, &'static str> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
     use windows_sys::{core::w, Win32::UI::Controls::Dialogs::*};
     let mut name = vec![0u16; 32768];
@@ -306,11 +444,8 @@ fn save_dialog(window: WebviewWindow, bytes: &[u8], format: Format) -> Result<bo
         };
     }
     let end = name.iter().position(|c| *c == 0).ok_or("文件名过长")?;
-    write_report(
-        &PathBuf::from(OsString::from_wide(&name[..end])),
-        bytes,
-        format,
-    )?;
+    let path = PathBuf::from(OsString::from_wide(&name[..end]));
+    authorize_export(&window, revision, &path, bytes, format)?.write()?;
     Ok(true)
 }
 
@@ -332,6 +467,63 @@ pub async fn save_weekly_csv(
     save_report(window, request, Format::Csv).await
 }
 
+// Snapshot the irrevocable choice under the report lock. Once accepted,
+// the immutable job is allowed to finish even if the user switches accounts.
+fn commit_if_current<T, J>(
+    gate: &std::sync::Mutex<T>,
+    allowed: impl FnOnce(&T) -> bool,
+    job: J,
+) -> Result<J, &'static str> {
+    let current = gate.lock().map_err(|_| "用量历史不可用")?;
+    if !allowed(&current) {
+        return Err("用量历史已失效，请重新打开。");
+    }
+    Ok(job)
+}
+
+#[cfg(feature = "desktop")]
+fn commit_for_window<J>(window: &WebviewWindow, revision: u64, job: J) -> Result<J, &'static str> {
+    let state = window.state::<crate::desktop::AppState>();
+    commit_if_current(
+        &state.snapshot.binding,
+        |current| current.permits(revision, Scope::is_current),
+        job,
+    )
+}
+
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+struct ApprovedExport<'a> {
+    path: &'a std::path::Path,
+    bytes: &'a [u8],
+    format: Format,
+}
+
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+impl ApprovedExport<'_> {
+    fn write(self) -> Result<(), &'static str> {
+        write_report(self.path, self.bytes, self.format)
+    }
+}
+
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+fn authorize_export<'a>(
+    window: &WebviewWindow,
+    revision: u64,
+    path: &'a std::path::Path,
+    bytes: &'a [u8],
+    format: Format,
+) -> Result<ApprovedExport<'a>, &'static str> {
+    commit_for_window(
+        window,
+        revision,
+        ApprovedExport {
+            path,
+            bytes,
+            format,
+        },
+    )
+}
+
 #[cfg(feature = "desktop")]
 async fn save_report(
     window: WebviewWindow,
@@ -341,6 +533,13 @@ async fn save_report(
     if window.label() != "report" {
         return Err("请从用量历史窗口保存");
     }
+    let revision: u64 = request
+        .headers()
+        .get("x-qd-report-revision")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .ok_or("用量历史已失效，请重新打开。")?;
+    commit_for_window(&window, revision, ())?;
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("没有收到导出内容");
     };
@@ -350,7 +549,7 @@ async fn save_report(
     #[cfg(windows)]
     {
         let bytes = bytes.clone();
-        tauri::async_runtime::spawn_blocking(move || save_dialog(window, &bytes, format))
+        tauri::async_runtime::spawn_blocking(move || save_dialog(window, &bytes, format, revision))
             .await
             .map_err(|_| "无法保存文件")?
     }
@@ -371,7 +570,7 @@ async fn save_report(
                 quota_deck_rust::providers::clock(),
                 format.extension()
             ));
-            write_report(&path, &bytes, format)?;
+            authorize_export(&window, revision, &path, &bytes, format)?.write()?;
             let _ = std::process::Command::new("/usr/bin/open")
                 .arg("-R")
                 .arg(path)
@@ -388,6 +587,66 @@ async fn save_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_binding_survives_same_owner_but_refuses_switch_logout_and_aba() {
+        let mut binding = OwnerEpoch::<(&str, &str)>::default();
+        let a = ("team", "A");
+        let b = ("team", "B");
+        assert!(!binding.replace(Some(a)));
+        let displayed = binding.revision;
+        assert!(!binding.replace(Some(a)));
+        assert!(binding.permits(displayed, |owner| *owner == a));
+        // A new login detected while the native save chooser is still open.
+        assert!(!binding.permits(displayed, |owner| *owner == b));
+        assert!(binding.replace(Some(b)));
+        assert!(!binding.permits(displayed, |_| true));
+        assert!(binding.replace(Some(a)));
+        assert!(!binding.permits(displayed, |_| true));
+        assert!(binding.replace(Some(("other team", "A"))));
+        assert!(binding.replace(None));
+        assert!(!binding.permits(binding.revision, |_| true));
+    }
+
+    #[test]
+    fn closing_and_reopening_report_invalidates_only_the_old_window_generation() {
+        let mut binding = OwnerEpoch::<&str>::default();
+        let first = binding.open_window();
+        binding.replace(Some("A"));
+        let old_request = binding.revision;
+        binding.close_window(first);
+        assert!(!binding.permits(old_request, |_| true));
+        let second = binding.open_window();
+        let new_request = binding.revision;
+        binding.close_window(first);
+        assert!(binding.permits(new_request, |_| true));
+        binding.close_window(second);
+        assert!(!binding.permits(new_request, |_| true));
+    }
+
+    #[test]
+    fn owner_switch_rejects_uncommitted_jobs_but_not_accepted_write() {
+        let mut owner = OwnerEpoch::<&str>::default();
+        owner.replace(Some("A"));
+        let revision = owner.revision;
+        let gate = std::sync::Mutex::new(owner);
+        let valid = |s: &OwnerEpoch<&str>| s.permits(revision, |name| *name == "A");
+        let path = std::env::temp_dir().join(format!(
+            "report-commit-{}-{}.png",
+            std::process::id(),
+            Local::now().timestamp_micros()
+        ));
+        let job = (&path, b"synthetic", Format::Png);
+        let accepted = commit_if_current(&gate, valid, job).unwrap();
+        assert!(!path.exists()); // no I/O before final authorization
+                                 // The report gate is free while the blocking worker may perform I/O.
+        gate.try_lock().unwrap().replace(Some("B"));
+        assert!(commit_if_current(&gate, valid, job).is_err());
+        let (path, bytes, format) = accepted;
+        write_report(path, bytes, format).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"synthetic");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn weekly_report_keeps_gaps_separate_from_usage() {
