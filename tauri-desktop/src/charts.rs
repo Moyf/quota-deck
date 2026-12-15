@@ -82,6 +82,30 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
         .collect()
 }
 
+// Ship both measured views from the same immutable sampling snapshot. The host
+// can change one provider's axis without querying it again or dropping history.
+pub fn supplier(dataset: &Dataset, now: u64, options: Options) -> Vec<Value> {
+    let mut cycles = series(dataset.analyze(now, options));
+    let days = series(dataset.natural_day(now, options));
+    days.into_iter()
+        .map(|mut day| {
+            day["calendar"] = json!(true);
+            day["weekOffset"] = Value::Null;
+            if let Some(index) = cycles.iter().position(|c| {
+                c["id"] == day["id"]
+                    && c["start"].as_u64().is_some_and(|t| t <= now)
+                    && c["end"].as_u64().is_some_and(|t| now < t)
+            }) {
+                let mut cycle = cycles.swap_remove(index);
+                cycle["naturalDay"] = day;
+                cycle
+            } else {
+                day
+            }
+        })
+        .collect()
+}
+
 pub fn codex(
     snapshot: &Dataset,
     mode: Mode,
@@ -108,6 +132,65 @@ pub fn codex(
 mod tests {
     use super::*;
     use quota_model::history::WEEK;
+
+    #[test]
+    fn supplier_days_need_no_reset_and_never_imply_a_budget() {
+        use chrono::{Local, TimeZone};
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis() as u64;
+        let data = |used| {
+            json!({"windows":[
+                {"id":"free","label":"No cycle","usedPercent":used},
+                {"id":"month","label":"Month","periodMs":30 * 86_400_000u64,"resetAt":now + WEEK,"usedPercent":used}
+            ]})
+        };
+        let rows: Vec<_> = [(86400u64,5),(5400,4),(5100,5),(4800,6),(4500,7),(4200,8),(3900,9),(3600,10),(3300,11),(3000,12),(2700,1),(300,3),(0,4)]
+            .into_iter().map(|(ago, used)| json!({"timestampMs":now-ago*1000,"sampleIntervalMs":300000,"data":data(used)})).collect();
+        let dataset = Dataset::custom(&json!({"dataAt":now,"data":data(4)}), &rows);
+        let out = supplier(&dataset, now, Default::default());
+        let day = &out[0];
+        assert_eq!(day["calendar"], true);
+        assert_eq!(
+            day["start"],
+            Local
+                .with_ymd_and_hms(2026, 12, 15, 0, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            day["end"],
+            Local
+                .with_ymd_and_hms(2026, 12, 16, 0, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(
+            day["balance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_array().unwrap().len())
+                .collect::<Vec<_>>(),
+            vec![9, 1, 2]
+        );
+        assert!(!day["rate"].as_array().unwrap().is_empty());
+        assert_eq!(day["resets"], json!([]));
+        for key in [
+            "backfill",
+            "projection",
+            "recommended",
+            "budget",
+            "weekOffset",
+        ] {
+            assert!(day[key].is_null());
+        }
+        assert_eq!(out[1]["end"], now + WEEK);
+        assert_eq!(out[1]["naturalDay"]["balance"], day["balance"]);
+        let tomorrow = supplier(&dataset, now + 86_400_000, Default::default());
+        assert_eq!(tomorrow[0]["balance"], json!([]));
+    }
 
     #[test]
     fn cycle_boundary_uses_previous_reading_only_for_the_marker() {

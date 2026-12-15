@@ -42,9 +42,6 @@ impl Suppliers {
         let id = source["id"].as_str()?;
         self.history.record(source, provider, interval.clamp(1, 60));
         self.datasets.remove(id);
-        if source["display"]["balance"] != true && source["display"]["rate"] != true {
-            return None;
-        }
         let rows = samples.or_else(|| self.history.get(id))?;
         let dataset = Arc::new(Dataset::custom(provider, rows));
         self.datasets.insert(id.to_owned(), dataset.clone());

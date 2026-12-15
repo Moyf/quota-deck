@@ -70,6 +70,75 @@ test('loopback keeps key consent, skips proxies and distinguishes timed requests
   assert.equal(label(dialog,'保存并授权').disabled,true)
 })
 
+test('custom chart periods switch locally; absent cycles use calendar days, not weekly dividers',async()=>{
+  const source={id:'example',name:'Example',saved:true,revision:'rev',display:{balance:true,rate:true,daily:true}}
+  const day={id:'primary',calendar:true,start:0,end:24*HOUR}
+  const missing={...day,id:'missing'}
+  let charts=[{id:'primary',start:0,end:168*HOUR,naturalDay:day},missing]
+  const {bridge,events,calls,settings,storage,messages}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh_extra_source')return {source,provider:{data:{windows:[]}},charts}
+    if(name==='supplier_charts')return {example:charts}
+    if(name==='codex_charts')return []
+    if(name==='glm_key_status')return {supported:false}
+    assert.fail(name)
+  })
+  const options=()=>messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='extra').children.find(x=>x.id==='provider-example').children
+  const plots=async()=>(await bridge.state()).extraCharts.example
+  const dailyWindows=async()=>Array.from((await bridge.state()).extraProviders.find(source=>source.id==='example').dailyWindowIds)
+  await events.get('DOMContentLoaded')()
+  assert.deepEqual((await plots()).map(x=>x.end),[168*HOUR,24*HOUR])
+  assert.deepEqual(await dailyWindows(),['primary'])
+  assert.equal((await options()).find(x=>x.id==='example:daily').enabled,true)
+  settings.select('example:period:day')
+  assert.deepEqual((await plots()).map(x=>x.end),[24*HOUR,24*HOUR])
+  assert.equal(JSON.parse(storage.get('quota-deck-rust-display-v1')).extraDisplay.example.naturalDay,true)
+  const daily=(await options()).find(x=>x.id==='example:daily')
+  assert.equal(daily.enabled,false)
+  assert.match(daily.label,/仅限周/)
+  settings.select('example:balance')
+  settings.select('example:rate')
+  assert.equal((await plots()).length,0)
+  assert.deepEqual(await dailyWindows(),[])
+  settings.select('example:period:cycle')
+  assert.deepEqual(await dailyWindows(),['primary'])
+  settings.select('example:balance')
+  assert.equal((await plots())[0].end,168*HOUR)
+  assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,1)
+  charts=[missing]
+  await bridge.refresh()
+  const periods=(await options()).find(x=>x.id==='chartPeriod').children
+  assert.equal(periods[0].enabled,false)
+  assert.equal(periods[1].checked,true)
+  assert.equal((await plots())[0].calendar,true)
+})
+
+test('late replot cannot overwrite a refreshed source revision',async()=>{
+  let revision='1', finish, oldPlot
+  const source=id=>({id,name:id,revision:id==='other'?'1':revision,saved:true,display:{balance:true,rate:true}})
+  const data=id=>({source:source(id),provider:{data:{windows:[]}},charts:[{id:'primary',sample:source(id).revision}]})
+  const {bridge,events}=mock((name,arg)=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return ['example','other'].map(source)
+    if(name==='codex_charts')return []
+    if(name==='refresh_extra_source')return arg.id==='example' && revision==='2'?new Promise(r=>finish=r):data(arg.id)
+    if(name==='supplier_charts')return new Promise(r=>oldPlot=r)
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  revision='2'
+  const refresh=bridge.refresh(); await tick()
+  bridge.preferences({showRecommended:false}); await tick()
+  finish(data('example')); await refresh
+  const sample=async()=>(await bridge.state()).extraCharts.example[0].sample
+  assert.equal(await sample(),'2')
+  oldPlot({example:[{id:'primary',sample:'1'}]}); await tick()
+  assert.equal(await sample(),'2')
+})
+
 test('startup connects once even after the preview stored an offline default',async()=>{
   const response=name=>name==='smoke_test'?false:name==='list_electron_sources'?[]:name==='refresh'?{providers:{}}:assert.fail(name)
   const online=mock(response,new Map([['quota-deck-rust-display-v1',JSON.stringify({autoConnect:false,connectOnStartup:false})]]))
@@ -288,6 +357,74 @@ test('card shortcuts open only known providers and failed rechecks revoke the pe
   assert.ok(label(dialog,'供应商 DNS 查询失败'))
 })
 
+test('supplier line toggles restore cached plots, even across a refresh while hidden',async()=>{
+  const source={id:'example',name:'Example',revision:'r',saved:true,display:{balance:true,rate:true}}
+  let finish, count=0
+  const series=n=>[{id:'primary',balance:[[[n,70]]],rates:[[n,3]]}]
+  const result=n=>({source,provider:{data:{windows:[{id:'primary'}]},dataAt:n},charts:series(n)})
+  const {bridge,events,settings,calls}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return [source]
+    if(name==='codex_charts')return []
+    if(name==='refresh_extra_source')return ++count===1?result(1):new Promise(resolve=>{finish=resolve})
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const current=async()=> (await bridge.state()).extraCharts.example
+  const initial=await current()
+  assert.equal(initial[0].owner,'example')
+  for(const key of ['balance','rate']){
+    settings.select('example:balance')
+    settings.select('example:rate')
+    assert.equal((await current()).length,0)
+    settings.select('example:'+key)
+    assert.deepEqual(await current(),initial)
+    settings.select('example:reset')
+    assert.deepEqual(await current(),initial)
+  }
+  settings.select('example:balance')
+  settings.select('example:rate')
+  const refreshing=bridge.refresh()
+  await tick()
+  settings.select('example:rate')
+  assert.deepEqual(await current(),initial)
+  settings.select('example:rate')
+  finish(result(2))
+  await refreshing
+  assert.equal((await current()).length,0)
+  settings.select('example:reset')
+  assert.equal((await current())[0].balance[0][0][0],2)
+  assert.equal(count,2)
+  assert.equal(calls.filter(([k])=>k==='refresh').length,2)
+  assert.ok(!calls.some(([k])=>k==='clear_charts'))
+})
+
+test('a follower uses the latest line settings even when the poll started with both off',async()=>{
+  const source={id:'example',name:'Example',revision:'r',saved:true,display:{balance:false,rate:false}}
+  let finish
+  const {bridge,events,settings,calls}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh')return new Promise(resolve=>{finish=resolve})
+    if(name==='codex_charts')return []
+    if(name==='supplier_charts')return {example:[{id:'primary'}]}
+    assert.fail(name)
+  })
+  const starting=events.get('DOMContentLoaded')()
+  await tick()
+  settings.select('example:balance')
+  finish({observer:true,providers:{},followed:[{...source,provider:{data:{windows:[]}}}]})
+  await starting
+  assert.equal((await bridge.state()).extraCharts.example[0].id,'primary')
+  settings.select('example:reset')
+  assert.equal((await bridge.state()).extraCharts.example.length,0)
+  settings.select('example:rate')
+  assert.equal((await bridge.state()).extraCharts.example[0].id,'primary')
+  assert.equal(calls.filter(([k])=>k==='supplier_charts').length,1)
+  assert.ok(!calls.some(([k])=>k==='refresh_extra_source'||k==='clear_charts'))
+})
+
 test('custom source has explicit consent, timed refresh and per-provider in-memory history',async()=>{
   let saved=false, at=Date.now()-HOUR
   const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
@@ -304,8 +441,6 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
     if(name==='refresh_extra_source') {
       at+=5*60000
       assert.equal(saved,true);assert.equal(args.revision,'rev');assert.ok(!Object.hasOwn(args,'key'))
-      assert.equal(args.showBalance, true)
-      assert.equal(args.showRate, true)
       const points = calls.filter(([n])=>n==='refresh_extra_source').map((_,i)=>[at,69-i])
       return {source:meta,charts:[{id:'primary',balance:[points]}],provider:{data:{windows:[{id:'primary',usedPercent:30+calls.filter(c=>c[0]==='refresh_extra_source').length,
         resetAt:Date.now()+HOUR,periodMs:5*HOUR}]},dataAt:at}}

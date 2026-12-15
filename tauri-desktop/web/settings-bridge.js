@@ -270,7 +270,7 @@
           used:field('已用字段','data.used','text',group,label),
           limit:field('总量字段','留空则已用字段为百分比','text',group,label),
           reset:field('重置时间','data.reset_at（Unix 时间）','text',group,label),
-          hours:field('周期小时','1–8784，留空不绘制周期图','number',group,label)
+          hours:field('周期小时','1–8784，留空按自然日绘图','number',group,label)
         }
         fields.hours.min=1;fields.hours.max=8784
         for(const [k,input] of Object.entries(fields))input.value=previous?.[k]??''
