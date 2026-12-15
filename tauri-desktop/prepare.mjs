@@ -142,6 +142,7 @@ adapt("forecast.setAttribute('d', 'M' + px(now)", "forecast.setAttribute('d', 'M
 adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, now)\n  updateCardBody(card, provider, now)')
 adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.quotaLayout.render(state, now)')
 adapt("  hideTooltip()\n  window.quotaDeck.openSettings()", "  hideTooltip()\n  window.quotaDeck.contextMenu()")
+adapt("  const label = balance ? '余额' : '消耗'", "  const label = (balance ? '余额' : '消耗') + (series.calendar ? ' · 自然日' : '')")
 adapt('  const dailyMode = balance || !codex', '  const dailyMode = series.coupon || balance || !codex')
 adapt('  const max = balance ? 100 : runs.reduce', '  const peak = balance ? 100 : runs.reduce')
 adapt('  const scale = ', '  const max = balance ? 100 : window.quotaCharts.axis(series,peak)\n  const scale = ')
@@ -211,7 +212,7 @@ adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const hourly = options.codex && win.periodMs === 5 * 3600000
   if (hourly) node.dataset.hourly = '1'`)
 adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
-      "  const daily = hourly || Boolean(deadline) || (options.daily === true && win.periodMs === 7 * format.DAY_MS)")
+      "  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar && Boolean(win.resetAt) && win.periodMs === 7 * format.DAY_MS)")
 adapt("  node.append(head)\n  addHistoryCharts", "  if (expiry) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
 adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
       "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: expiries,")

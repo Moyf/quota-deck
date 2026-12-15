@@ -197,7 +197,10 @@
   }
   function chart() {
     state.extraCharts = Object.fromEntries(state.extraProviders.map(s => [
-      s.id, s.display.balance || s.display.rate ? (extraPlots.get(s.id) ?? []).map(plot=>({...plot,owner:s.id})) : []
+      s.id, s.display.balance || s.display.rate ? (extraPlots.get(s.id) ?? []).map(({naturalDay,...cycle})=>{
+        const plot=extraDisplay.get(s.id)?.naturalDay===true && naturalDay ? naturalDay : cycle
+        return {...plot,owner:s.id}
+      }) : []
     ]))
   }
 
@@ -484,7 +487,7 @@
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
-      tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
+      tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},

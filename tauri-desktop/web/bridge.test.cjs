@@ -37,6 +37,43 @@ function mock(response,storage=new Map()) {
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
+test('custom chart periods switch locally; absent cycles use calendar days, not weekly dividers',async()=>{
+  const source={id:'example',name:'Example',saved:true,revision:'rev',display:{balance:true,rate:true,daily:true}}
+  const day={id:'primary',calendar:true,start:0,end:24*HOUR}
+  const missing={...day,id:'missing'}
+  let charts=[{id:'primary',start:0,end:168*HOUR,naturalDay:day},missing]
+  const {bridge,events,calls,settings,storage,messages}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh_extra_source')return {source,provider:{data:{windows:[]}},charts}
+    if(name==='supplier_charts')return {example:charts}
+    if(name==='codex_charts')return []
+    if(name==='glm_key_status')return {supported:false}
+    assert.fail(name)
+  })
+  const options=()=>messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='extra').children.find(x=>x.id==='provider-example').children
+  const plots=async()=>(await bridge.state()).extraCharts.example
+  await events.get('DOMContentLoaded')()
+  assert.deepEqual((await plots()).map(x=>x.end),[168*HOUR,24*HOUR])
+  assert.equal((await options()).find(x=>x.id==='example:daily').enabled,true)
+  settings.select('example:period:day')
+  assert.deepEqual((await plots()).map(x=>x.end),[24*HOUR,24*HOUR])
+  assert.equal(JSON.parse(storage.get('quota-deck-rust-display-v1')).extraDisplay.example.naturalDay,true)
+  const daily=(await options()).find(x=>x.id==='example:daily')
+  assert.equal(daily.enabled,false)
+  assert.match(daily.label,/仅限周/)
+  settings.select('example:period:cycle')
+  assert.equal((await plots())[0].end,168*HOUR)
+  assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,1)
+  charts=[missing]
+  await bridge.refresh()
+  const periods=(await options()).find(x=>x.id==='chartPeriod').children
+  assert.equal(periods[0].enabled,false)
+  assert.equal(periods[1].checked,true)
+  assert.equal((await plots())[0].calendar,true)
+})
+
 test('startup connects once even after the preview stored an offline default',async()=>{
   const response=name=>name==='smoke_test'?false:name==='list_electron_sources'?[]:name==='refresh'?{providers:{}}:assert.fail(name)
   const online=mock(response,new Map([['quota-deck-rust-display-v1',JSON.stringify({autoConnect:false,connectOnStartup:false})]]))

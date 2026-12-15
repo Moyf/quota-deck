@@ -326,7 +326,8 @@ mod desktop {
         drop(cache);
         result["charts"] = json!(
             dataset
-                .map(|d| charts::series(d.analyze(
+                .map(|d| charts::supplier(
+                    &d,
                     providers::clock(),
                     Options {
                         smooth_minutes,
@@ -334,7 +335,7 @@ mod desktop {
                         interval_minutes,
                         ..Default::default()
                     }
-                )))
+                ))
                 .unwrap_or_default()
         );
         Ok(result)
@@ -464,7 +465,7 @@ mod desktop {
             let at = providers::clock();
             let mut output = json!({});
             for (id, dataset) in sources {
-                output[id] = json!(charts::series(dataset.analyze(at, options)));
+                output[id] = json!(charts::supplier(&dataset, at, options));
             }
             output
         })
