@@ -53,6 +53,14 @@ window.quotaControls = function (host) {
         const {id,name}=source
         const option=(key,label,fn,enabled)=>({...item(id+':'+key,label,fn,enabled),id:key})
         const view=displayFor(source)
+        const plots=host.plots.get(id)??[]
+        const hasCycle=plots.some(plot=>plot.naturalDay)
+        const natural=host.overrides.get(id)?.naturalDay===true || !hasCycle
+        const weekly=!natural && plots.some(plot=>plot.naturalDay && plot.end-plot.start===7*86400000)
+        const period=(key,label,active,enabled)=>({
+          ...option('period:'+key,label,()=>setDisplay(source,'naturalDay',key==='day'),enabled),
+          type:'radio',checked:active
+        })
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
           option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
@@ -60,7 +68,13 @@ window.quotaControls = function (host) {
           }),!s.observer),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
-            ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
+            group('chartPeriod','图表周期',[
+              period('cycle','重置周期',!natural,hasCycle),
+              period('day','自然日',natural,true)
+            ]),
+            check(id+':daily',weekly?'按天分隔':'按天分隔（仅限周重置图）',
+              weekly && view.daily,()=>setDisplay(source,'daily',!view.daily),weekly),
+            ...[['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
           ])

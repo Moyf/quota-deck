@@ -7,6 +7,7 @@ pub mod collector;
 #[cfg(feature = "providers")]
 mod follow;
 pub mod supplier;
+mod natural;
 mod report;
 
 use chrono::{DateTime, Datelike, Local};
@@ -82,6 +83,7 @@ pub struct Dataset {
     provider: LiveQuota,
     meters: Vec<Meter>,
     input: Observations,
+    readings: Vec<natural::Reading>,
     spans: [SpanCache; 2],
 }
 
@@ -124,6 +126,7 @@ impl Dataset {
             provider: LiveQuota::parse(provider),
             meters,
             input,
+            readings: if source == Source::Custom { natural::readings(rows) } else { vec![] },
             spans: Default::default(),
         }
     }

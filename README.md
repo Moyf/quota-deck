@@ -13,6 +13,7 @@
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
 
 - Windows x64：运行 `Quota-Deck-*-windows-x64-setup.exe`（Tauri + WebView2）。安装包未签名。
+  安装界面跟随 Windows 显示语言，支持英语、简体中文、繁体中文和日语；没有匹配的语言时使用英语。
 - macOS：Apple Silicon 选 `macos-arm64.dmg`，Intel 选 `macos-x64.dmg`。将 Quota Deck 拖入「应用程序」。两款均为 Tauri + WKWebView，只有临时签名、未公证。
 - 从 Electron 切换前，请先从托盘或菜单栏退出旧版，避免重复查询。Tauri 沿用本机 Codex 登录，独立保存历史和设置。首次使用时从本次采样开始画图，旧版数据原样保留。详见[数据目录与升级](docs/data-and-privacy.md#数据目录与升级)。需要回退时可下载 [v0.4.0](https://github.com/Moyf/quota-deck/releases/tag/v0.4.0)。
 
