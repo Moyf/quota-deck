@@ -71,6 +71,9 @@ test('coupon view clips forecasts to the same endpoint without changing the unde
   assert.deepEqual(plot,original)
   const target=charts.until({...plot,creditTarget:10*hour},10*hour)
   assert.equal(target.budget.remaining,30)
+  const earlier={...plot,budget:{remaining:30,depletionAt:14*hour}}
+  assert.equal(charts.until(earlier,15*hour).budget.depletionAt,14*hour)
+  assert.equal(charts.until(earlier,10*hour).budget,null)
   assert.equal(charts.until(plot,17*hour).projection.depleted,true)
 })
 test('the rate scale is stable for minor changes and separate between views',()=>{
