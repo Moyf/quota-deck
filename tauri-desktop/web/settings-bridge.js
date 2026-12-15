@@ -70,7 +70,7 @@
     const status=el('small')
     status.setAttribute('role','status')
     const body=el('section'),actions=el('div')
-    const styled=['editor','glm','network'].includes(panel.dataset.kind)
+    const styled=panel.dataset.kind!=='remove'
     actions.className=styled?'dialog-actions':'actions choices'
     const buttons=styled?el('div'):actions
     if(styled)buttons.className='dialog-buttons'
@@ -297,17 +297,50 @@
       save.disabled=clear.disabled=key.disabled=!result.supported
       return
     }
-    let review
-    const resetReview=()=>{key.value='';key.disabled=authorize.disabled=true;review=null}
-    button('核对地址',async()=>{
+    const endpoint=el('div'),address=el('div'),details=el('div'),badge=el('span')
+    endpoint.className='auth-endpoint'
+    address.className='auth-url'
+    badge.className='auth-state'
+    endpoint.append(address,details)
+    body.prepend(endpoint)
+    const management=el('div')
+    management.className='auth-management'
+    management.setAttribute('role','group')
+    management.setAttribute('aria-label','供应商管理')
+    panel.append(management)
+    let review,info
+    const setTarget=source=>{
+      title.textContent=source.name
+      // Inspection returns endpoint metadata only. Never infer consent from a DNS result.
+      const current=info?.revision===source.revision?info:null
+      badge.textContent=current?.needsReview?'需重新授权':current?.saved?'已授权':'待授权'
+      badge.dataset.saved=String(!!current?.saved&&!current.needsReview)
+      title.append(badge)
+      address.textContent=source.url
+    }
+    const resetReview=()=>{
+      key.value='';key.disabled=authorize.disabled=true;review=null
+      status.className=''
+      details.replaceChildren()
+      panel.dataset.reviewed='false'
+      inspect.className='action dialog-save'
+      inspect.textContent='核对地址'
+    }
+    const inspect=button('核对地址',async()=>{
       resetReview()
+      status.textContent='正在核对地址…'
       const checked=await invoke('inspect_extra_source',{id})
       if(rev!==generation)return
       review=checked
-      title.textContent=checked.source.name
-      status.textContent=[checked.source.url,checked.header,checked.addresses.join(', '),checked.private?'含私有地址，请确认网络可信':''].join(' · ')
+      setTarget(checked.source)
+      details.append(el('div','认证头  '+checked.header),el('div','DNS  '+checked.addresses.join(', ')))
+      status.textContent=checked.private?'含私有地址，请确认网络可信后再输入 Key。':'确认地址和认证头无误后，输入 Key 并授权。'
+      status.className=checked.private?'auth-warning':''
+      panel.dataset.reviewed='true'
+      inspect.className='action'
+      inspect.textContent='重新核对'
       key.disabled=authorize.disabled=false;key.focus()
-    })
+    },'dialog-save')
     const authorize=button('保存并授权',async()=>{
       if(!review)return
       try{
@@ -317,35 +350,38 @@
         throw error
       }
       changed()
-    })
-    authorize.disabled=true
-    button('忘记 Key',async()=>{
+    },'dialog-save auth-submit')
+    resetReview()
+    const forget=button('忘记 Key',async()=>{
       resetReview()
       await invoke('clear_extra_source',{id})
       changed()
     })
+    management.append(forget)
     let list
     try{list=await invoke('list_electron_sources')}
     catch{
       if(!review)status.textContent='无法读取供应商配置，请检查配置文件后重新打开。'
       return
     }
-    const info=list.find(x=>x.id===id)
+    info=list.find(x=>x.id===id)
     if(!info&&!review)status.textContent='未找到该供应商，请刷新后重新打开。'
     if(info&&rev===generation){
+      setTarget(review?.source??info)
       if(!review){
-        title.textContent=info.name
-        status.textContent=info.url+' · '+(info.saved?'已授权':'待授权')+' · 先核对地址再输入 Key'
+        status.textContent=info.saved&&!info.needsReview?'如需更换 Key，请先核对地址。':'先核对地址，再输入 API Key。'
       }
-      button('编辑配置',async()=>{
+      const configure=button('编辑配置',async()=>{
         resetReview()
         const draft=await invoke('source_draft',{id,revision:info.revision})
         await reopen(id,{draft,revision:info.revision})
       })
-      button('删除供应商',()=>{
+      const remove=button('删除供应商',()=>{
         resetReview()
         return reopen(id,null,info)
-      })
+      },'auth-remove')
+      management.prepend(configure)
+      management.append(remove)
     }
   }
   channel.onmessage=({data:{type,value}})=>{
