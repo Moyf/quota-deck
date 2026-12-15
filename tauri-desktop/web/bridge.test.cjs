@@ -770,3 +770,88 @@ test('unreadable network settings can be repaired explicitly without auto-saving
   await pending
   assert.equal(dialog.open,false)
 })
+
+test('GLM and authorized custom network controls test their own drafts and save independently',async()=>{
+  const source={id:'example',revision:'r1',name:'Example',saved:true}
+  const {settings,dialog,calls,messages,storage,events}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh')return {providers:{}}
+    if(name==='refresh_extra_source')return {source,provider:{data:{windows:[]}}}
+    if(name==='codex_charts')return []
+    if(name==='provider_network')return {mode:args.id==='glm'?'auto':'direct',address:''}
+    if(name==='test_provider_network'){
+      if(args.id==='example'&&args.config.mode==='manual')throw '私网供应商仅支持直连'
+      return 'connected'
+    }
+    if(name==='save_provider_network')return args.config
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const model=await settings.read()
+  const groups=model.items.find(item=>item.id==='extra').children
+  assert.match(read('dist/settings.js'),/\['configure','network','test'\]\.includes\(item.id\)/)
+  const click=text=>label(dialog,text).events.click()
+  for(const [id,revision,title] of [['glm','','GLM Coding Plan'],['example','r1','Example']]){
+    const group=groups.find(item=>item.id==='provider-'+id)
+    const network=group.children.find(item=>item.id==='network')
+    assert.equal(network.label,'网络设置')
+    const before=calls.length
+    settings.select(network.key)
+    await tick()
+    assert.ok(label(dialog,title+' · 网络设置'))
+    assert.equal(!!label(dialog,'自动'),id==='glm')
+    await click('手动代理')
+    const address=label(dialog,'代理地址').children[0]
+    address.value='http://localhost:8123'
+    await click('测试连接')
+    assert.ok(label(dialog,id==='glm'?'连接成功，可以查询额度。':'私网供应商仅支持直连'))
+    assert.deepEqual(structuredClone(calls.slice(before)),[
+      ['provider_network',{id,revision}],
+      ['test_provider_network',{id,revision,config:{mode:'manual',address:address.value}}]
+    ])
+    await click('直连')
+    await click('保存')
+    await tick()
+    assert.equal(dialog.open,false)
+    assert.deepEqual(structuredClone(calls[before+2]),['save_provider_network',{id,revision,config:{mode:'direct',address:''}}])
+    assert.equal(calls.slice(before).filter(([name])=>name==='refresh').length,1)
+  }
+  assert.ok(!JSON.stringify([messages,[...storage]]).includes('8123'))
+})
+
+test('unauthorized custom network stays direct when unreadable; stale tests cannot update another provider',async()=>{
+  let finish
+  const {events,settings,calls,dialog}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [{id:'pending',name:'Pending',revision:'r2',saved:false}]
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_charts')return []
+    if(name==='provider_network'){
+      if(args.id==='pending')throw 'unreadable'
+      return {mode:'auto',address:''}
+    }
+    if(name==='test_provider_network')return new Promise(resolve=>{finish=resolve})
+    if(name==='save_provider_network')throw 'internal failure'
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const click=text=>label(dialog,text).events.click()
+  settings.select('glm:network')
+  await tick()
+  const testing=click('测试连接')
+  await click('取消')
+  settings.select('pending:network')
+  await tick()
+  finish('connected')
+  await testing
+  assert.ok(label(dialog,'请先在「配置 API 与管理」核对地址并授权，再测试连接。'))
+  assert.equal(label(dialog,'连接成功，可以查询额度。'),undefined)
+  assert.equal(label(dialog,'测试连接').disabled,true)
+  await click('测试连接')
+  assert.equal(calls.at(-1)[0],'provider_network')
+  await click('保存')
+  assert.deepEqual(structuredClone(calls.at(-1)),['save_provider_network',{id:'pending',revision:'r2',config:{mode:'direct',address:''}}])
+  assert.ok(label(dialog,'保存失败，请检查设置后重试。'))
+  assert.equal(label(dialog,'internal failure'),undefined)
+})
