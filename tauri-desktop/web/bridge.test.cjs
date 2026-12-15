@@ -1153,3 +1153,96 @@ test('a failed week request restores the displayed cursor without swallowing his
   assert.equal((await bridge.state()).chartNotice,null)
   assert.equal((await bridge.state()).historyNotice,'只读跟随')
 })
+
+test('authorized balance-only source: isolated RAM samples, settings, changes of owner and revision',async()=>{
+  const source={id:'deepseek',name:'DeepSeek',saved:true,revision:'one',balanceOnly:true,display:{balance:true}}
+  let at=Date.now()-360000,observer=false,offline=false
+  const {events,bridge,settings,storage,trays,messages}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{},observer,followed:[{...source,provider:{data:null,error:'等待采集端提供数据'}}]}
+    if(name==='list_electron_sources')return [{...source}]
+    if(name==='glm_key_status')return {supported:false}
+    if(name==='clear_charts')return
+    if(name==='supplier_charts')return {}
+    if(name==='refresh_extra_source'){
+      if (offline) throw '离线'
+      return {source,provider:{dataAt:at,data:{windows:[],balances:[{currency:'CNY',amount:'1234.567'}]}}}
+    }
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const view=async()=>(await bridge.state()).moneyViews.deepseek
+  assert.equal((await view()).enabled,true)
+  assert.equal((await view()).rows.length,1)
+  await bridge.refresh()
+  assert.equal((await view()).rows.length,1)
+  at+=60000
+  await bridge.refresh()
+  assert.equal((await view()).rows.length,2)
+  const model=await settings.read()
+  assert.doesNotMatch(JSON.stringify(model),/deepseek:(daily|rate)/)
+  settings.select('deepseek:moneyPeriod:week')
+  assert.equal((await view()).period,'week')
+  settings.select('deepseek:balance')
+  assert.equal((await view()).enabled,false)
+  settings.select('deepseek:balance')
+  assert.equal((await view()).rows.length,2)
+  source.revision='two'
+  await bridge.refresh()
+  assert.equal((await view()).rows.length,1)
+  observer=true
+  await bridge.refresh()
+  assert.equal(await view(),undefined)
+  observer=false
+  at+=60000
+  await bridge.refresh()
+  assert.equal((await view()).rows.length,1)
+  offline=true
+  await bridge.refresh()
+  assert.equal(await view(),undefined)
+  assert.equal((await bridge.state()).providers.deepseek.error,'离线')
+  assert.doesNotMatch(JSON.stringify([[...storage],trays,messages]),/1234[.]567/)
+})
+
+test('actual balance plots start at first reading, show rises and gaps, and never combine currencies',()=>{
+  const money=vm.runInNewContext(read('web/money.js')+'; window.QdMoney',{window:{}})
+  const t=+new Date(2026,11,15,12), min=60000
+  const cny=amount=>({currency:'CNY',amount}),usd={currency:'USD',amount:'0.0000'}
+  const cache=new Map(),source={id:'deepseek',revision:'a',balanceOnly:true,saved:true}
+  const add=(n,...balances)=>money.record(cache,source,{dataAt:t+n*min,data:{balances}},1)
+  const rows=()=>cache.get('deepseek').rows
+  const el=(tag,css,textContent)=>({tag,css,textContent,dataset:{},children:[],append(...nodes){
+    this.children.push(...nodes);this.lastChild=nodes.at(-1)
+  },addEventListener(name,fn){this[name]=fn},getBoundingClientRect(){return {left:0,width:100}}})
+  function draw(enabled=true){
+    const body=el('div')
+    money.render(body,rows().at(-1).balances,{rows:rows(),enabled,period:'day'},'off',t+8*min,
+      {el,svgEl:el,formatDateTime:String})
+    assert.doesNotMatch(JSON.stringify(body),/[%]|消耗|预测|重置|window-percent/)
+    return body.children
+  }
+  add(0,cny('18.001'),usd)
+  const chart=draw()[0].lastChild
+  assert.equal(chart.dataset.height,'low')
+  assert.equal(chart.children[0].lastChild.textContent,'首次记录')
+  assert.equal(chart.children[1].lastChild.lastChild.css,'chart-line money-point')
+  assert.equal(draw(false)[0].lastChild.lastChild.textContent,'CNY 18.001')
+  add(1,cny('-0.20'))
+  add(2,cny('40.00'),usd)
+  const [yuan,dollar]=draw()
+  assert.equal(dollar.children[0].lastChild.textContent,'USD 0.0000')
+  assert.equal(dollar.lastChild.children[1].lastChild.children.length,2)
+  const [caption,plot]=yuan.lastChild.children
+  assert.match(plot.lastChild.lastChild.textContent.d,/L500 90 L990 10$/)
+  plot.pointermove({clientX:50})
+  assert.match(caption.lastChild.textContent,/CNY -0.20/)
+  plot.pointerleave()
+  assert.match(caption.lastChild.textContent,/CNY 40.00/)
+  add(8,cny('41'))
+  assert.equal(money.runs(rows(),'CNY','day',t+8*min).length,2)
+  assert.equal(money.runs(rows(),'CNY','day',t+24*60*min).length,0)
+  for(let n=9;n<2050;n++)add(n,cny('10'))
+  assert.equal(rows().length,2016)
+  money.record(cache,source,{stale:true,dataAt:t+2051*min,data:{balances:[usd]}},1)
+  assert.equal(cache.size,0)
+})

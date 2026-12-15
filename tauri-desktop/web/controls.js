@@ -25,7 +25,8 @@ window.quotaControls = function (host) {
     const provider=s.providers[id]
     const source=host.sources.find(x=>x.id===id)
     const error=provider?.error
-    statuses[id]=error ? {kind:'error',text:/401|认证/.test(error)?'认证失败':/密钥|Key/.test(error)?'请检查 API Key':
+    statuses[id]=s.observer&&source?.balanceOnly ? {kind:'idle',text:'余额仅在采集端显示'} :
+      error ? {kind:'error',text:/401|认证/.test(error)?'认证失败':/密钥|Key/.test(error)?'请检查 API Key':
       /429/.test(error)?'请求过于频繁':/超时/.test(error)?'请求超时':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
       provider?.data ? {kind:'ok',text:'已连接',updated:provider.dataAt?window.QuotaFormat.formatClock(provider.dataAt):null} :
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
@@ -59,7 +60,12 @@ window.quotaControls = function (host) {
             id,name,revision:source.revision??'',authorized:id==='glm'||(source.saved&&!source.needsReview)
           }),!s.observer),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
-          ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
+          ...(id==='glm'?[toggle('showMcp','显示 MCP')]:source.balanceOnly?[
+            check(id+':balance','余额线',view.balance,()=>setDisplay(source,'balance',!view.balance),!s.observer),
+            group('moneyPeriod','时间范围',radios(id+':moneyPeriod',window.QdMoney.periods,
+              host.overrides.get(id)?.moneyPeriod??'day',period=>setDisplay(source,'moneyPeriod',period))),
+            option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
+          ]:[
             ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))

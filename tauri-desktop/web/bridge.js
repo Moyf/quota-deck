@@ -52,6 +52,7 @@
   state.preferences.predictRate=mode!=='off'
   let weeklyOffset = 0 // Temporary arrow navigation always starts on this week.
   let timer, pendingMove = false, chartVersion = 0, hasSnapshot = false
+  const moneyHistory = new Map()
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let sourceGeneration=0, reloadAfterRefresh=false
@@ -61,6 +62,7 @@
       typeof values?.[k] === 'boolean' ? values[k] : source.display?.[k] === true]))
   }
   function clearExtra(id) {
+    moneyHistory.delete(id)
     extraResults.delete(id)
     extraPlots.delete(id)
     delete state.providers[id]
@@ -89,9 +91,10 @@
             smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning(), showBalance:display.balance, showRate:display.rate
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
+          window.QdMoney.record(moneyHistory,source,result.provider,state.intervalMinutes)
           extraResults.set(source.id,result.provider)
           state.providers[source.id]=result.provider
-          extraPlots.set(source.id,result.charts ?? [])
+          if (!source.balanceOnly) extraPlots.set(source.id,result.charts ?? [])
         } catch (error) {
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration) return
           clearExtra(source.id)
@@ -122,6 +125,7 @@
     state.observer = false
     state.takeoverAt = null
     liveEpoch += 1
+    moneyHistory.clear()
     extraResults.clear()
     extraPlots.clear()
     state.extraProviders = []
@@ -171,6 +175,13 @@
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
     const result=structuredClone(state)
+    result.moneyViews=Object.fromEntries(state.extraProviders.flatMap(source=>{
+      const entry=moneyHistory.get(source.id)
+      if (!entry || entry.revision!==source.revision || state.observer) return []
+      const period=extraDisplay.get(source.id)?.moneyPeriod
+      return [[source.id,{enabled:source.display.balance, rows:structuredClone(entry.rows),
+        period:Object.hasOwn(window.QdMoney.periods,period)?period:'day'}]]
+    }))
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
     for(const source of knownSources) {
@@ -287,6 +298,7 @@
         const wasFollowing = state.observer
         state.observer = r.observer === true
         if (state.observer || wasFollowing) {
+          moneyHistory.clear()
           extraResults.clear()
           extraPlots.clear()
           state.extraProviders = []
@@ -419,6 +431,9 @@
     if(!Array.isArray(sources))return
     knownSources=sources
     const ids=new Set(sources.map(s=>s.id))
+    for (const [id,entry] of moneyHistory) {
+      if (!sources.some(s=>s.id===id && s.balanceOnly && s.saved && s.revision===entry.revision)) clearExtra(id)
+    }
     for(const id of extraDisplay.keys())if(!ids.has(id))extraDisplay.delete(id)
     state.extraProviders=state.extraProviders.filter(s=>ids.has(s.id))
     state.preferences=normalizePreferences(saved.preferences && !sourceGeneration && !hasSnapshot && !state.fetchedAt ?
@@ -516,6 +531,8 @@
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
       if(!name)continue
       let value=p?.error?'离线':state.disconnected?'未连接':'…'
+      if(state.observer&&state.extraProviders.some(s=>s.id===id&&s.balanceOnly))value='仅采集端'
+      if(p?.data?.balances?.length&&!p.error)value='已更新'
       if(Number.isFinite(w?.usedPercent)){
         value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
         const until=w.resetAt-Date.now()
