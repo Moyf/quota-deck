@@ -394,6 +394,7 @@ mod tests {
     use super::*;
     #[test]
     fn draft_creates_and_appends_without_overwriting_invalid_config() {
+        let _isolation = crate::isolate_test_file_locks();
         let draft = SupplierDraft {
             name: "Example".into(),
             url: "https://quota.example.org/usage".into(),

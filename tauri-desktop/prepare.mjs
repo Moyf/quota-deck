@@ -228,6 +228,9 @@ adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (pe
     }
   }
   const width = percent + '%'`)
+// Keep the painted bars behind the curves, but give each day one uninterrupted
+// pointer target above them. Moves still bubble to the plot's time readout.
+adapt("  if (dailyMode !== 'off') {", "  const dailyHits = []\n  if (dailyMode !== 'off') {")
 adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.setAttribute('aria-hidden','true')
       svg.append(bar)
       const hit = svgEl('rect','chart-daily-hit',{
@@ -235,7 +238,8 @@ adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.set
         role:'img','aria-label':label
       })
       hit.dataset.tooltip = label
-      svg.append(hit)`)
+      dailyHits.push(hit)`)
+adapt('svg.append(guideHit)', 'svg.append(guideHit)\n  svg.append(...dailyHits)')
 adapt('let tooltipTarget = null', 'let tooltipTarget = null\nlet tooltipPoint = null')
 adapt("  tooltipTarget = null\n  tooltip.hidden = true", "  tooltipTarget = null\n  tooltipPoint = null\n  tooltip.hidden = true")
 adapt('function showTooltip(target) {','function showTooltip(target, point = null) {')
@@ -255,6 +259,7 @@ adapt("for (const type of ['pointerout', 'focusout']) {",
   "})\nfor (const type of ['pointerout', 'focusout']) {")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
@@ -264,7 +269,11 @@ settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaM
     const fields = selected === 'daily' ? ['historyDays'] : ['historyDays','sigmaMinutes','halfLifeDays']
     if (selected === 'adaptive') fields.push('deadlineMinutes')
     parameters('消耗预测线',fields)`)
-settings=replace(settings,'  const extras = items.extra',`  const add = group('自定义供应商')
-  add.append(action(items.addSource))
-  const extras = items.extra`)
+settings=replace(settings,'  if (config) heading.append(action(config))',`  const toolbar = element('div', 'provider-toolbar')
+  const buttons = element('div', 'actions')
+  if (config) buttons.append(action(config))
+  buttons.append(action(items.addSource, '＋ 新增供应商'))
+  toolbar.append(element('h2', '', '自定义供应商'), buttons)
+  content.append(toolbar)`)
+settings=replace(settings,"refresh.querySelector('.row').append(refreshButton)", "refresh.previousElementSibling.append(refreshButton)")
 await put('settings.js',settings)
