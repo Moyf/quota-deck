@@ -63,7 +63,7 @@ window.quotaControls = function (host) {
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:source.balanceOnly?[
             check(id+':balance','余额线',view.balance,()=>setDisplay(source,'balance',!view.balance),!s.observer),
             group('moneyPeriod','时间范围',radios(id+':moneyPeriod',window.QdMoney.periods,
-              host.overrides.get(id)?.moneyPeriod??'day',period=>setDisplay(source,'moneyPeriod',period))),
+              window.QdMoney.periodFor(host.overrides.get(id)?.moneyPeriod),period=>setDisplay(source,'moneyPeriod',period))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
           ]:[
             ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>

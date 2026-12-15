@@ -4,6 +4,7 @@
 // serialize these samples or transfer them to the settings/tray model.
 window.QdMoney = (() => {
   const periods = { day:'今天', week:'本周', month:'本月' }
+  const periodFor = value => Object.hasOwn(periods,value) ? value : 'week'
   const amount = ({currency, amount}) => currency + ' ' + amount
 
   function record(cache, source, provider, minutes) {
@@ -91,5 +92,5 @@ window.QdMoney = (() => {
       card.append(chart)
     }
   }
-  return { record, runs, render, periods, amount }
+  return { record, runs, render, periods, periodFor, amount }
 })()

@@ -1173,6 +1173,7 @@ test('authorized balance-only source: isolated RAM samples, settings, changes of
   await events.get('DOMContentLoaded')()
   const view=async()=>(await bridge.state()).moneyViews.deepseek
   assert.equal((await view()).enabled,true)
+  assert.equal((await view()).period,'week')
   assert.equal((await view()).rows.length,1)
   await bridge.refresh()
   assert.equal((await view()).rows.length,1)
@@ -1181,6 +1182,8 @@ test('authorized balance-only source: isolated RAM samples, settings, changes of
   assert.equal((await view()).rows.length,2)
   const model=await settings.read()
   assert.doesNotMatch(JSON.stringify(model),/deepseek:(daily|rate)/)
+  settings.select('deepseek:moneyPeriod:day')
+  assert.equal((await view()).period,'day')
   settings.select('deepseek:moneyPeriod:week')
   assert.equal((await view()).period,'week')
   settings.select('deepseek:balance')

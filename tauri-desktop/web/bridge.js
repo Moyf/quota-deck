@@ -180,7 +180,7 @@
       if (!entry || entry.revision!==source.revision || state.observer) return []
       const period=extraDisplay.get(source.id)?.moneyPeriod
       return [[source.id,{enabled:source.display.balance, rows:structuredClone(entry.rows),
-        period:Object.hasOwn(window.QdMoney.periods,period)?period:'day'}]]
+        period:window.QdMoney.periodFor(period)}]]
     }))
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
