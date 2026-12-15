@@ -1,0 +1,29 @@
+#settings, nav [data-page="about"] { position:relative }
+.update-dot::after {
+  content:""; position:absolute; top:1px; right:1px; pointer-events:none;
+  width:7px; height:7px; border-radius:50%; background:var(--green);
+  box-shadow:0 0 0 1px rgb(var(--panel-rgb));
+}
+nav .update-dot::after { top:8px; right:calc(50% - 25px) }
+.settings .about-brand { padding:8px 0 16px }
+.update-current, .update-actions {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+}
+.update-current { margin-top:4px; justify-content:center }
+#updates { margin-bottom:12px; overflow-wrap:anywhere }
+#update-auto { padding-block:10px }
+#update-auto small, #update-notes, #update-size, #update-error {
+  display:block; margin-top:4px; color:var(--muted); font-size:13px; line-height:1.5;
+}
+#updates [hidden] { display:none }
+#update-detail { padding:12px 13px; border-bottom:1px solid var(--card-border) }
+#update-status { font-weight:600 }
+#update-notes { white-space:pre-line; max-height:6em; overflow:auto; scrollbar-width:thin; user-select:text }
+#update-error { color:var(--red) }
+#update-progress { accent-color:var(--green); width:100%; height:8px; margin-top:10px }
+#update-size { font-variant-numeric:tabular-nums }
+.update-actions { justify-content:flex-end; gap:6px; margin-top:12px }
+#update-release { margin-right:auto; padding-inline:0; border:0; color:var(--muted); background:none }
+#update-release:hover { color:var(--foreground); text-decoration:underline }
+#update-install { background:var(--green); color:rgb(var(--panel-rgb)); border-color:transparent; font-weight:650 }
+#update-install:enabled:hover { background:color-mix(in srgb,var(--green) 88%,var(--foreground)) }
