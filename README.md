@@ -93,7 +93,7 @@ if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 
 1. 选择「设置 → 供应商 → 打开配置文件」，把 [DeepSeek 预设](examples/deepseek-balance.json) 整个对象加入 `extra-providers.json` 的 `providers` 数组，确保 ID 不重复。保存后刷新。**不要把 Key 写入 JSON。**
 2. 在采集端打开「DeepSeek → 配置 API 与管理 → 核对地址」，确认是 [官方余额接口](https://api-docs.deepseek.com/api/get-user-balance/) `https://api.deepseek.com/user/balance`，再输入 API Key，选择「保存并授权」并测试连接。旧版脚本不支持验证此预设。
-3. 如未显示卡片，在右键菜单「显示供应商」中勾选 DeepSeek。预设默认开启余额图；请确保全局余额趋势图高度未设为「关闭」。
+3. 如未显示卡片，在右键菜单「显示供应商」中勾选 DeepSeek。卡片默认同时显示当前余额和趋势图，即使百分比额度图处于关闭状态。
 
 图表从首次采样开始，按人民币和美元分别记录实际余额，充值后曲线会升高。它不推算消费额，也不要求设置预算。仅采集端本次运行期间显示，不写入历史文件或同步到其他实例。
 
