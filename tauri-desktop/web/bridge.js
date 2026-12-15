@@ -485,8 +485,8 @@
   async function weeklyReport(){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{intervalMinutes:state.intervalMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
-    } catch { state.historyNotice='无法打开上周用量';emit() }
+      await invoke('open_weekly_report',{week:weeklyOffset||1,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+    } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,

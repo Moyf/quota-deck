@@ -146,6 +146,13 @@ adapt("  const label = balance ? '余额' : '消耗'", "  const label = (balance
 adapt('  const dailyMode = balance || !codex', '  const dailyMode = series.coupon || balance || !codex')
 adapt('  const max = balance ? 100 : runs.reduce', '  const peak = balance ? 100 : runs.reduce')
 adapt('  const scale = ', '  const max = balance ? 100 : window.quotaCharts.axis(series,peak)\n  const scale = ')
+// Keep the upstream measured paths. Draw gap boundaries separately so an
+// isolated point between two gaps doesn't get two strokes down to zero.
+renderer=section(renderer,'  if (!balance && runs.length > 1) {','  const path = []',`  if (!balance && runs.length > 1) {
+    const d = window.quotaCharts.rateGapEdges(runs, px, py)
+    if (d) svg.append(svgEl('path', 'chart-gap-edge', { d, 'vector-effect': 'non-scaling-stroke' }))
+  }
+`)
 adapt("    svg.append(guide)\n    let displayedPoints", `    if (series.coupon && series.budget && initialGuide.length) {
       const mean = py(series.budget.meanPerHour)
       svg.append(svgEl('path','chart-credit-mean',{

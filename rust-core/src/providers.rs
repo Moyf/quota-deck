@@ -28,10 +28,29 @@ struct Auth {
     member: Option<String>,
 }
 #[derive(PartialEq, Eq)]
-struct Scope {
+pub struct Scope {
     profile: PathBuf,
     workspace: String,
     member: String,
+}
+
+// Opaque to the desktop: compare owners locally, never serialize IDs or retain a token.
+impl Scope {
+    fn from_auth(profile: &Path, login: &Auth) -> Option<Self> {
+        Some(Self {
+            profile: profile.to_owned(),
+            workspace: login.workspace.clone(),
+            member: login.member.clone()?,
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        auth().ok().is_some_and(|login| self.matches(&login))
+    }
+
+    fn matches(&self, login: &Auth) -> bool {
+        login.workspace == self.workspace && login.member.as_ref() == Some(&self.member)
+    }
 }
 
 struct CachedCodex {
@@ -411,15 +430,19 @@ pub fn follow_session() -> Option<String> {
 
 /// Secondary clients never contact a provider or initialize a history key.
 pub fn observe(profile: &Path) -> Value {
+    observe_scoped(profile).0
+}
+
+pub fn observe_scoped(profile: &Path) -> (Value, Option<Scope>) {
     let note = "只读跟随 · 由其他窗口采集";
     #[cfg(any(windows, target_os = "macos"))]
-    let rows = auth().ok().and_then(|login| {
+    let (rows, scope) = auth().ok().and_then(|login| {
         let member = login.member.as_deref()?;
         let rows = crate::history::read_only(profile, &login.workspace, member, clock()).ok()?;
-        still_active(&login).then_some(rows)
+        still_active(&login).then(|| (rows, Scope::from_auth(profile, &login)))
     }).unwrap_or_default();
     #[cfg(not(any(windows, target_os = "macos")))]
-    let rows = { let _ = profile; Vec::<Value>::new() };
+    let (rows, scope) = { let _ = profile; (Vec::<Value>::new(), None) };
     let mut codex = sample(Err("暂无可读取的 Codex 历史"));
     if let Some(last) = rows.iter().max_by_key(|row| row["timestampMs"].as_u64()) {
         let mut data = last["data"].clone();
@@ -431,8 +454,8 @@ pub fn observe(profile: &Path) -> Value {
         }
         codex = json!({"data":data,"dataAt":last["timestampMs"],"stale":true,"error":null});
     }
-    json!({"providers":{"codex":codex,"glm":sample(Err("等待采集端提供 GLM 数据"))},
-        "history":rows,"historyNotice":note,"observer":true})
+    (json!({"providers":{"codex":codex,"glm":sample(Err("等待采集端提供 GLM 数据"))},
+        "history":rows,"historyNotice":note,"observer":true}), scope)
 }
 
 /// Fixed built-in endpoints only, with original history/identity guards shared by both UIs.
@@ -441,6 +464,14 @@ pub async fn refresh(
     profile: Result<&Path, &'static str>,
     interval_minutes: u64,
 ) -> Value {
+    refresh_scoped(client, profile, interval_minutes).await.0
+}
+
+pub async fn refresh_scoped(
+    client: Option<&Client>,
+    profile: Result<&Path, &'static str>,
+    interval_minutes: u64,
+) -> (Value, Option<Scope>) {
     let interval = interval_minutes.clamp(1, 60) * 60_000;
     let login = auth();
     let ((codex, rows, note), (glm, glm_key)) =
@@ -466,7 +497,9 @@ pub async fn refresh(
     // The GLM request can outlast Codex. Never return or cache an answer
     // for credentials that changed while this refresh was running.
     let (codex, rows, note) = recover_codex(login.as_ref().ok(), profile.ok(), codex, rows, note);
-    json!({"providers":{"codex":codex,"glm":glm},"history":rows,"historyNotice":note})
+    let scope = profile.ok().zip(login.as_ref().ok())
+        .and_then(|(profile, login)| Scope::from_auth(profile, login));
+    (json!({"providers":{"codex":codex,"glm":glm},"history":rows,"historyNotice":note}), scope)
 }
 
 fn recover_codex(
@@ -486,9 +519,7 @@ fn recover_codex(
         *cache = None;
         return (sample(Err("Codex 登录已变更，请重新刷新")), Vec::new(), None);
     }
-    let scope = profile.zip(login.member.as_ref()).map(|(profile, member)| Scope {
-        profile: profile.into(), workspace: login.workspace.clone(), member: member.clone(),
-    });
+    let scope = profile.and_then(|profile| Scope::from_auth(profile, login));
     let error = match result {
         Ok(provider) => {
             *cache = scope.map(|scope| CachedCodex { scope, provider: provider.clone() });
@@ -520,6 +551,23 @@ fn recover_codex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_scope_rejects_ambiguous_logins_but_survives_token_rotation() {
+        let mut login = Auth { token: "synthetic".into(), workspace: "a".into(), member: Some("1".into()) };
+        let owner = Scope::from_auth(Path::new("p"), &login).unwrap();
+        login.token = "rotated".into();
+        assert!(owner.matches(&login));
+        assert!(Some(&owner) != Scope::from_auth(Path::new("other"), &login).as_ref());
+        login.workspace = "b".into();
+        assert!(!owner.matches(&login));
+        login.workspace = "a".into();
+        login.member = Some("2".into());
+        assert!(!owner.matches(&login));
+        login.member = None;
+        assert!(!owner.matches(&login));
+        assert!(Scope::from_auth(Path::new("p"), &login).is_none());
+    }
 
     fn scope(profile: &str, workspace: &str, member: &str) -> Scope {
         Scope { profile: profile.into(), workspace: workspace.into(), member: member.into() }

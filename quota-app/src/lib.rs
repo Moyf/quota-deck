@@ -8,6 +8,7 @@ pub mod collector;
 mod follow;
 pub mod supplier;
 mod natural;
+mod report;
 
 use chrono::{DateTime, Datelike, Local};
 use quota_deck_forecast::{

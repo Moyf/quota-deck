@@ -30,7 +30,7 @@ mod window_layout;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::{charts, legacy_layout};
-    use quota_app::{Dataset, Options, supplier::Suppliers};
+    use quota_app::{Options, supplier::Suppliers};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
         credentials,
@@ -38,7 +38,7 @@ mod desktop {
         providers::{self, env_glm, read_bounded},
     };
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::{
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
@@ -48,7 +48,7 @@ mod desktop {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
         following: AtomicBool,
-        pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
+        pub(crate) snapshot: crate::weekly_report::ReportSnapshot,
         suppliers: Mutex<Suppliers>,
     }
     pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
@@ -394,7 +394,10 @@ mod desktop {
             return Err("已有额度查询在运行");
         }
         let _guard = Busy(&state.busy);
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+        let changed = state.snapshot.begin_refresh()?;
+        if changed {
+            crate::weekly_report::expire_window(&app);
+        }
         let profile = profile_dir(&app)?;
         use quota_app::collector::Turn;
         let (lease, wait_until) =
@@ -434,7 +437,10 @@ mod desktop {
             data
         };
         data.display["weeklyDepth"] = json!(data.dataset.weekly_depth());
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
+        let changed = state.snapshot.install(data.dataset, data.report_owner)?;
+        if changed {
+            crate::weekly_report::expire_window(&app);
+        }
         Ok(data.display)
     }
 
@@ -477,7 +483,7 @@ mod desktop {
         weekly_offset: u8,
         interval_minutes: u64,
     ) -> Result<Vec<Value>, &'static str> {
-        let snapshot = state.snapshot.lock().map_err(|_| "图表不可用")?.clone();
+        let snapshot = state.snapshot.dataset.lock().map_err(|_| "图表不可用")?.clone();
         let Some(data) = snapshot else {
             return Ok(vec![]);
         };
@@ -502,17 +508,18 @@ mod desktop {
         state: tauri::State<'_, AppState>,
         id: Option<String>,
     ) -> Result<(), &'static str> {
-        let mut suppliers = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         if let Some(id) = id {
-            suppliers.remove(&id);
+            state.suppliers.lock().map_err(|_| "供应商图表不可用")?.remove(&id);
         } else {
+            // Revoke outstanding export dialogs before window teardown. Never
+            // hold either data mutex across window operations or disconnect.
+            state.snapshot.clear()?;
             if let Some(report) = app.get_webview_window("report") {
                 let _ = report.destroy();
             }
             state.collector.disconnect();
             state.following.store(false, Ordering::Release);
-            *suppliers = Suppliers::default();
-            *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+            *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
         Ok(())
     }
@@ -581,7 +588,7 @@ mod desktop {
                 busy: AtomicBool::new(false),
                 collector: Default::default(),
                 following: AtomicBool::new(false),
-                snapshot: Mutex::default(),
+                snapshot: Default::default(),
                 suppliers: Mutex::default(),
             })
             .invoke_handler(tauri::generate_handler![
@@ -605,6 +612,7 @@ mod desktop {
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,
                 crate::weekly_report::save_weekly_png,
+                crate::weekly_report::save_weekly_csv,
                 crate::settings::widget_action,
                 crate::settings::sync_tray,
                 codex_charts,
