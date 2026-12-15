@@ -45,6 +45,44 @@ pub(super) fn pressure(period: i64, remaining_ms: i64, opts: WeightedOptions) ->
     1. - x * x * (3. - 2. * x)
 }
 
+/// Keep the learned peaks and quiet hours. If the budget runs out well
+/// before the deadline, stop inside the crossing segment. Otherwise leave
+/// the original points untouched for the deadline allocation below.
+fn fit_until_empty(points: &mut Vec<Point>, left: f64, scale: f64, deadline: i64) -> bool {
+    if scale <= 0. || !scale.is_finite() {
+        return false;
+    }
+    let mut needed = left;
+    for i in 1..points.len() {
+        let (a, start) = points[i - 1];
+        let (b, end) = points[i];
+        let hours = (b - a) / HOUR as f64;
+        let amount = (start + end) * 0.5 * hours * scale;
+        if amount < needed {
+            needed -= amount;
+            continue;
+        }
+        // Integral of a linearly varying rate. This form also works for
+        // a horizontal segment and avoids cancellation for nearly flat ones.
+        let per_hour = needed / (scale * hours);
+        let rate = (start * start + 2. * (end - start) * per_hour)
+            .max(0.)
+            .sqrt();
+        let fraction = (2. * per_hour / (start + rate)).clamp(0., 1.);
+        let at = a + fraction * (b - a);
+        if at.round() >= (deadline - 8 * HOUR) as f64 {
+            return false;
+        }
+        points.truncate(i + 1);
+        points[i] = (at, rate);
+        for (_, v) in points {
+            *v *= scale;
+        }
+        return true;
+    }
+    false
+}
+
 pub(super) fn guide<T: TimeZone>(
     tz: &T,
     rows: &[Sample<'_>],
@@ -135,7 +173,17 @@ pub(super) fn guide<T: TimeZone>(
             (t, learned.as_ref().map_or(1., |f| f(t)))
         })
         .collect();
-    let mean = area(&base) * HOUR as f64 / span as f64;
+    let expected = area(&base);
+    let mean = expected * HOUR as f64 / span as f64;
+    // Smooth profiles are conditional on observed time. Sparse active
+    // samples can overstate normal throughput, so cap the mean, not peaks.
+    if win.period == WEEK && learned.is_some() && span > 8 * HOUR && expected > left {
+        if let Some(pace) = super::balance::weekly_pace(rows, win, now, opts.gap_factor) {
+            if fit_until_empty(&mut base, left, (pace / mean).min(1.), end) {
+                return base;
+            }
+        }
+    }
     for (t, v) in &mut base {
         // Symmetric shoulders: start working now, with no preferential weight
         // for the last minute. Soften isolated historical spikes as time runs out.
@@ -164,6 +212,82 @@ mod tests {
     use crate::{Mode, calculate_in};
     use chrono::Utc;
     use serde_json::json;
+
+    #[test]
+    fn depletion_integrates_quiet_hours_and_interpolates_the_final_segment() {
+        let t = |h: f64| h * HOUR as f64;
+        let mut curve = vec![(0., 0.), (t(2.), 0.), (t(4.), 8.), (t(6.), 8.)];
+        let original = curve.clone();
+        // At half intensity the first two hours are quiet. One point of
+        // quota is spent exactly halfway up the following two-hour ramp.
+        assert!(!fit_until_empty(&mut curve, 1., 0.5, 11 * HOUR));
+        assert_eq!(curve, original);
+        assert!(fit_until_empty(&mut curve, 1., 0.5, WEEK));
+        assert_eq!(curve, vec![(0., 0.), (t(2.), 0.), (t(3.), 2.)]);
+        assert!((area(&curve) - 1.).abs() < 1e-8);
+        let mut falling = vec![(0., 8.), (t(2.), 0.)];
+        assert!(fit_until_empty(&mut falling, 6., 1., WEEK));
+        assert_eq!(falling.last(), Some(&(t(1.), 4.)));
+    }
+
+    #[test]
+    fn weekly_guide_spends_only_the_balance_and_keeps_the_real_deadline() {
+        let now = 2 * WEEK;
+        let plot =
+            |hours_left: i64, hours_observed: i64, hourly: i64, coupon: Option<i64>, mode| {
+                let reset = now + hours_left * HOUR;
+                let data = |used: i64| {
+                    json!({"windows":[{"id":"secondary_window",
+                "periodMs":WEEK,"resetAt":reset,"usedPercent":used}],
+                "credits":1,"creditExpiries":[coupon.map(|h|now+h*HOUR)]})
+                };
+                let history: Vec<_> = (0..=hours_observed)
+                    .map(|i| {
+                        json!({
+                            "provider":"codex","timestampMs":now-i*HOUR,"sampleIntervalMs":HOUR,
+                            "data":data(60-i*hourly)
+                        })
+                    })
+                    .rev()
+                    .collect();
+                let snapshot =
+                    json!({"providers":{"codex":{"dataAt":now,"data":data(60)}},"history":history});
+                let opts = WeightedOptions {
+                    deadline_minutes: 360,
+                    ..Default::default()
+                };
+                let p = crate::calculate_with_options_in(&snapshot, mode, now as u64, &Utc, opts)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                assert!((p.total - 40.).abs() < 1e-7);
+                assert_eq!(p.reset_at, reset as u64);
+                p
+            };
+        let early = plot(80, 24, 1, None, Mode::Adaptive);
+        let budget = early.budget.unwrap();
+        assert_eq!(budget.depletion_at, Some((now + 40 * HOUR) as u64));
+        assert_eq!(budget.duration_ms, (40 * HOUR) as u64);
+        assert_eq!(budget.mean_per_hour, 1.);
+        assert_eq!(budget.pressure, 0.);
+        assert!(early.guide.last().unwrap()[0] < 1.);
+        // The longest pressure setting must not move a forecast to the deadline.
+        let fast = plot(36, 12, 2, None, Mode::Adaptive).budget.unwrap();
+        assert_eq!(fast.depletion_at, Some((now + 20 * HOUR) as u64));
+        assert_eq!(fast.pressure, 0.);
+        for (hours, history) in [(48, 24), (30, 24), (80, 2)] {
+            let p = plot(hours, history, 1, None, Mode::Adaptive);
+            assert_eq!(p.budget.unwrap().depletion_at, None);
+            assert_eq!(p.guide.last().unwrap()[0], 1.);
+        }
+        for mode in [Mode::Daily, Mode::Advanced] {
+            assert_eq!(plot(80, 24, 1, None, mode).guide.last().unwrap()[0], 1.);
+        }
+        let coupon = plot(80, 24, 1, Some(12), Mode::Adaptive);
+        assert_eq!(coupon.credit_target, Some((now + 12 * HOUR) as u64));
+        assert_eq!(coupon.budget.unwrap().depletion_at, None);
+        assert_eq!(coupon.budget.unwrap().duration_ms, (12 * HOUR) as u64);
+    }
 
     #[test]
     fn measured_nights_follow_advanced_even_on_day_one_but_gaps_are_not_rest() {

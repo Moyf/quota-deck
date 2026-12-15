@@ -61,6 +61,9 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
+    /// Present only when the fitted usage curve exhausts the budget early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depletion_at: Option<u64>,
     pub duration_ms: u64,
     pub remaining: f64,
     pub mean_per_hour: f64,
@@ -595,16 +598,24 @@ pub fn calculate_observed<T: TimeZone>(
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
                         let end = credit_target.map_or(win.reset, |t| t as i64);
-                        let duration = end - now;
+                        let points =
+                            adaptive::guide(tz, &scoped, win, now, end, remaining, options);
                         if remaining > 0. {
+                            let until = points.last()?.0.round() as i64;
+                            let duration = (until - now).max(1);
                             budget = Some(Budget {
+                                depletion_at: (until < end).then_some(until as u64),
                                 duration_ms: duration as u64,
                                 remaining,
                                 mean_per_hour: remaining * HOUR as f64 / duration as f64,
-                                pressure: adaptive::pressure(win.period, duration, options),
+                                pressure: if until < end {
+                                    0.
+                                } else {
+                                    adaptive::pressure(win.period, end - now, options)
+                                },
                             });
                         }
-                        adaptive::guide(tz, &scoped, win, now, end, remaining, options)
+                        points
                     }
                 };
             }
