@@ -460,7 +460,7 @@ mod tests {
             reset_at: Some(now + WEEK - 3_600_000),
             remaining: 50.,
         };
-        let span = |r| report_span(&meter, now, r).unwrap();
+        let span = |r: &str| report_span(&meter, now, r).unwrap();
         assert_eq!(span("week1").start, span("week2").end);
         assert_eq!(span("week4").start, now - 3_600_000 - 4 * WEEK);
         assert_eq!(span("cycles").duration(), 8 * WEEK);
