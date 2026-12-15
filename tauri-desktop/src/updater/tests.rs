@@ -160,3 +160,19 @@ fn stale_acknowledgement_and_save_failure_cannot_start_installer() {
     )
     .is_ok());
 }
+
+#[test]
+fn offline_restart_keeps_cached_release_and_manual_check_bypasses_throttle() {
+    let old = json!({"version":"0.10.0"});
+    let prefs = Preferences::read(json!({"manifest":old,"checked":1}));
+    let pending = prefs.attempt(DAY + 1, false).unwrap();
+    // No success response: restart from the state written before the fetch.
+    let restored = Preferences::read(pending.serialize());
+    assert_eq!(restored.manifest, old);
+    assert!(restored.attempt(2 * DAY, false).is_none());
+    assert!(restored.attempt(2 * DAY + 1, false).is_some());
+    assert!(restored.attempt(DAY + 2, true).is_some());
+    let disabled = Preferences::read(json!({"autoCheck":false}));
+    assert!(disabled.attempt(DAY, true).is_some());
+    assert!(disabled.attempt(DAY, false).is_none());
+}

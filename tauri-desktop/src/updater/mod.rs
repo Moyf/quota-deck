@@ -188,6 +188,12 @@ impl Preferences {
     fn serialize(&self) -> Value {
         json!({"autoCheck":self.auto,"skippedVersion":self.skipped,"checked":self.checked,"manifest":self.manifest})
     }
+    fn attempt(&self, now: i64, manual: bool) -> Option<Self> {
+        (manual || self.due(now)).then(|| Self {
+            checked: Some(now),
+            ..self.clone()
+        })
+    }
     fn due(&self, now: i64) -> bool {
         self.auto
             && self

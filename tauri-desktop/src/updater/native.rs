@@ -158,14 +158,11 @@ pub(crate) fn setup(app: &AppHandle, smoke: bool) {
         .and_then(|p| quota_deck_rust::providers::read_bounded(p, MANIFEST_LIMIT + 4096).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null);
-    let mut prefs = Preferences::read(raw);
+    let prefs = Preferences::read(raw);
     let cached = if prefs.manifest.is_null() {
         None
     } else {
-        candidate(app, prefs.manifest.clone()).unwrap_or_else(|_| {
-            prefs.checked = None;
-            None
-        })
+        candidate(app, prefs.manifest.clone()).ok().flatten()
     };
     app.manage(Mutex::new(State {
         path,
@@ -250,8 +247,23 @@ async fn fetch(
 
 async fn check(app: &AppHandle, manual: bool) -> Value {
     if let Some(snapshot) = with(app, |s| {
-        if s.phase.busy() || (!manual && !s.prefs.due(chrono::Utc::now().timestamp())) {
+        if s.phase.busy() {
             return Some(s.snapshot());
+        }
+        let Some(attempt) = s.prefs.attempt(chrono::Utc::now().timestamp(), manual) else {
+            return Some(s.snapshot());
+        };
+        if public_key(KEY).is_none() {
+            s.phase = Phase::Error(UNAVAILABLE);
+            return Some(s.publish(app));
+        }
+        // Admit once, even if the process exits mid-request or GitHub is offline.
+        if let Err(err) = s.persist(attempt) {
+            if !manual && s.candidate.is_some() {
+                return Some(s.snapshot());
+            }
+            s.phase = Phase::Error(err);
+            return Some(s.publish(app));
         }
         s.phase = Phase::Checking;
         s.downloaded = 0;
@@ -262,7 +274,6 @@ async fn check(app: &AppHandle, manual: bool) -> Value {
         return snapshot;
     }
     let result = async {
-        public_key(KEY).ok_or(UNAVAILABLE)?;
         let data = fetch(MANIFEST, MANIFEST_LIMIT, 15, |_, _| {}).await?;
         let raw = serde_json::from_slice(&data).map_err(|_| INVALID)?;
         candidate(app, raw)
@@ -272,7 +283,6 @@ async fn check(app: &AppHandle, manual: bool) -> Value {
         match result {
             Ok(found) => {
                 let mut prefs = s.prefs.clone();
-                prefs.checked = Some(chrono::Utc::now().timestamp());
                 prefs.manifest = found
                     .as_ref()
                     .map(|u| u.update.raw_json.clone())
@@ -287,6 +297,7 @@ async fn check(app: &AppHandle, manual: bool) -> Value {
                     s.phase = Phase::Error(err)
                 }
             }
+            Err(_) if !manual && s.candidate.is_some() => s.phase = Phase::Available,
             Err(err) => s.phase = Phase::Error(err),
         }
         s.publish(app)
