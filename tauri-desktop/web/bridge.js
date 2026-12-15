@@ -463,7 +463,7 @@
     const summary=[state.demo?'演示 · Quota Deck':'Quota Deck']
     for(const id of state.preferences.visible){
       const p=state.providers[id]
-      const w=p?.data?.tokenWindow||p?.data?.windows?.[0]
+      const w=p?.data?.tokenWindow||p?.data?.weeklyWindow||p?.data?.windows?.[0]
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
       if(!name)continue
       let value=p?.error?'离线':state.disconnected?'未连接':'…'
