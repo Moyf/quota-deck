@@ -344,6 +344,7 @@ mod tests {
 
     #[test]
     fn bad_environment_does_not_block_manual_or_direct() {
+        let _isolation = crate::isolate_test_file_locks();
         if std::env::var_os("QD_INVALID_PROXY_TEST").is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -377,6 +378,7 @@ mod tests {
     // Run in a child so no test can accidentally inherit another test's proxy.
     #[test]
     fn transport() {
+        let _isolation = crate::isolate_test_file_locks();
         use std::process::Command;
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
