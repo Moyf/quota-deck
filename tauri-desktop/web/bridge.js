@@ -83,10 +83,9 @@
     for (let i=0;i<enabled.length;i+=4) {
       await Promise.all(enabled.slice(i,i+4).map(async source=>{
         try {
-          const display = displayFor(source)
           const result = await invoke('refresh_extra_source', {
             id:source.id, revision:source.revision, intervalMinutes:state.intervalMinutes,
-            smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning(), showBalance:display.balance, showRate:display.rate
+            smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning()
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
           extraResults.set(source.id,result.provider)
@@ -285,7 +284,7 @@
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
         state.charts = []
       } else {
-        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,extraDisplay:Object.fromEntries(extraDisplay),automatic:automatic===true})
+        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,automatic:automatic===true})
         if (r.observer && Number.isSafeInteger(r.takeoverAt)) state.takeoverAt=r.takeoverAt
         const wasFollowing = state.observer
         state.observer = r.observer === true
@@ -295,9 +294,9 @@
           state.extraProviders = []
           if (state.observer) {
             for (const {provider,...source} of r.followed ?? []) {
-              state.extraProviders.push(source)
+              state.extraProviders.push({...source,display:displayFor(source)})
               extraResults.set(source.id,provider)
-              if (source.display?.balance || source.display?.rate) extraPlots.set(source.id,[])
+              extraPlots.set(source.id,[])
             }
             state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(s=>s.id))
           }
@@ -441,10 +440,8 @@
     const next=displayFor(source)
     const card=state.extraProviders.find(x=>x.id===id)
     if(card)card.display=next
-    if(!next.balance&&!next.rate){
-      extraPlots.delete(id)
-      void invoke('clear_charts',{id}).catch(()=>{})
-    }
+    // chart() masks hidden plots. Keep the last drawing for instant re-enable;
+    // revocation, revision changes and disconnect still invalidate it.
     persisted();chart();emit()
   }
   function adjust(key,value){

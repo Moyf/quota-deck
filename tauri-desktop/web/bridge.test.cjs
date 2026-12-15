@@ -292,6 +292,74 @@ test('card shortcuts open only known providers and failed rechecks revoke the pe
   assert.ok(label(dialog,'供应商 DNS 查询失败'))
 })
 
+test('supplier line toggles restore cached plots, even across a refresh while hidden',async()=>{
+  const source={id:'example',name:'Example',revision:'r',saved:true,display:{balance:true,rate:true}}
+  let finish, count=0
+  const series=n=>[{id:'primary',balance:[[[n,70]]],rates:[[n,3]]}]
+  const result=n=>({source,provider:{data:{windows:[{id:'primary'}]},dataAt:n},charts:series(n)})
+  const {bridge,events,settings,calls}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return [source]
+    if(name==='codex_charts')return []
+    if(name==='refresh_extra_source')return ++count===1?result(1):new Promise(resolve=>{finish=resolve})
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const current=async()=> (await bridge.state()).extraCharts.example
+  const initial=await current()
+  assert.equal(initial[0].owner,'example')
+  for(const key of ['balance','rate']){
+    settings.select('example:balance')
+    settings.select('example:rate')
+    assert.equal((await current()).length,0)
+    settings.select('example:'+key)
+    assert.deepEqual(await current(),initial)
+    settings.select('example:reset')
+    assert.deepEqual(await current(),initial)
+  }
+  settings.select('example:balance')
+  settings.select('example:rate')
+  const refreshing=bridge.refresh()
+  await tick()
+  settings.select('example:rate')
+  assert.deepEqual(await current(),initial)
+  settings.select('example:rate')
+  finish(result(2))
+  await refreshing
+  assert.equal((await current()).length,0)
+  settings.select('example:reset')
+  assert.equal((await current())[0].balance[0][0][0],2)
+  assert.equal(count,2)
+  assert.equal(calls.filter(([k])=>k==='refresh').length,2)
+  assert.ok(!calls.some(([k])=>k==='clear_charts'))
+})
+
+test('a follower uses the latest line settings even when the poll started with both off',async()=>{
+  const source={id:'example',name:'Example',revision:'r',saved:true,display:{balance:false,rate:false}}
+  let finish
+  const {bridge,events,settings,calls}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh')return new Promise(resolve=>{finish=resolve})
+    if(name==='codex_charts')return []
+    if(name==='supplier_charts')return {example:[{id:'primary'}]}
+    assert.fail(name)
+  })
+  const starting=events.get('DOMContentLoaded')()
+  await tick()
+  settings.select('example:balance')
+  finish({observer:true,providers:{},followed:[{...source,provider:{data:{windows:[]}}}]})
+  await starting
+  assert.equal((await bridge.state()).extraCharts.example[0].id,'primary')
+  settings.select('example:reset')
+  assert.equal((await bridge.state()).extraCharts.example.length,0)
+  settings.select('example:rate')
+  assert.equal((await bridge.state()).extraCharts.example[0].id,'primary')
+  assert.equal(calls.filter(([k])=>k==='supplier_charts').length,1)
+  assert.ok(!calls.some(([k])=>k==='refresh_extra_source'||k==='clear_charts'))
+})
+
 test('custom source has explicit consent, timed refresh and per-provider in-memory history',async()=>{
   let saved=false, at=Date.now()-HOUR
   const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
@@ -308,8 +376,6 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
     if(name==='refresh_extra_source') {
       at+=5*60000
       assert.equal(saved,true);assert.equal(args.revision,'rev');assert.ok(!Object.hasOwn(args,'key'))
-      assert.equal(args.showBalance, true)
-      assert.equal(args.showRate, true)
       const points = calls.filter(([n])=>n==='refresh_extra_source').map((_,i)=>[at,69-i])
       return {source:meta,charts:[{id:'primary',balance:[points]}],provider:{data:{windows:[{id:'primary',usedPercent:30+calls.filter(c=>c[0]==='refresh_extra_source').length,
         resetAt:Date.now()+HOUR,periodMs:5*HOUR}]},dataAt:at}}
