@@ -15,7 +15,47 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      public-key: ${{ steps.tag.outputs.key }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node scripts/check-tauri-release.mjs
+      - name: Require a protected stable tag on main and pin the public key for this run
+        id: tag
+        if: github.ref_type == 'tag'
+        env:
+          PUBLIC_KEY: ${{ vars.QUOTA_DECK_UPDATER_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = Moyf/quota-deck
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF_PROTECTED" = true
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          node --input-type=module <<'JS'
+          import { parseKey, files, releaseNotes } from './scripts/updater/release.mjs'
+          import { readFileSync } from 'node:fs'
+          const version = process.env.GITHUB_REF_NAME.slice(1)
+          files(version)
+          releaseNotes(readFileSync('CHANGELOG.md','utf8'), version)
+          parseKey(process.env.PUBLIC_KEY)
+          JS
+          echo "key=$PUBLIC_KEY" >> "$GITHUB_OUTPUT"
+      - run: npm ci --prefix scripts/updater --ignore-scripts --no-audit --no-fund
+      - run: node --test scripts/updater/release.test.mjs
+
   package:
+    needs: preflight
+    env:
+      QUOTA_DECK_UPDATER_PUBLIC_KEY: ${{ needs.preflight.outputs.public-key }}
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -46,7 +86,7 @@ jobs:
         shell: bash
         run: node ../scripts/check-tauri-release.mjs
       - name: Test renderer and bridge
-        run: node --test web/bridge.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs
+        run: node --test web/bridge.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs web/updater.test.cjs
       - name: Test macOS core and desktop
         if: runner.os == 'macOS'
         shell: bash
@@ -74,7 +114,9 @@ jobs:
         run: cargo test --locked --bin quota-deck-tauri
       - name: Build the Tauri installer
         shell: bash
-        run: npx --yes @tauri-apps/cli@2.13.0 build --ci -- --locked
+        run: |
+          npm ci --prefix ../scripts/updater --ignore-scripts --no-audit --no-fund
+          node ../scripts/updater/build.mjs
       - name: Install the Windows package and check WebView startup
         if: runner.os == 'Windows'
         shell: pwsh
@@ -96,7 +138,14 @@ jobs:
           $p = Start-Process $pkg[0].FullName -ArgumentList "/S /D=$install" -WindowStyle Hidden -PassThru
           if (!$p.WaitForExit(120000)) { $p.Kill($true); throw 'NSIS installer timed out' }
           if ($p.ExitCode -ne 0) { throw "NSIS installer exited $($p.ExitCode)" }
-          node ../scripts/smoke-tauri-package.mjs (Join-Path $install 'quota-deck-tauri.exe')
+          $exe = Join-Path $install 'quota-deck-tauri.exe'
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $header = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ([BitConverter]::ToUInt16($bytes, $header + 4) -ne 0x8664) { throw 'Expected x64 PE' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ![Text.Encoding]::ASCII.GetString($bytes).Contains($env:QUOTA_DECK_UPDATER_PUBLIC_KEY)) {
+            throw 'Release executable missing updater public key'
+          }
+          node ../scripts/smoke-tauri-package.mjs $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory ../release-packages -Force | Out-Null
           Copy-Item $pkg[0].FullName "../release-packages/Quota-Deck-$version-windows-x64-setup.exe"
@@ -124,12 +173,24 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = io.github.moyf.quota-deck-rust
           test "$(lipo -archs "$bin")" = "$EXPECTED_ARCH"
           codesign --verify --deep --strict "$app"
+          archive=(target/release/bundle/macos/*.app.tar.gz)
+          test "${#archive[@]}" = 1
+          mkdir "$scratch/update"
+          tar -xzf "${archive[0]}" -C "$scratch/update"
+          update="$scratch/update/Quota Deck.app"
+          codesign --verify --deep --strict "$update"
+          cmp "$plist" "$update/Contents/Info.plist"
+          cmp "$bin" "$update/Contents/MacOS/$(basename "$bin")"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            LC_ALL=C grep -aFq "$QUOTA_DECK_UPDATER_PUBLIC_KEY" "$bin"
+          fi
           unset GLM_API_KEY OPENAI_API_KEY CODEX_ACCESS_TOKEN
           export QUOTA_DECK_HOME_DIR="$scratch/profile"
           export QUOTA_DECK_USER_DATA_DIR="$scratch/profile"
           export CODEX_HOME="$scratch/codex"
           node ../scripts/smoke-tauri-package.mjs "$bin"
           mkdir -p ../release-packages
+          cp "${archive[0]}" "../release-packages/Quota-Deck-$version-$PLATFORM.app.tar.gz"
           cp "${dmg[0]}" "../release-packages/Quota-Deck-$version-$PLATFORM.dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -138,9 +199,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: package
+    if: github.repository == 'Moyf/quota-deck' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
+    needs: [preflight, package]
     runs-on: ubuntu-24.04
+    environment: quota-deck-release
+    concurrency: quota-deck-stable-publisher
     permissions:
       contents: write
     steps:
@@ -148,30 +211,37 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check that the release commit belongs to main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Check ancestry and tag again after approval
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --prefix scripts/updater --ignore-scripts --no-audit --no-fund
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           pattern: quota-deck-tauri-*
           path: packages
           merge-multiple: true
-      - name: Publish only once all three Tauri installers pass
+      - name: Sign only the final three updater payloads
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" && test -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" || exit 1
           version="${GITHUB_REF_NAME#v}"
-          windows="packages/Quota-Deck-$version-windows-x64-setup.exe"
-          arm="packages/Quota-Deck-$version-macos-arm64.dmg"
-          intel="packages/Quota-Deck-$version-macos-x64.dmg"
-          test -s "$windows" && test -s "$arm" && test -s "$intel"
-          awk -v version="$version" '
-            index($0, "## [" version "] ") == 1 { found++; notes=1; next }
-            /^## / { notes=0 }
-            notes { print }
-            END { if (found != 1) exit 1 }
-          ' CHANGELOG.md > release-notes.md
-          test -s release-notes.md
-          gh release create "$GITHUB_REF_NAME" "$windows" "$arm" "$intel" \
-            --verify-tag --title "Quota Deck $GITHUB_REF_NAME" --notes-file release-notes.md
+          for suffix in windows-x64-setup.exe macos-arm64.app.tar.gz macos-x64.app.tar.gz; do
+            file="packages/Quota-Deck-$version-$suffix"
+            test -s "$file" && test ! -L "$file" || exit 1
+            node scripts/updater/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$version" "$file" >/dev/null 2>&1 || {
+              echo 'Updater signature generation failed'; exit 1;
+            }
+          done
+      - name: Verify signatures, stage all six assets and verify every digest before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUOTA_DECK_UPDATER_PUBLIC_KEY: ${{ needs.preflight.outputs.public-key }}
+        run: node scripts/updater/publish.mjs

@@ -12,9 +12,11 @@
 
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
 
-- Windows x64：运行 `Quota-Deck-*-windows-x64-setup.exe`（Tauri + WebView2）。安装包未签名。
+- Windows x64：运行 `Quota-Deck-*-windows-x64-setup.exe`（Tauri + WebView2）。安装包未进行 Authenticode 签名。
 - macOS：Apple Silicon 选 `macos-arm64.dmg`，Intel 选 `macos-x64.dmg`。将 Quota Deck 拖入「应用程序」。两款均为 Tauri + WKWebView，只有临时签名、未公证。
 - 从 Electron 切换前，请先从托盘或菜单栏退出旧版，避免重复查询。Tauri 沿用本机 Codex 登录，独立保存历史和设置。首次使用时从本次采样开始画图，旧版数据原样保留。详见[数据目录与升级](docs/data-and-privacy.md#数据目录与升级)。需要回退时可下载 [v0.4.0](https://github.com/Moyf/quota-deck/releases/tag/v0.4.0)。
+
+v0.5.5 及之前需先手动安装一次支持更新的正式版，之后可在「设置 → 关于」检查并安装更新。详见[应用内更新](docs/updater.md)。
 
 开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/quota-deck-tauri-reference.yml) 对应运行的 Artifacts 下载。
 
