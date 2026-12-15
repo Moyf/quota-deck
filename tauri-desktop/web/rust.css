@@ -157,5 +157,6 @@ body[data-theme=light] .target-pace {color:#936115}
 .chart-caption .chart-value {margin-left:auto}
 .chart-gap-line.chart-backfill {stroke-dasharray:2 1.5}
 .chart-credit-mean {stroke:#d39a39;stroke-opacity:.58;stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
-.chart-recommended {stroke-opacity:.85}
+.chart-gap-edge {stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
+.chart-recommended {stroke-opacity:.85;stroke-linejoin:round}
 .provider-card.dragging {position:relative;z-index:5;will-change:transform}
