@@ -599,6 +599,7 @@ mod desktop {
             .invoke_handler(tauri::generate_handler![
                 crate::updater::updater_state,
                 crate::updater::updater_check,
+                crate::updater::updater_confirm_flush,
                 crate::updater::updater_install,
                 crate::updater::updater_cancel,
                 crate::updater::updater_set_auto,

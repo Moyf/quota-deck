@@ -69,6 +69,7 @@ struct State {
     phase: Phase,
     candidate: Option<Candidate>,
     download: Download,
+    flush: Flush,
     downloaded: usize,
     total: Option<u64>,
 }
@@ -123,6 +124,10 @@ fn candidate(app: &AppHandle, raw: Value) -> Outcome<Option<Candidate>> {
         .updater_builder()
         .target(platform.0)
         .restart_after_install(true)
+        // The plugin normally hides all windows and removes the tray BEFORE
+        // ShellExecuteW. On failure the old process would be unreachable. We
+        // save explicitly and let the plugin exit only after a successful launch.
+        .on_before_exit(|| {})
         .build()
         .map_err(|_| INVALID)?;
     let update = updater
@@ -173,6 +178,7 @@ pub(crate) fn setup(app: &AppHandle, smoke: bool) {
         },
         candidate: cached,
         download: Download::default(),
+        flush: Flush::default(),
         downloaded: 0,
         total: None,
     }));
@@ -373,17 +379,54 @@ pub(crate) fn installing(app: &AppHandle) -> bool {
         .is_some_and(|s| s.lock().is_ok_and(|s| s.phase == Phase::Installing))
 }
 
-fn commit(app: &AppHandle, update: Update, bytes: Vec<u8>) -> Outcome<()> {
-    // WebView preferences are saved on each change. Save native bounds too,
-    // including the expanded dock geometry, before NSIS takes over and exits.
-    for label in ["main", "settings"] {
-        if let Some(window) = app.get_webview_window(label) {
-            crate::shell::save(&window).map_err(|_| "无法保存窗口布局，已停止更新")?;
-        }
+#[tauri::command]
+pub(crate) fn updater_confirm_flush(
+    window: WebviewWindow,
+    revision: u64,
+    saved: bool,
+) -> Outcome<()> {
+    if window.label() != "main" {
+        return Err("仅主窗口可确认设置保存");
     }
-    update
-        .install(bytes)
-        .map_err(|_| "安装失败，请重试或前往 Releases 手动更新")?;
+    with(window.app_handle(), |s| s.flush.confirm(revision, saved));
+    Ok(())
+}
+
+async fn flush_widget(app: &AppHandle) -> bool {
+    let (revision, rx) = with(app, |s| (s.revision, s.flush.begin(s.revision)));
+    let saved = app.emit_to("main", "updater-flush", revision).is_ok()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(8), rx).await,
+            Ok(Ok(true))
+        );
+    with(app, |s| s.flush = Flush::default());
+    saved
+}
+
+fn commit(app: &AppHandle, update: Update, bytes: Vec<u8>, saved: bool) -> Outcome<()> {
+    // NSIS exits the process on success. Its before-exit hook cannot veto the
+    // install, so neither preference nor geometry failures may be deferred to it.
+    install_after_saving(
+        saved,
+        || {
+            let save = |window: &WebviewWindow| {
+                crate::shell::save(window).map_err(|_| "无法保存窗口布局，已停止更新")
+            };
+            save(
+                &app.get_webview_window("main")
+                    .ok_or("主窗口不可用，已停止更新")?,
+            )?;
+            if let Some(window) = app.get_webview_window("settings") {
+                save(&window)?;
+            }
+            Ok(())
+        },
+        || {
+            update
+                .install(bytes)
+                .map_err(|_| "安装失败，请重试或前往 Releases 手动更新")
+        },
+    )?;
     // NSIS /P /UPDATE /R owns relaunch on Windows; macOS must request it here.
     #[cfg(target_os = "macos")]
     app.request_restart();
@@ -445,10 +488,12 @@ pub(crate) async fn updater_install(window: WebviewWindow, version: String) -> O
         result.ok()
     });
     if let Some(bytes) = ready {
+        let saved = flush_widget(app).await;
         let handle = app.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || commit(&handle, update, bytes))
-            .await
-            .unwrap_or(Err("安装失败，请重试"));
+        let result =
+            tauri::async_runtime::spawn_blocking(move || commit(&handle, update, bytes, saved))
+                .await
+                .unwrap_or(Err("安装失败，请重试"));
         if let Err(err) = result {
             return Ok(with(app, |s| {
                 s.phase = Phase::Error(err);

@@ -164,9 +164,16 @@
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
-    })); state.storageNotice=null }
-    catch { state.storageNotice='显示设置保存失败，重启后可能丢失更改' }
+    })); state.storageNotice=null; return true }
+    catch { state.storageNotice='显示设置保存失败，重启后可能丢失更改'; return false }
   }
+  // The updater needs a fresh confirmation from the owner of display settings.
+  // Never overwrite an unreadable profile with startup defaults just to upgrade.
+  void appWindow?.listen?.('updater-flush', ({payload:revision}) => {
+    const unreadable=storageNotice && state.storageNotice===storageNotice
+    const saved=!unreadable && !state.demo && persisted()
+    return invoke('updater_confirm_flush',{revision,saved}).catch(()=>{})
+  })?.catch(()=>{})
   function snapshot() {
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)

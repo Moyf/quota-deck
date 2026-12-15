@@ -135,6 +135,37 @@ impl Download {
     }
 }
 
+// The widget owns the localStorage preferences. Only a fresh acknowledgement
+// from that window can release the pending installation.
+#[derive(Default)]
+struct Flush(Option<(u64, tokio::sync::oneshot::Sender<bool>)>);
+impl Flush {
+    fn begin(&mut self, revision: u64) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0 = Some((revision, tx));
+        rx
+    }
+    fn confirm(&mut self, revision: u64, saved: bool) {
+        if self.0.as_ref().is_some_and(|(id, _)| *id == revision) {
+            if let Some((_, tx)) = self.0.take() {
+                let _ = tx.send(saved);
+            }
+        }
+    }
+}
+
+fn install_after_saving(
+    saved: bool,
+    save_layout: impl FnOnce() -> Outcome<()>,
+    install: impl FnOnce() -> Outcome<()>,
+) -> Outcome<()> {
+    if !saved {
+        return Err("无法确认显示设置已保存，已停止更新");
+    }
+    save_layout()?;
+    install()
+}
+
 #[derive(Clone)]
 struct Preferences {
     auto: bool,

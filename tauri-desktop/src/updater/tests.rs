@@ -124,3 +124,39 @@ fn cancelled_or_duplicate_download_cannot_commit_after_retry() {
     assert!(!d.cancel());
     assert!(!d.finish(&next));
 }
+
+#[test]
+fn stale_acknowledgement_and_save_failure_cannot_start_installer() {
+    let mut ack = Flush::default();
+    let mut rx = ack.begin(5);
+    ack.confirm(4, true);
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    ack.confirm(5, false);
+    ack.confirm(5, true);
+    assert!(!rx.try_recv().unwrap());
+    assert!(install_after_saving(
+        false,
+        || panic!("preference flush failed"),
+        || panic!("installer ran")
+    )
+    .is_err());
+    assert!(install_after_saving(true, || Err("disk full"), || panic!("installer ran")).is_err());
+    let mut next = ack.begin(7);
+    ack.confirm(7, true);
+    let persisted = std::cell::Cell::new(false);
+    assert!(install_after_saving(
+        next.try_recv().unwrap(),
+        || {
+            persisted.set(true);
+            Ok(())
+        },
+        || {
+            assert!(persisted.get());
+            Ok(())
+        }
+    )
+    .is_ok());
+}

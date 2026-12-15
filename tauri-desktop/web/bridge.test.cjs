@@ -1153,3 +1153,21 @@ test('a failed week request restores the displayed cursor without swallowing his
   assert.equal((await bridge.state()).chartNotice,null)
   assert.equal((await bridge.state()).historyNotice,'只读跟随')
 })
+
+test('update confirms only a successful fresh settings save and never exports local data',async()=>{
+  const key='quota-deck-rust-display-v1'
+  const {native,storage,calls}=mock(()=>{})
+  const flush=native.get('updater-flush')
+  await flush({payload:34})
+  assert.equal(JSON.parse(storage.get(key)).edgeAutoHide,true)
+  storage.set=()=>{throw Error('quota exceeded')}
+  await flush({payload:35})
+  assert.deepEqual(structuredClone(calls),[
+    ['updater_confirm_flush',{revision:34,saved:true}],
+    ['updater_confirm_flush',{revision:35,saved:false}],
+  ])
+  const invalid=mock(()=>{},new Map([[key,'unreadable']]))
+  await invalid.native.get('updater-flush')({payload:36})
+  assert.equal(invalid.storage.get(key),'unreadable')
+  assert.equal(invalid.calls[0][1].saved,false)
+})
