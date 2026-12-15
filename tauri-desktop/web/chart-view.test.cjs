@@ -5,6 +5,18 @@ const window = { QuotaFormat:require('../../desktop/quota-format.js') }
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'), {window})
 const charts = window.quotaCharts, hour = 3600000, week = 168*hour
 
+test('rate gaps have separate vertical markers and isolated readings stay dots',()=>{
+  const a=[[0,1],[hour,4]], single=[[hour+60000,11]], b=[[2*hour,3],[3*hour,0]]
+  const runs=[a,single,b], before=structuredClone(runs)
+  const x=t=>t/hour, y=v=>10-v
+  assert.equal(charts.rateGapEdges(runs,x,y),'M1 6 V10 M2 7 V10')
+  const first=[[0,4]], last=[[4*hour,9]]
+  assert.equal(charts.rateGapEdges([first,last],x,y),'')
+  assert.equal(charts.rateGapEdges([a],x,y),'')
+  assert.equal(charts.rateGapEdges([first,b,last],x,y),'M2 7 V10 M3 10 V10')
+  assert.deepEqual(runs,before)
+})
+
 test('weekly header is conditional, and consumed or expired coupons never shorten the next cycle',()=>{
   const win={periodMs:week,resetAt:week}, options={codex:true,credits:2,creditExpiries:[week,14*hour,10*hour]}
   assert.equal(charts.credit(win,options,6*hour),10*hour)

@@ -133,5 +133,18 @@ window.quotaCharts = (() => {
     return { x, y, width: Math.max(0, right - x), height: 97 - y }
   }
 
-  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect}
+  function rateGapEdges(runs, px, py) {
+    const edges = []
+    const edge = ([t, v]) => edges.push('M' + px(t) + ' ' + py(v) + ' V' + py(0))
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i]
+      // A single measured rate has no duration. Its dot is the entire run.
+      if (run.length < 2) continue
+      if (i > 0) edge(run[0])
+      if (i < runs.length - 1) edge(run.at(-1))
+    }
+    return edges.join(' ')
+  }
+
+  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect,rateGapEdges}
 })()
