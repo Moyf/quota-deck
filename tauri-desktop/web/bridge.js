@@ -195,12 +195,17 @@
     publish()
   }
   function chart() {
-    state.extraCharts = Object.fromEntries(state.extraProviders.map(s => [
-      s.id, s.display.balance || s.display.rate ? (extraPlots.get(s.id) ?? []).map(({naturalDay,...cycle})=>{
-        const plot=extraDisplay.get(s.id)?.naturalDay===true && naturalDay ? naturalDay : cycle
-        return {...plot,owner:s.id}
-      }) : []
-    ]))
+    state.extraCharts = Object.fromEntries(state.extraProviders.map(s => {
+      const byDay = extraDisplay.get(s.id)?.naturalDay === true
+      const plots = extraPlots.get(s.id) ?? []
+      s.dailyWindowIds = s.display.daily && !byDay ? plots.filter(
+        plot => plot.naturalDay && plot.end - plot.start === 7 * 86400000
+      ).map(plot => plot.id) : []
+      const visible = s.display.balance || s.display.rate
+      return [s.id, visible ? plots.map(({naturalDay,...cycle}) => ({
+        ...(byDay && naturalDay ? naturalDay : cycle), owner:s.id
+      })) : []]
+    }))
   }
 
   // Only compute from the current native snapshot. Ignore late results after
@@ -238,10 +243,12 @@
   async function replotSuppliers() {
     if (state.disconnected || !extraPlots.size) return
     const version = chartVersion, epoch = liveEpoch
+    const requested = new Map(extraPlots)
     const datasets = await invoke('supplier_charts', {smoothMinutes:state.preferences.tuning.smoothMinutes,weighted:tuning(),intervalMinutes:state.intervalMinutes}).catch(()=>null)
     if (!datasets || version !== chartVersion || epoch !== liveEpoch || state.disconnected) return
     for (const [id, rows] of Object.entries(datasets)) {
-      if (extraPlots.has(id)) extraPlots.set(id,rows)
+      // A delayed drawing must not reinstate an old source revision or erase a newer reading.
+      if (requested.has(id) && extraPlots.get(id) === requested.get(id)) extraPlots.set(id,rows)
     }
     chart()
   }

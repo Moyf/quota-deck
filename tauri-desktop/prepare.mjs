@@ -211,6 +211,8 @@ adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   }
   const hourly = options.codex && win.periodMs === 5 * 3600000
   if (hourly) node.dataset.hourly = '1'`)
+adapt("daily: display.daily, chartKinds: display,",
+      "daily: state.extraProviders?.find(item => item.id === id)?.dailyWindowIds?.includes(win.id), chartKinds: display,")
 adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
       "  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar && Boolean(win.resetAt) && win.periodMs === 7 * format.DAY_MS)")
 adapt("  node.append(head)\n  addHistoryCharts", "  if (expiry) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
