@@ -6,10 +6,16 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-updater", "dep:tempfile"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+tauri-plugin-updater = { version = "2.14.1", optional = true }
+tokio = { version = "1", features = ["time", "sync", "macros"] }
+semver = "1"
+base64 = "0.22"
+minisign-verify = "0.3"
+tempfile = { version = "3", optional = true }
 quota-app = { path = "../quota-app", features = ["providers"] }
 quota-model = { path = "../quota-model" }
 quota-deck-forecast = { path = "../rust-forecast" }

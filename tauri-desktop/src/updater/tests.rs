@@ -1,0 +1,126 @@
+use super::*;
+
+#[test]
+fn static_assets_are_pinned_per_platform_and_version() {
+    let current = Version::parse("0.9.9").unwrap();
+    for (os, arch) in [
+        ("windows", "x86_64"),
+        ("macos", "x86_64"),
+        ("macos", "aarch64"),
+    ] {
+        let spec = target(os, arch).unwrap();
+        let (platform, suffix) = spec;
+        let file = format!("Quota-Deck-0.10.0-{suffix}");
+        let url = format!("{RELEASES}/download/v0.10.0/{file}");
+        let mut m =
+            json!({"version":"0.10.0","platforms":{platform:{"url":url,"signature":"fixture"}}});
+        assert_eq!(validate(&m, &current, spec), Ok(Some(file)));
+        assert_eq!(
+            validate(&m, &Version::parse("0.10.0").unwrap(), spec),
+            Ok(None)
+        );
+        assert_eq!(
+            validate(&m, &Version::parse("1.0.0").unwrap(), spec),
+            Ok(None)
+        );
+        for version in [
+            "0.10.0-alpha.1",
+            "0.10.0+metadata",
+            "0.10",
+            "0.10.0/../x",
+            "0.11.0",
+        ] {
+            m["version"] = json!(version);
+            assert!(validate(&m, &current, spec).is_err());
+        }
+        m["version"] = json!("0.10.0");
+        for bad in [
+            url.replace("Moyf", "other"),
+            url.replace("https:", "http:"),
+            url.replace(suffix, "different.exe"),
+            format!("{url}?another"),
+        ] {
+            m["platforms"][platform]["url"] = json!(bad);
+            assert!(validate(&m, &current, spec).is_err());
+        }
+        m["platforms"][platform]["url"] = json!(url);
+        m["platforms"][platform]["signature"] = json!("");
+        assert!(validate(&m, &current, spec).is_err());
+    }
+    assert!(target("windows", "aarch64").is_none());
+    assert!(validate(
+        &json!({"version":"1.0.0","url":"https://example.org"}),
+        &current,
+        target("windows", "x86_64").unwrap()
+    )
+    .is_err());
+}
+
+#[test]
+fn redirects_allow_github_assets_not_credentialed_or_downgraded_urls() {
+    let ok = |address: &str, n| allowed_redirect(&reqwest::Url::parse(address).unwrap(), n);
+    assert!(ok(&format!("{RELEASES}/download/v1.2.3/latest.json"), 1));
+    assert!(ok(
+        "https://release-assets.githubusercontent.com/file?sig=test",
+        2
+    ));
+    assert!(!ok("https://release-assets.githubusercontent.com/file", 5));
+    for url in [
+        "https://objects.githubusercontent.com.evil.test/file",
+        "https://example.com@github.com/Moyf/quota-deck/releases/download/x",
+        "https://github.com/example/repo/releases/download/file",
+        "http://objects.githubusercontent.com/file",
+        "https://objects.githubusercontent.com:1234/file",
+        "http://127.0.0.1/",
+    ] {
+        assert!(!ok(url, 1));
+    }
+}
+
+#[test]
+fn missing_key_bad_signature_and_swapped_architecture_fail_closed() {
+    for key in [None, Some(""), Some("not base64"), Some("SGVsbG8=")] {
+        assert!(public_key(key).is_none())
+    }
+    assert!(matches_file("bogus", "file").is_err());
+    // Only the filename parser is being tested here; this synthetic structure
+    // cannot pass Update::verify. Real signature tests live in scripts/updater.
+    let mut packet = [0u8; 74];
+    packet[..2].copy_from_slice(b"ED");
+    let fixture=STANDARD.encode(format!("untrusted comment: fixture\n{}\ntrusted comment: timestamp:1\tfile:intel\tversion:0.10.0\n{}\n",STANDARD.encode(packet),STANDARD.encode([0u8;64])));
+    assert!(matches_file(&fixture, "intel").is_ok());
+    assert_eq!(matches_file(&fixture, "arm"), Err(UNSIGNED));
+}
+
+#[test]
+fn auto_check_preferences_round_trip_and_clock_skew_recovers() {
+    let mut p = Preferences::read(Value::Null);
+    assert!(p.due(0));
+    p.checked = Some(123);
+    p.skipped = Some("0.10.0".into());
+    p.manifest = json!({"version":"0.10.0"});
+    let mut p = Preferences::read(p.serialize());
+    assert!(!p.due(123 + DAY - 1));
+    assert!(p.due(123 + DAY));
+    assert!(p.due(122));
+    assert_eq!(p.skipped.as_deref(), Some("0.10.0"));
+    assert_eq!(p.manifest["version"], "0.10.0");
+    p.auto = false;
+    assert!(!Preferences::read(p.serialize()).due(124 + DAY));
+}
+
+#[test]
+fn cancelled_or_duplicate_download_cannot_commit_after_retry() {
+    let mut d = Download::default();
+    assert!(!d.cancel());
+    let previous = d.start().unwrap();
+    assert!(d.start().is_none());
+    assert!(d.cancel());
+    let next = d.start().unwrap();
+    assert!(!d.active(&previous));
+    assert!(!d.finish(&previous));
+    assert!(d.active(&next));
+    assert!(d.finish(&next));
+    assert!(!d.cancel());
+    assert!(!d.finish(&next));
+}

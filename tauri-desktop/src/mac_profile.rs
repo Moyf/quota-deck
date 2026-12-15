@@ -45,6 +45,13 @@ pub struct Instance {
     _lock: File,
 }
 
+#[cfg(feature = "desktop")]
+impl Instance {
+    pub fn release_for_restart(&self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 pub fn acquire(profile: &Path) -> io::Result<Option<Instance>> {
     fs::create_dir_all(profile)?;
     let file = OpenOptions::new()

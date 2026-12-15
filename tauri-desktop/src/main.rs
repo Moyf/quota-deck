@@ -26,6 +26,8 @@ mod settings;
 mod shell;
 #[cfg(feature = "desktop")]
 mod window_layout;
+#[cfg(any(feature = "desktop", test))]
+mod updater;
 
 #[cfg(feature = "desktop")]
 mod desktop {
@@ -347,6 +349,10 @@ mod desktop {
         revision: String,
     ) -> Result<(), &'static str> {
         let url = service.website(&profile_dir(&app)?, &id, &revision)?;
+        open_website(url)
+    }
+
+    pub(crate) fn open_website(url: String) -> Result<(), &'static str> {
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::{
@@ -561,7 +567,8 @@ mod desktop {
                 None => return,
             }
         };
-        let builder = tauri::Builder::default()
+        let mut context = tauri::generate_context!();
+        let builder = crate::updater::configure(&mut context)
             .setup(move |app| {
                 #[cfg(target_os = "macos")]
                 if !smoke_test() {
@@ -572,6 +579,7 @@ mod desktop {
                     };
                     app.manage(lease);
                 }
+                crate::updater::setup(app.handle(), smoke_test());
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {
@@ -589,6 +597,13 @@ mod desktop {
                 suppliers: Mutex::default(),
             })
             .invoke_handler(tauri::generate_handler![
+                crate::updater::updater_state,
+                crate::updater::updater_check,
+                crate::updater::updater_install,
+                crate::updater::updater_cancel,
+                crate::updater::updater_set_auto,
+                crate::updater::updater_skip,
+                crate::updater::updater_open_release,
                 refresh,
                 test_source,
                 codex_network,
@@ -628,14 +643,23 @@ mod desktop {
                 refresh_extra_source
             ]);
         #[cfg(not(target_os = "macos"))]
-        builder.run(tauri::generate_context!())
+        builder.run(context)
             .expect("start Quota Deck Rust");
         #[cfg(target_os = "macos")]
-        builder.build(tauri::generate_context!())
+        builder.build(context)
             .expect("start Quota Deck")
             .run(|app, event| match event {
                 tauri::RunEvent::Reopen { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
                     super::shell::show(app);
+                }
+                tauri::RunEvent::ExitRequested { code: None, api, .. } if crate::updater::installing(app) => {
+                    api.prevent_exit();
+                }
+                tauri::RunEvent::Exit if crate::updater::installing(app) => {
+                    // LaunchServices starts the new process before this one terminates.
+                    if let Some(instance) = app.try_state::<crate::mac_profile::Instance>() {
+                        instance.release_for_restart();
+                    }
                 }
                 tauri::RunEvent::ExitRequested { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
                     for label in ["main", "settings"] {

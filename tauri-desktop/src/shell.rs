@@ -120,6 +120,7 @@ pub(crate) fn restore(window: &WebviewWindow) {
 }
 
 pub(crate) fn quit(app: &AppHandle) {
+    if crate::updater::installing(app) { return; }
     for label in ["main", "settings"] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = save(&window);
