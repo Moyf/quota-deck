@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+- Codex 默认自动读取代理，可在「设置 → 供应商 → OpenAI Codex」改用本机 HTTP 代理或直连。无需更改系统设置。
+- 新增「测试连接」，区分网络连接失败、需要重新登录和服务受限。测试不写入额度历史。
+
 ## [0.5.0] - 2026-12-14
 
 - Windows x64、macOS Apple Silicon 和 Intel 正式版统一切换到 Tauri，分别使用系统 WebView2 和 WKWebView。Windows 安装包未签名；macOS 为临时签名、未公证。

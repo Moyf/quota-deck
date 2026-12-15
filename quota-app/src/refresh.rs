@@ -16,7 +16,7 @@ pub struct Snapshot {
 }
 
 pub async fn builtin(
-    client: &reqwest::Client,
+    client: Option<&reqwest::Client>,
     profile: Result<&Path, &'static str>,
     minutes: u64,
 ) -> Snapshot {
@@ -107,9 +107,9 @@ pub async fn all(
         Turn::Follow => return Ok(observe(&collector, path, None).await),
         Turn::WaitUntil(at) => return Ok(observe(&collector, path, Some(at)).await),
     };
-    let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
+    let client = providers::client().ok();
     let (snapshot, suppliers) = tokio::join!(
-        builtin(&client, profile.as_deref().map_err(|e| *e), minutes),
+        builtin(client.as_ref(), profile.as_deref().map_err(|e| *e), minutes),
         approved_sources(service, profile.clone().ok())
     );
     lease.publish_builtin(path, &snapshot.display["providers"], minutes);
