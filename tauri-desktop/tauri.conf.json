@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Quota Deck Rust Preview",
-  "version": "0.5.1",
+  "productName": "Quota Deck",
+  "version": "0.5.2",
   "identifier": "io.github.moyf.quota-deck-rust",
   "build": {
     "frontendDist": "dist",
@@ -57,6 +57,7 @@
       "../assets/icon.ico"
     ],
     "windows": {
+      "nsis": { "installerHooks": "installer-hooks.nsh" },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
