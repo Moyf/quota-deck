@@ -133,5 +133,34 @@ window.quotaCharts = (() => {
     return { x, y, width: Math.max(0, right - x), height: 97 - y }
   }
 
-  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect}
+  function balanceEvents(plot, series, px, py, el) {
+    const labels = {scheduled:'周期重置', earlyCycle:'提前进入新周期', newCycle:'进入新周期',
+      restored:'提前恢复满额', rise:'额度回升'}
+    for (const event of series.resets) {
+      const {kind, t, fromTime, from, to, gap, due} = event
+      if (t < series.start || t > series.end) continue
+      const delta = to - from
+      const marker = el('span', 'chart-reset')
+      marker.style.left = (px(t) / 10) + '%'
+      marker.style.top = py(to) + '%'
+      // Never draw a measured slope or vertical gain across missing observations.
+      marker.style.height = (gap ? 0 : Math.max(0, py(from) - py(to))) + '%'
+      if (gap) marker.classList.add('event-gap')
+      if (kind === 'rise' && delta <= 1) marker.classList.add('event-small')
+      const stamp = format.formatDateTime
+      const when = gap ? stamp(fromTime) + ' 至 ' + stamp(t) + ' 期间缺测' : stamp(t) + ' 观测到' + labels[kind]
+      const detail = gap ? labels[kind] + ' · ' : ''
+      const change = delta <= 0 ? '' : delta < 0.01 ? '（回升不足 0.01 个百分点）' :
+        '（+' + format.formatNumber(delta) + ' 个百分点）'
+      const schedule = kind === 'scheduled' ? '\n原定重置时间 ' + stamp(due) : ''
+      marker.dataset.tooltip = when + '\n' + detail + format.formatNumber(from) + '% → ' +
+        format.formatNumber(to) + '%' + change + schedule
+      marker.setAttribute('aria-label', marker.dataset.tooltip)
+      marker.setAttribute('role', 'img')
+      marker.tabIndex = 0
+      plot.append(marker)
+    }
+  }
+
+  return {credit,until,axis,ticks,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents}
 })()

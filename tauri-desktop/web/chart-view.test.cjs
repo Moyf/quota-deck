@@ -5,6 +5,35 @@ const window = { QuotaFormat:require('../../desktop/quota-format.js') }
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'), {window})
 const charts = window.quotaCharts, hour = 3600000, week = 168*hour
 
+test('balance markers distinguish observations, scheduled dates and gaps without claiming coupon use',()=>{
+  const t = new Date(2026,11,15,0,3).getTime()
+  const markers = []
+  function render(event) {
+    charts.balanceEvents({append:m=>markers.push(m)}, {start:t-hour,end:t,
+      resets:[{fromTime:t-300000,t,from:73,to:100,...event}]}, ()=>1000, v=>100-v,
+      ()=>({style:{},dataset:{},classList:new Set(),
+        setAttribute(k,v){this[k]=v}}))
+    return markers.at(-1)
+  }
+  const full = render({kind:'restored'})
+  assert.match(full.dataset.tooltip,/12-15 00:03 观测到提前恢复满额\n73% → 100%（\+27 个百分点）/)
+  assert.equal(full.style.height,'27%')
+  assert.equal(full['aria-label'],full.dataset.tooltip)
+  const reset = render({kind:'scheduled',due:t-240000,from:90,to:85})
+  assert.match(reset.dataset.tooltip,/周期重置\n90% → 85%\n原定重置时间 12-14 23:59/)
+  assert.equal(reset.style.height,'0%')
+  const gap = render({kind:'rise',gap:true})
+  assert.match(gap.dataset.tooltip,/12-14 23:58 至 12-15 00:03 期间缺测\n额度回升/)
+  assert.equal(gap.style.height,'0%')
+  assert.ok(gap.classList.has('event-gap'))
+  assert.ok(render({kind:'rise',to:74}).classList.has('event-small'))
+  assert.match(render({kind:'earlyCycle'}).dataset.tooltip,/提前进入新周期/)
+  assert.match(render({kind:'newCycle',gap:true}).dataset.tooltip,/缺测\n进入新周期/)
+  render({kind:'rise',t:t+1})
+  assert.equal(markers.length,6)
+  for(const m of markers) assert.doesNotMatch(m.dataset.tooltip,/用券|重置券/)
+})
+
 test('weekly header is conditional, and consumed or expired coupons never shorten the next cycle',()=>{
   const win={periodMs:week,resetAt:week}, options={codex:true,credits:2,creditExpiries:[week,14*hour,10*hour]}
   assert.equal(charts.credit(win,options,6*hour),10*hour)
