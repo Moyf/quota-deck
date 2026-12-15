@@ -57,7 +57,11 @@
       "../assets/icon.ico"
     ],
     "windows": {
-      "nsis": { "installerHooks": "installer-hooks.nsh" },
+      "nsis": {
+        "installerHooks": "installer-hooks.nsh",
+        "languages": ["English", "SimpChinese", "TradChinese", "Japanese"],
+        "displayLanguageSelector": false
+      },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
