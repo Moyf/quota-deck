@@ -45,9 +45,11 @@ section,dialog {background:var(--panel); border:1px solid var(--line); border-ra
 section {padding:var(--gutter); margin-bottom:14px}
 section h2 strong {font-size:18px; font-weight:600; color:var(--accent)}
 section h2 small {font-size:12px; font-weight:400; color:var(--muted); margin-right:6px}
+.stats {display:flex; flex-wrap:wrap; gap:4px 18px; align-items:baseline}
+.stats strong {white-space:nowrap}
 .events {margin-top:12px; padding:8px 12px; background:var(--subtle); border-radius:8px; font-size:12px}
 summary {cursor:pointer; color:var(--ink)}
-.events time {float:right; color:var(--muted)}
+.events time {color:var(--muted)}
 .events ul {padding:0; margin:6px 0 0; list-style:none; max-height:150px; overflow:auto}
 .events li {display:flex; justify-content:space-between; gap:6px; padding-block:2px; color:var(--muted)}
 .events li time {white-space:nowrap}
@@ -74,6 +76,8 @@ input {accent-color:var(--accent); width:15px; height:15px; margin:0}
 @media(max-width:505px){
   nav button {font-size:12px}
   section h2 strong {font-size:16px}
+  .stats {width:100%; justify-content:space-between; gap:4px 8px}
+  .events li {flex-wrap:wrap; gap:2px 8px}
   td.track {width:35%; padding-inline:8px}
   .cycles .track {width:18%}
   .cycles {font-size:12px}

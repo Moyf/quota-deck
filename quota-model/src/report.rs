@@ -12,12 +12,26 @@ pub struct UsageReport {
     pub cycles: Vec<Cycle>,
 }
 
+impl UsageReport {
+    pub fn average_cycle_usage(&self) -> Option<f64> {
+        let mut total = 0.;
+        let mut count = 0;
+        for cycle in self.cycles.iter().filter(|c| c.complete) {
+            total += cycle.used;
+            count += 1;
+        }
+        (count > 0).then(|| total / f64::from(count))
+    }
+}
+
 pub struct Cycle {
     /// First and last samples in the report, not inferred reset times.
     pub start: u64,
     pub end: u64,
     /// False when the first visible sample is already mid-cycle.
     pub reset: bool,
+    /// Both boundaries in range, with an official reading near the end.
+    pub complete: bool,
     /// Official usedPercent as of end. The final value before reset may be unknown.
     pub used: f64,
 }
@@ -29,6 +43,32 @@ fn starts_cycle(a: &Observation, b: &Observation) -> bool {
     let expired = a.reset <= b.time + 1_000;
     let restarted = a.used > 0. && b.reset.saturating_sub(b.period) + 1_000 >= a.time;
     (advanced && (expired || restarted)) || (a.used > 0. && b.used == 0.)
+}
+
+fn closed_in_range(last: &Observation, next: Option<&Observation>, limit: u64, gap: f64) -> bool {
+    // Use the next window only as evidence of an early reset, even when its
+    // first sample is beyond the right edge. Never include that sample's usage.
+    let mut end = last.reset;
+    if let Some(p) = next {
+        if p.period == last.period && p.plan == last.plan && starts_cycle(last, p) {
+            let start = p.reset.saturating_sub(p.period);
+            end = end.min(
+                if p.reset > last.reset && (last.time..=p.time).contains(&start) {
+                    start
+                } else {
+                    p.time
+                },
+            );
+        } else if p.time < end {
+            return false;
+        }
+    }
+    // Missing interior samples do not erase cumulative usage. A missing tail
+    // can hide more spending unless the allowance was already exhausted.
+    end <= limit
+        && (last.used == 100.
+            || (last.valid_interval
+                && end.saturating_sub(last.time) <= (last.interval as f64 * gap) as u64))
 }
 
 /// History from a single already-scoped account. Keep a predecessor for
@@ -46,10 +86,7 @@ pub fn usage_report(
     if !(1..=WEEK).contains(&period) || span.start >= span.end {
         return report;
     }
-    let mut points: Vec<_> = input
-        .iter()
-        .filter(|p| p.id == id && (p.time < span.end || (!span.previous && p.time == span.end)))
-        .collect();
+    let mut points: Vec<_> = input.iter().filter(|p| p.id == id).collect();
     points.sort_by_key(|p| p.time);
     points.dedup_by(|last, first| {
         if last.time != first.time {
@@ -61,14 +98,20 @@ pub fn usage_report(
 
     let gap = gap_factor.clamp(1., 5.);
     let first = points.partition_point(|p| p.time < span.start);
-    let mut prev = first.checked_sub(1).map(|i| points[i]);
-    for &p in &points[first..] {
-        let prior = prev.replace(p);
+    let mut starts_in_range = false;
+    for i in first..points.len() {
+        let p = points[i];
+        if p.time > span.end || (span.previous && p.time == span.end) {
+            break;
+        }
         if p.period != period {
             continue;
         }
         // A slot can switch periods with the plan. Never join its two sides.
-        let same = prior.filter(|q| q.period == period && q.plan == p.plan);
+        let same = i
+            .checked_sub(1)
+            .map(|j| points[j])
+            .filter(|q| q.period == period && q.plan == p.plan);
         let reset = same.is_some_and(|q| starts_cycle(q, p));
         let adjacent = same.is_some_and(|q| {
             q.time >= span.start
@@ -79,21 +122,22 @@ pub fn usage_report(
         let continuous = adjacent
             && !reset
             && same.is_some_and(|q| p.used >= q.used && p.reset.abs_diff(q.reset) <= 1_000);
-        if let Some(cycle) = report
-            .cycles
-            .last_mut()
-            .filter(|_| same.is_some() && !reset)
-        {
-            cycle.end = p.time;
-            cycle.used = p.used;
-        } else {
+        if report.cycles.is_empty() || same.is_none() || reset {
+            starts_in_range = p.reset.saturating_sub(period) >= span.start
+                || (reset && same.is_some_and(|q| q.time >= span.start));
             report.cycles.push(Cycle {
                 start: p.time,
                 end: p.time,
                 reset,
+                complete: false,
                 used: p.used,
             });
         }
+        let cycle = report.cycles.last_mut().unwrap();
+        cycle.end = p.time;
+        cycle.used = p.used;
+        cycle.complete =
+            starts_in_range && closed_in_range(p, points.get(i + 1).copied(), span.end, gap);
         if !continuous {
             report.runs.push(Vec::new());
         }
@@ -201,6 +245,58 @@ mod tests {
         assert!(!r.cycles[0].reset);
         assert_eq!(r.cycles[0].used, 65.);
         assert_eq!(r.runs.len(), 2);
+    }
+
+    #[test]
+    fn averages_each_complete_cycle_once_including_a_zero_usage_cycle() {
+        let w = WEEK / STEP;
+        let rows = [
+            row(w - 1, 35, WEEK), // left edge cuts through this cycle
+            row(w + 2, 4, WEEK * 2),
+            row(2 * w - 1, 80, WEEK * 2), // interior gaps do not reduce the counter
+            row(2 * w, 0, WEEK * 3),
+            row(3 * w - 1, 70, WEEK * 3),
+            row(3 * w + 1, 10, WEEK * 4), // still running
+        ];
+        let r = report(&rows, 3, 3 * w + 2);
+        assert_eq!(r.average_cycle_usage(), Some(75.));
+        assert_eq!(
+            r.cycles.iter().map(|c| c.complete).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+        assert_eq!(report(&rows, w, 2 * w).average_cycle_usage(), Some(80.));
+        let idle = [
+            row(w - 1, 0, WEEK),
+            row(w + 1, 10, 2 * WEEK),
+            row(2 * w - 1, 70, 2 * WEEK),
+        ];
+        assert_eq!(report(&idle, 0, 2 * w).average_cycle_usage(), Some(35.));
+    }
+
+    #[test]
+    fn a_lost_tail_is_unknown_unless_the_quota_was_exhausted() {
+        let w = WEEK / STEP;
+        let rows = [row(1, 80, WEEK), row(w + 1, 4, 2 * WEEK)];
+        assert_eq!(report(&rows, 0, w + 2).average_cycle_usage(), None);
+        let rows = [row(1, 100, WEEK)];
+        assert_eq!(report(&rows, 0, w).average_cycle_usage(), Some(100.));
+        assert_eq!(report(&rows, 0, w - 1).average_cycle_usage(), None);
+    }
+
+    #[test]
+    fn early_resets_close_a_cycle_even_at_the_right_edge() {
+        let rows = [
+            row(1, 4, WEEK),
+            row(8, 60, WEEK),
+            row(10, 3, WEEK + 9 * STEP),
+            row(12, 80, WEEK + 9 * STEP),
+            row(13, 0, WEEK + 13 * STEP),
+        ];
+        let r = report(&rows, 0, 9);
+        assert_eq!(r.average_cycle_usage(), Some(60.));
+        assert_eq!(r.cycles.len(), 1);
+        assert_eq!(r.runs.last().unwrap().last().unwrap().time, 8 * STEP);
+        assert_eq!(report(&rows, 0, 13).average_cycle_usage(), Some(70.));
     }
 
     #[test]

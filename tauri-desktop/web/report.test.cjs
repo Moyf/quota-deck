@@ -48,6 +48,23 @@ test('lists only detected resets and distinguishes zero from a gap',()=>{
   assert.equal(cycles.rows[0].fraction,.8)
   assert.equal(cycles.rows[1].used,'70.00%')
   assert.equal(cycles.total,null)
+  assert.equal(cycles.average,'—')
+})
+
+test('the header and exports use the per-window average, independent of daily totals',async()=>{
+  const {formatSection,png,csv,texts}=api()
+  const sample={...section,averageCycleUsage:75,cycles:section.cycles.map(c=>({...c,complete:true}))}
+  const view=formatSection(sample,false)
+  assert.equal(view.average,'75.00%')
+  assert.equal(view.total,'120.00%')
+  assert.equal(view.events.length,2)
+  assert.equal(formatSection({...sample,averageCycleUsage:0},true).average,'0.00%')
+  const selected={summary:true,balance:false,rate:false}
+  await png([view],selected,'上周','')
+  assert.ok(texts.some(v=>v.text==='每周期平均 75.00%'))
+  const output=new TextDecoder().decode(csv([view],selected))
+  assert.match(output,/"每周期平均".*,75,.*"仅计完整周期"/)
+  assert.match(output,/"周期首采".*80.00%/)
 })
 
 test('cycle PNG and CSV keep the last counter without summing across boundaries',async()=>{
@@ -58,8 +75,8 @@ test('cycle PNG and CSV keep the last counter without summing across boundaries'
   assert.ok(texts.some(v=>v.text==='70.00%'))
   assert.ok(!texts.some(v=>v.text.includes('150.00%')))
   const rows=new TextDecoder().decode(csv(report,selected)).trim().split('\r\n')
-  assert.match(rows[1],/"周期累计".*,80,.*"截至末次采样"/)
-  assert.match(rows[2],/"周期累计".*,70,.*"截至末次采样"/)
+  assert.match(rows[1],/"周期累计".*,80,.*"截至末次采样，未计入均值"/)
+  assert.match(rows[2],/"周期累计".*,70,.*"截至末次采样，未计入均值"/)
   assert.match(rows[3],/"周期重置".*已用 70.00%/)
 })
 
@@ -79,7 +96,7 @@ test('full-length PNG includes events and the last rows outside the visible area
   await png([formatSection({...section,cycles},true)],{summary:true,balance:false,rate:false},'按周期','')
   assert.equal(strokes.length,0)
   assert.ok(texts.some(v=>v.text==='99.00%'))
-  assert.ok(texts.some(v=>v.text==='周期重置记录'))
+  assert.ok(texts.some(v=>v.text==='周期明细'))
   assert.ok(canvas.height<=16000)
   assert.ok(texts.at(-1).y<canvas.height)
 })

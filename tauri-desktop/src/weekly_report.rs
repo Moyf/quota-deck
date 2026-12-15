@@ -107,11 +107,12 @@ fn sections(
             let cycles: Vec<_> = data
                 .cycles
                 .iter()
-                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"reset":c.reset}))
+                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"reset":c.reset,"complete":c.complete}))
                 .collect();
             Some(json!({
                 "title": title, "range": interval, "start": span.start, "end": span.end,
-                "days": days, "balance": balance, "rate": rates, "cycles": cycles
+                "days": days, "balance": balance, "rate": rates, "cycles": cycles,
+                "averageCycleUsage": data.average_cycle_usage()
             }))
         })
         .collect()
@@ -420,6 +421,8 @@ mod tests {
         assert_eq!(section["cycles"][0]["end"], reset - 600_000);
         assert_eq!(section["cycles"][1]["used"], 70.);
         assert_eq!(section["cycles"][1]["reset"], true);
+        assert!(section["averageCycleUsage"].is_null());
+        assert_eq!(section["cycles"][0]["complete"], false);
         let days = section["days"].as_array().unwrap();
         assert_eq!(
             days.iter().filter_map(|d| d["used"].as_f64()).sum::<f64>(),

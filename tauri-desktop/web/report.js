@@ -14,9 +14,9 @@ const chartHeight = 105
 const seriesNames = {balance:'余额',rate:'消耗速率'}
 
 function formatSection(section, byCycle) {
-  const events = section.cycles.filter(c => c.reset).map(c => ({
-    date: timestamp(c.start), at: c.start,
-    label: '截至 '+timestamp(c.end)+' 已用 '+percent(c.used)
+  const events = section.cycles.filter(c => c.reset || c.complete).map(c => ({
+    date: (c.reset?'重置 ':'首采 ')+timestamp(c.start), at: c.start, reset:c.reset,
+    label: '截至 '+timestamp(c.end)+' 已用 '+percent(c.used)+(c.complete?'':'（未计入均值）')
   }))
   const data = byCycle ? section.cycles : section.days
   const measured = data.filter(row => Number.isFinite(row.used))
@@ -30,7 +30,7 @@ function formatSection(section, byCycle) {
     detail: byCycle ? timestamp(row.end) : percent(row.rate)
   }))
   const columns = byCycle ? ['首次采样','','周期已用','末次采样'] : ['日期','','实耗','每小时均耗']
-  return {...section, byCycle, events, rows, columns, total}
+  return {...section, byCycle, events, rows, columns, total, average:percent(section.averageCycleUsage)}
 }
 
 // Both outputs use the same data-space transforms. Separate runs never get a
@@ -116,17 +116,21 @@ function render(section, main, observer) {
   const { title, range, total, events, columns, rows, byCycle } = section
   const card = append(main,'section')
   const heading = append(card,'h2',title)
-  if (total !== null) {
-    const stat = append(heading,'strong')
-    append(stat,'small','连续采样实耗')
-    stat.append(total)
+  const stats = append(heading,'span')
+  stats.className = 'stats'
+  function metric(label,value) {
+    const stat = append(stats,'strong')
+    append(stat,'small',label)
+    stat.append(value)
+    return stat
   }
+  if (total !== null) metric('连续采样实耗',total)
+  metric('每周期平均',section.average).title = '仅统计当前范围内有可靠末次读数的完整周期'
   append(card,'p',range)
   if (events.length) {
     const panel = append(card,'details')
     panel.className = 'events'
-    const line = append(panel,'summary','检测到周期重置')
-    append(line,'time','最近 '+events.at(-1).date)
+    append(panel,'summary','周期明细')
     const list = append(panel,'ul')
     for (const event of events) {
       const item = append(list,'li')
@@ -193,12 +197,15 @@ function csv(sections, selected) {
   for (const s of sections) {
     function line(...cells) { lines.push([s.title,...cells].map(csvCell).join(',')) }
     if (selected.summary) {
+      if (Number.isFinite(s.averageCycleUsage)) {
+        line('每周期平均',date(s.start),date(s.end),s.averageCycleUsage,null,null,null,null,'仅计完整周期')
+      }
       if (s.byCycle) {
-        for (const c of s.cycles) line('周期累计',date(c.start),date(c.end),c.used,null,null,null,null,'截至末次采样')
+        for (const c of s.cycles) line('周期累计',date(c.start),date(c.end),c.used,null,null,null,null,c.complete?'计入均值':'截至末次采样，未计入均值')
       } else {
         for (const d of s.days) line('每日实耗',date(d.start),date(d.end),d.used,d.rate,null,null,null,d.used==null?'无记录':'连续采样')
       }
-      for (const e of s.events) line('周期重置',date(e.at),null,null,null,null,null,null,e.label)
+      for (const e of s.events) line(e.reset?'周期重置':'周期首采',date(e.at),null,null,null,null,null,null,e.label)
     }
     for (const key of Object.keys(seriesNames)) if (selected[key]) {
       s[key].forEach((run,i) => {
@@ -247,8 +254,9 @@ async function png(sections, selected, caption, note) {
   sections.forEach((s,i) => {
     ctx.fillStyle = panel
     ctx.fillRect(20,top,width-40,heights[i])
-    text(s.title,40,top+31,ink,17,'left',370)
-    if (s.total !== null) text('连续采样实耗 '+s.total,width-40,top+31,balance,17,'right',250)
+    text(s.title,40,top+31,ink,17,'left',270)
+    if (s.total !== null) text('连续采样实耗 '+s.total,500,top+31,balance,15,'right',180)
+    text('每周期平均 '+s.average,width-40,top+31,balance,15,'right',166)
     text(s.range,40,top+54,muted,13)
     let y = top+68
     for (const key of Object.keys(seriesNames)) if (selected[key]) {
@@ -259,7 +267,7 @@ async function png(sections, selected, caption, note) {
       y += chartHeight+18
     }
     if (selected.summary) {
-      if (s.events.length) text('周期重置记录',40,y+17,ink)
+      if (s.events.length) text('周期明细',40,y+17,ink)
       y += 22
       for (const event of s.events) {
         text(event.date,40,y+16,muted,13)
