@@ -50,6 +50,7 @@ mod desktop {
         following: AtomicBool,
         pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
+        local_epoch: std::sync::atomic::AtomicU64,
     }
     pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
         let state = app.state::<AppState>();
@@ -152,7 +153,7 @@ mod desktop {
             .lock()
             .map_err(|_| "供应商图表不可用")?
             .retain(|id| {
-                sources
+                (id == crate::charts::AG_ID && !following) || sources
                     .iter()
                     .any(|s| s["id"] == id && (following || s["saved"] == true))
             });
@@ -287,6 +288,45 @@ mod desktop {
         invalidate_source(&app, &id);
         Ok(())
     }
+    // Do not join local discovery into the Codex/GLM refresh. A disabled,
+    // simulated or following window must never collect from the local client.
+    #[tauri::command]
+    async fn refresh_antigravity(
+        window: tauri::WebviewWindow,
+        state: tauri::State<'_, AppState>,
+        smooth_minutes: u16,
+        weighted: quota_deck_forecast::WeightedOptions,
+        interval_minutes: u64,
+    ) -> Result<Value, &'static str> {
+        if window.label() != "main" || smoke_test() || state.following.load(Ordering::Acquire)
+            || state.collector.active().is_none()
+        {
+            return Err("请在主采集窗口启用 Antigravity");
+        }
+        let epoch = state.local_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let result = quota_deck_rust::antigravity::read_quota().await;
+        let (provider, data) = {
+            let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+            if epoch != state.local_epoch.load(Ordering::Acquire)
+                || state.following.load(Ordering::Acquire) || state.collector.active().is_none()
+            {
+                return Err("Antigravity 查询已取消");
+            }
+            let observation = result.inspect_err(|_| cache.remove(charts::AG_ID))?;
+            let mut provider = providers::sample(Ok(observation.data));
+            if observation.scope.is_none() {
+                provider["historyUnavailable"] = json!(true);
+            }
+            let data = charts::record_antigravity(&mut cache, &provider, observation.scope.as_ref(), interval_minutes);
+            (provider, data)
+        };
+        let plots = data.map(|d| charts::supplier(&d, providers::clock(), Options {
+            smooth_minutes, weighted, interval_minutes: interval_minutes.clamp(1,60),
+            ..Default::default()
+        })).unwrap_or_default();
+        Ok(json!({"provider":provider, "charts":plots}))
+    }
+
     #[tauri::command]
     async fn refresh_extra_source(
         smooth_minutes: u16,
@@ -393,6 +433,7 @@ mod desktop {
                 Turn::WaitUntil(at) => (None, Some(at)),
             };
         if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
+            state.local_epoch.fetch_add(1, Ordering::AcqRel);
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
         let mut data = if let Some(lease) = lease {
@@ -492,6 +533,9 @@ mod desktop {
         id: Option<String>,
     ) -> Result<(), &'static str> {
         let mut suppliers = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+        if id.as_deref().is_none_or(|id| id == charts::AG_ID) {
+            state.local_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(id) = id {
             suppliers.remove(&id);
         } else {
@@ -572,6 +616,7 @@ mod desktop {
                 following: AtomicBool::new(false),
                 snapshot: Mutex::default(),
                 suppliers: Mutex::default(),
+                local_epoch: Default::default(),
             })
             .invoke_handler(tauri::generate_handler![
                 refresh,
@@ -610,6 +655,7 @@ mod desktop {
                 authorize_extra_source,
                 clear_extra_source,
                 open_extra_website,
+                refresh_antigravity,
                 refresh_extra_source
             ]);
         #[cfg(not(target_os = "macos"))]

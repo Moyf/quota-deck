@@ -211,6 +211,13 @@ adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   }
   const hourly = options.codex && win.periodMs === 5 * 3600000
   if (hourly) node.dataset.hourly = '1'`)
+// This built-in has four windows, not the custom provider's three.
+adapt("windows.slice(0, expandedExtras.has(id) ? 3 : 1)",
+      "windows.slice(0, id === '_antigravity' ? 4 : expandedExtras.has(id) ? 3 : 1)")
+adapt("function extraFooter(body, id, data) {", "function extraFooter(body, id, data) {\n  if (id === '_antigravity') return")
+adapt("    const windows = data.windows || []", `    if (id === '_antigravity' && provider?.historyUnavailable)
+      body.append(el('div', 'note', '本机客户端未提供可核对的账号标识，仅显示当前额度'))
+    const windows = data.windows || []`)
 adapt("daily: display.daily, chartKinds: display,",
       "daily: state.extraProviders?.find(item => item.id === id)?.dailyWindowIds?.includes(win.id), chartKinds: display,")
 adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
