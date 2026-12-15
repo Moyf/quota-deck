@@ -33,10 +33,12 @@ button:enabled:hover {filter:brightness(1.1)}
 .light button:enabled:hover {filter:brightness(.95)}
 button:disabled {background:var(--line); color:var(--muted); cursor:default}
 :focus-visible {outline:2px solid var(--blue); outline-offset:1px}
-nav {display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:2px; padding:3px;
+nav {display:grid; grid-template-columns:36px 1fr 36px 1fr 1fr; gap:2px; padding:3px;
   border-radius:10px; border:1px solid var(--line); background:var(--panel); margin-top:12px}
 nav button {color:var(--muted); font-size:13px; border-radius:7px; padding:6px 0; background:none; white-space:nowrap}
-nav button:hover {background:var(--subtle)}
+nav button:disabled {background:none; opacity:.35}
+#older,#newer {font-size:21px; line-height:1}
+nav button:enabled:hover {background:var(--subtle)}
 nav button[aria-pressed=true] {color:var(--accent); background:var(--active); font-weight:600}
 output:not(:empty) {display:block; margin-top:8px; font-size:13px; color:var(--muted)}
 main {padding-bottom:14px}
@@ -52,7 +54,12 @@ summary {cursor:pointer; color:var(--ink)}
 .events time {color:var(--muted)}
 .events ul {padding:0; margin:6px 0 0; list-style:none; max-height:150px; overflow:auto}
 .events li {display:flex; justify-content:space-between; gap:6px; padding-block:2px; color:var(--muted)}
-.events li time {white-space:nowrap}
+.events li time {flex-shrink:0}
+.events li span {text-align:right}
+.events time small {display:block; font-size:11px}
+.cycles td:first-child {white-space:normal; min-width:126px}
+.cycles td small {font-size:11px; line-height:1.55}
+.cycles td:last-child {vertical-align:middle}
 .plots {display:grid; gap:10px; margin-top:14px}
 canvas {display:block; width:100%; height:105px}
 table {width:100%; border-collapse:collapse; text-align:right; margin-top:12px; font-size:13px}
@@ -79,11 +86,11 @@ input {accent-color:var(--accent); width:15px; height:15px; margin:0}
   .stats {width:100%; justify-content:space-between; gap:4px 8px}
   .events li {flex-wrap:wrap; gap:2px 8px}
   td.track {width:35%; padding-inline:8px}
-  .cycles .track {width:18%}
+  .cycles .track,.cycles th:nth-child(2) {display:none}
   .cycles {font-size:12px}
 }
 @media(max-width:365px){
-  nav {grid-template-columns:repeat(3,1fr)}
+  nav {grid-template-columns:28px 1fr 28px 1fr 1fr}
   .events time {display:block; float:none}
 }
 @media(max-height:395px) {

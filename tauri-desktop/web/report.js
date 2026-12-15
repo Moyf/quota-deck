@@ -13,23 +13,48 @@ const palette = {
 const chartHeight = 105
 const seriesNames = {balance:'余额',rate:'消耗速率'}
 
+function cycleInfo(c) {
+  const from = timestamp(c.windowStart)
+  const to = c.windowEnd == null ? null : timestamp(c.windowEnd)
+  const closed = c.endKind==='early' || c.endKind==='scheduled'
+  const minutes = closed ? Math.max(0, Math.floor((c.windowEnd-c.windowStart)/60000)) : 0
+  const duration = [Math.floor(minutes/1440)+'天',Math.floor(minutes%1440/60)+'小时',minutes%60+'分']
+    .filter(part=>!part.startsWith('0')).join('') || '不足 1 分钟'
+  let range = from+' — '+to
+  let status = (c.endKind==='early'?'提前结束':'按期结束')+' · '+duration
+  if (c.endKind==='expected') {
+    range = from+' — 预计 '+to
+    status = '进行中'
+  } else if (c.endKind==='uncertain') {
+    range = from+' 起'
+    status = '结束于 '+timestamp(c.end)+' 至 '+to+' 之间'
+  } else if (c.endKind==='outside') {
+    range = from+' 起'
+    status = '跨出所选范围'
+  }
+  const note = c.complete ? status : status+' · 未计入均值'
+  return {range,note}
+}
+
 function formatSection(section, byCycle) {
-  const events = section.cycles.filter(c => c.reset || c.complete).map(c => ({
-    date: (c.reset?'重置 ':'首采 ')+timestamp(c.start), at: c.start, reset:c.reset,
-    label: '截至 '+timestamp(c.end)+' 已用 '+percent(c.used)+(c.complete?'':'（未计入均值）')
-  }))
+  const events = byCycle ? [] : section.cycles.map(c => {
+    const info = cycleInfo(c)
+    return {date:info.range, note:info.note,
+      label:'截至 '+timestamp(c.end)+' 已用 '+percent(c.used)}
+  })
   const data = byCycle ? section.cycles : section.days
   const measured = data.filter(row => Number.isFinite(row.used))
   // The first cycle may include usage before the report range.
   const total = byCycle ? null : measured.length ? percent(measured.reduce((sum,row) => sum+row.used,0)) : '暂无记录'
   const peak = byCycle ? 100 : measured.reduce((max,row) => Math.max(max,row.used),0)
   const rows = data.map(row => ({
+    ...(byCycle ? cycleInfo(row) : {}),
     name: byCycle ? timestamp(row.start) : row.date,
     fraction: !Number.isFinite(row.used) ? null : peak ? row.used / peak : 0,
     used: Number.isFinite(row.used) ? percent(row.used) : '无记录',
     detail: byCycle ? timestamp(row.end) : percent(row.rate)
   }))
-  const columns = byCycle ? ['首次采样','','周期已用','末次采样'] : ['日期','','实耗','每小时均耗']
+  const columns = byCycle ? ['额度周期','','周期已用','首末采样'] : ['日期','','实耗','每小时均耗']
   return {...section, byCycle, events, rows, columns, total, average:percent(section.averageCycleUsage)}
 }
 
@@ -134,7 +159,8 @@ function render(section, main, observer) {
     const list = append(panel,'ul')
     for (const event of events) {
       const item = append(list,'li')
-      append(item,'time',event.date)
+      const period = append(item,'time',event.date)
+      append(period,'small',event.note)
       append(item,'span',event.label)
     }
   }
@@ -163,7 +189,8 @@ function render(section, main, observer) {
   const body = table.createTBody()
   for (const row of rows) {
     const tr = body.insertRow()
-    append(tr,'td',row.name)
+    const cell = append(tr,'td',byCycle ? row.range : row.name)
+    if (byCycle) append(cell,'small',row.note)
     const track = append(tr,'td')
     track.className = 'track'
     if (row.fraction==null) tr.className = 'missing'
@@ -173,7 +200,8 @@ function render(section, main, observer) {
       append(bar,'span').style.width = row.fraction * 100 + '%'
     }
     append(tr,'td',row.used)
-    append(tr,'td',row.detail)
+    const end = append(tr,'td',byCycle ? row.name : row.detail)
+    if (byCycle) append(end,'small',row.detail)
   }
 }
 
@@ -200,12 +228,16 @@ function csv(sections, selected) {
       if (Number.isFinite(s.averageCycleUsage)) {
         line('每周期平均',date(s.start),date(s.end),s.averageCycleUsage,null,null,null,null,'仅计完整周期')
       }
-      if (s.byCycle) {
-        for (const c of s.cycles) line('周期累计',date(c.start),date(c.end),c.used,null,null,null,null,c.complete?'计入均值':'截至末次采样，未计入均值')
-      } else {
+      if (!s.byCycle) {
         for (const d of s.days) line('每日实耗',date(d.start),date(d.end),d.used,d.rate,null,null,null,d.used==null?'无记录':'连续采样')
       }
-      for (const e of s.events) line(e.reset?'周期重置':'周期首采',date(e.at),null,null,null,null,null,null,e.label)
+      for (const c of s.cycles) {
+        const closed = c.endKind==='scheduled' || c.endKind==='early'
+        line('额度周期',date(c.windowStart),closed?date(c.windowEnd):null,null,null,null,null,null,cycleInfo(c).note)
+        if (c.endKind==='uncertain') line('结束区间',date(c.end),date(c.windowEnd),null,null,null,null,null,'边界不确定')
+        if (c.endKind==='expected') line('预计重置',null,date(c.windowEnd),null,null,null,null,null,'进行中')
+        line('周期累计',date(c.start),date(c.end),c.used,null,null,null,null,c.complete?'计入均值':'截至末次采样，未计入均值')
+      }
     }
     for (const key of Object.keys(seriesNames)) if (selected[key]) {
       s[key].forEach((run,i) => {
@@ -218,9 +250,9 @@ function csv(sections, selected) {
   return new TextEncoder().encode('\uFEFF'+lines.join('\r\n')+'\r\n')
 }
 
-const rowHeight = 29
+const lineHeight = s => s.byCycle ? 46 : 29
 function cardHeight(s, selected) {
-  const details = selected.summary ? (s.rows.length+1)*rowHeight + s.events.length*23 + 42 : 0
+  const details = selected.summary ? (s.rows.length+1)*lineHeight(s) + s.events.length*42 + 42 : 0
   const charts = (Number(selected.balance)+Number(selected.rate))*(chartHeight+18)
   return 86 + details + charts
 }
@@ -267,12 +299,14 @@ async function png(sections, selected, caption, note) {
       y += chartHeight+18
     }
     if (selected.summary) {
-      if (s.events.length) text('周期明细',40,y+17,ink)
+      const rowHeight = lineHeight(s)
+      if (s.events.length || s.byCycle) text('周期明细',40,y+17,ink)
       y += 22
       for (const event of s.events) {
-        text(event.date,40,y+16,muted,13)
-        text(event.label,width-40,y+16,muted,13,'right')
-        y += 23
+        text(event.date,40,y+16,ink,13,'left',345)
+        text(event.note,40,y+33,muted,12)
+        text(event.label,width-40,y+16,muted,13,'right',285)
+        y += 42
       }
       y += 10
       const usedX = width-172
@@ -280,10 +314,14 @@ async function png(sections, selected, caption, note) {
       text(s.columns[2],usedX,y+17,muted,13,'right')
       text(s.columns[3],width-40,y+17,muted,13,'right')
       y += rowHeight
-      const barX = s.byCycle?160:120
+      const barX = s.byCycle?318:120
       for (const row of s.rows) {
         const color = row.fraction==null?muted:ink
-        text(row.name,40,y+17,color,14,'left',barX-52)
+        text(s.byCycle?row.range:row.name,40,y+17,color,14,'left',barX-52)
+        if (s.byCycle) {
+          text(row.note,40,y+35,muted,12,'left',usedX-55)
+          text(row.name,width-40,y+17,muted,12,'right',118)
+        }
         if (row.fraction!=null) {
           const w = usedX-barX-116
           ctx.fillStyle = grid
@@ -292,7 +330,7 @@ async function png(sections, selected, caption, note) {
           ctx.fillRect(barX,y+9,w*row.fraction,6)
         }
         text(row.used,usedX,y+17,color,14,'right',110)
-        text(row.detail,width-40,y+17,color,14,'right',118)
+        text(row.detail,width-40,y+(s.byCycle?35:17),color,14,'right',118)
         y += rowHeight
       }
     }
@@ -308,7 +346,9 @@ function startReport() {
   const get = selector => document.querySelector(selector)
   const main = get('main'), status = get('output'), dialog = get('dialog')
   const open = get('#export'), save = get('#save'), csvButton = get('#csv')
-  const tabs = [...document.querySelectorAll('nav button')]
+  const tabs = [...document.querySelectorAll('nav [data-range]')]
+  const older = get('#older'), newer = get('#newer')
+  let week = 1
   const checks = [...dialog.querySelectorAll('input')]
   const observer = new ResizeObserver(entries => {
     for (const {target,contentRect} of entries) if (target.isConnected && contentRect.width>0) target.draw(contentRect.width)
@@ -325,14 +365,18 @@ function startReport() {
     document.documentElement.classList.toggle('light',light)
     observer.disconnect()
     if (dialog.open) dialog.close()
+    const weekly = range.startsWith('week')
+    older.disabled = week===8
+    newer.disabled = week===1
     for (const tab of tabs) {
-      const selected = tab.dataset.range===range
+      if (tab.dataset.range==='week') tab.textContent = week===1 ? '上周' : week+' 周前'
+      const selected = tab.dataset.range===(weekly?'week':range)
       tab.setAttribute('aria-pressed',String(selected))
       if (selected) caption = tab.textContent
     }
     note = byCycle
-      ? '近 30 天内各周期的末次已用读数。断采后，旧周期的最终用量可能未知。'
-      : (range.startsWith('week') ? '从各窗口本期起点向前分周，最多回看 30 天。' : '近 30 天。')+
+      ? '近 8 周 · 按实际周期列出末次读数。断采后最终用量可能未知。'
+      : (range.startsWith('week') ? '从各窗口本期起点向前分周，最多回看 8 周。' : '近 30 天。')+
         '每日实耗仅计连续采样。'
     sections = []
     main.replaceChildren()
@@ -376,7 +420,13 @@ function startReport() {
       sync()
     }
   }
-  for (const tab of tabs) tab.addEventListener('click',()=>load(tab.dataset.range))
+  function page(n) {
+    week = Math.max(1,Math.min(8,n))
+    return load('week'+week)
+  }
+  older.addEventListener('click',()=>page(week+1))
+  newer.addEventListener('click',()=>page(week-1))
+  for (const tab of tabs) tab.addEventListener('click',()=>tab.dataset.range==='week'?page(week):load(tab.dataset.range))
   for (const check of checks) check.addEventListener('change',sync)
   open.addEventListener('click',()=>{
     get('#export-range').textContent = caption+' · 全部 '+sections.length+' 个额度窗口'
@@ -387,7 +437,7 @@ function startReport() {
   csvButton.addEventListener('click',()=>saveReport('CSV'))
   window.loadReport = options => {
     preferences = options
-    return load('week1')
+    return page(options.week||1)
   }
   window.loadReport(window.reportPreferences)
 }

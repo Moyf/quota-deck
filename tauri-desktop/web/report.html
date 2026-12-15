@@ -18,10 +18,9 @@
       </button>
     </div>
     <nav aria-label="统计范围">
-      <button data-range="week1" aria-pressed="true">上周</button>
-      <button data-range="week2" aria-pressed="false">2 周前</button>
-      <button data-range="week3" aria-pressed="false">3 周前</button>
-      <button data-range="week4" aria-pressed="false">4 周前</button>
+      <button id="older" aria-label="前一周" title="前一周">‹</button>
+      <button data-range="week" aria-pressed="true">上周</button>
+      <button id="newer" aria-label="后一周" title="后一周" disabled>›</button>
       <button data-range="month" aria-pressed="false">近 30 天</button>
       <button data-range="cycles" aria-pressed="false">按周期</button>
     </nav>
@@ -33,7 +32,7 @@
     <p id="export-range"></p>
     <fieldset>
       <legend>选择导出内容</legend>
-      <label><input type="checkbox" value="summary" checked>用量表与周期重置记录</label>
+      <label><input type="checkbox" value="summary" checked>用量表与周期明细</label>
       <label><input type="checkbox" value="balance">余额曲线</label>
       <label><input type="checkbox" value="rate">消耗速率曲线</label>
     </fieldset>

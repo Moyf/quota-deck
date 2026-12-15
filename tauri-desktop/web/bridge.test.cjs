@@ -461,6 +461,7 @@ test('widget and tray select the same week range without refreshing or replacing
   assert.equal((await bridge.state()).weeklyView,'week')
   await native.get('quota-action')({payload:'weeklyReport'})
   assert.equal(calls.at(-1)[0],'open_weekly_report')
+  assert.equal(calls.at(-1)[1].week,1)
   assert.deepEqual((await bridge.state()).charts,before.charts)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
@@ -1065,7 +1066,7 @@ test('unauthorized custom network stays direct when unreadable; stale tests cann
 
 test('weekly arrows are bounded, local and keep the most recent request on rapid clicks',async()=>{
   const pending=[]
-  const {bridge,live,calls}=mock((name,args)=>{
+  const {bridge,live,calls,native}=mock((name,args)=>{
     if(name==='refresh')return {providers:{},weeklyDepth:2}
     if(name==='codex_charts')return new Promise(resolve=>pending.push({resolve,offset:args.weeklyOffset}))
     return []
@@ -1087,6 +1088,8 @@ test('weekly arrows are bounded, local and keep the most recent request on rapid
   pending[0].resolve([{weekOffset:1,lastWeek:true}])
   await tick()
   assert.equal((await bridge.state()).charts[0].weekOffset,2)
+  await native.get('quota-action')({payload:'weeklyReport'})
+  assert.equal(calls.at(-1)[1].week,2)
   bridge.stepWeek(-1)
   pending[2].resolve([{weekOffset:1,lastWeek:true}])
   await tick()

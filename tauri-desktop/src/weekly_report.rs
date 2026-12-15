@@ -5,7 +5,9 @@ use quota_deck_forecast::WeightedOptions;
 use quota_model::{
     calendar::report_day_segments_with,
     history::{Span, WEEK},
-    rate, Meter,
+    rate,
+    report::{Cycle, CycleEnd},
+    Meter,
 };
 use serde_json::{json, Value};
 
@@ -14,6 +16,32 @@ fn local(time: u64) -> Option<DateTime<Local>> {
 }
 
 fn report_span(meter: &Meter, now: u64, range: &str) -> Option<Span> {
+    if range == "cycles" {
+        return Some(Span {
+            start: now.saturating_sub(8 * WEEK),
+            end: now,
+            previous: false,
+        });
+    }
+    if let Some(value) = range.strip_prefix("week") {
+        let week = match value.as_bytes() {
+            [digit @ b'1'..=b'8'] => u64::from(*digit - b'0'),
+            _ => return None,
+        };
+        let end = meter
+            .reset_at?
+            .checked_sub(meter.period_ms?)?
+            .min(now)
+            .checked_sub((week - 1) * WEEK)?;
+        return Some(Span {
+            start: end.checked_sub(WEEK)?,
+            end,
+            previous: true,
+        });
+    }
+    if range != "month" {
+        return None;
+    }
     // Calendar dates, including today. The first local midnight may be
     // ambiguous or missing in regions with a daylight-saving transition.
     let day = local(now)?.date_naive().checked_sub_days(Days::new(29))?;
@@ -26,33 +54,23 @@ fn report_span(meter: &Meter, now: u64, range: &str) -> Option<Span> {
         .timestamp_millis()
         .try_into()
         .ok()?;
-    let span = match range {
-        "month" | "cycles" => Span {
-            start: lower,
-            end: now,
-            previous: false,
-        },
-        "week1" | "week2" | "week3" | "week4" => {
-            let offset = match range {
-                "week2" => 1,
-                "week3" => 2,
-                "week4" => 3,
-                _ => 0,
-            };
-            let end = meter
-                .reset_at?
-                .checked_sub(meter.period_ms?)?
-                .min(now)
-                .checked_sub(offset * WEEK)?;
-            Span {
-                start: end.checked_sub(WEEK)?.max(lower),
-                end,
-                previous: true,
-            }
-        }
-        _ => return None,
+    (lower < now).then_some(Span {
+        start: lower,
+        end: now,
+        previous: false,
+    })
+}
+
+fn cycle_row(c: &Cycle) -> Value {
+    let (kind, end) = match c.window_end {
+        CycleEnd::Scheduled(t) => ("scheduled", Some(t)),
+        CycleEnd::Early(t) => ("early", Some(t)),
+        CycleEnd::Expected(t) => ("expected", Some(t)),
+        CycleEnd::Between { by, .. } => ("uncertain", Some(by)),
+        CycleEnd::OutsidePage => ("outside", None),
     };
-    (span.start < span.end).then_some(span)
+    json!({"start":c.start,"end":c.end,"used":c.used,"complete":c.complete,
+           "windowStart":c.window_start,"windowEnd":end,"endKind":kind,"reset":c.reset})
 }
 
 fn sections(
@@ -104,11 +122,7 @@ fn sections(
                 .collect();
             let rates =
                 rate::measured_rates_tuned(&data.runs, smooth_minutes, weighted.rate_radius);
-            let cycles: Vec<_> = data
-                .cycles
-                .iter()
-                .map(|c| json!({"start":c.start,"end":c.end,"used":c.used,"reset":c.reset,"complete":c.complete}))
-                .collect();
+            let cycles: Vec<_> = data.cycles.iter().map(cycle_row).collect();
             Some(json!({
                 "title": title, "range": interval, "start": span.start, "end": span.end,
                 "days": days, "balance": balance, "rate": rates, "cycles": cycles,
@@ -128,11 +142,12 @@ pub async fn open_weekly_report(
     smooth_minutes: u16,
     weighted: WeightedOptions,
     light: bool,
+    week: u8,
 ) -> Result<(), &'static str> {
     if window.label() != "main" {
         return Err("请从主窗口打开用量历史");
     }
-    let prefs = json!({"light":light,"smoothMinutes":smooth_minutes.min(240),"weighted":weighted});
+    let prefs = json!({"week":week.clamp(1,8),"light":light,"smoothMinutes":smooth_minutes.min(240),"weighted":weighted});
     let pinned = window.is_always_on_top().unwrap_or(false);
     if let Some(report) = window.get_webview_window("report") {
         let _ = report.set_always_on_top(pinned);
@@ -421,6 +436,10 @@ mod tests {
         assert_eq!(section["cycles"][0]["end"], reset - 600_000);
         assert_eq!(section["cycles"][1]["used"], 70.);
         assert_eq!(section["cycles"][1]["reset"], true);
+        assert_eq!(section["cycles"][1]["windowStart"], reset);
+        assert_eq!(section["cycles"][1]["start"], reset + 600_000);
+        assert_eq!(section["cycles"][1]["endKind"], "expected");
+        assert_eq!(section["cycles"][1]["windowEnd"], reset + WEEK);
         assert!(section["averageCycleUsage"].is_null());
         assert_eq!(section["cycles"][0]["complete"], false);
         let days = section["days"].as_array().unwrap();
@@ -444,13 +463,22 @@ mod tests {
         let span = |r| report_span(&meter, now, r).unwrap();
         assert_eq!(span("week1").start, span("week2").end);
         assert_eq!(span("week4").start, now - 3_600_000 - 4 * WEEK);
-        assert_eq!(span("cycles"), span("month"));
+        assert_eq!(span("cycles").duration(), 8 * WEEK);
+        assert_eq!(span("week8").start, now - 3_600_000 - 8 * WEEK);
+        for i in 1..8 {
+            assert_eq!(
+                span(&format!("week{i}")).start,
+                span(&format!("week{}", i + 1)).end
+            );
+        }
         assert_eq!(
             (local(now).unwrap().date_naive() - local(span("month").start).unwrap().date_naive())
                 .num_days(),
             29
         );
-        assert!(report_span(&meter, now, "week5").is_none());
+        for r in ["week0", "week9", "week01", "week"] {
+            assert!(report_span(&meter, now, r).is_none());
+        }
     }
 
     #[test]

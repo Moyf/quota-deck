@@ -11,7 +11,10 @@ const section = {
   title:'每周', range:'11-01 至 12-01', start, end:start+hour*24*30,
   days:[{date:'11-01', used:0, rate:0}, {date:'11-02', used:null, rate:null}, {date:'11-03',used:120,rate:6}]
     .map((day,i)=>({...day,start:start+i*hour*24,end:start+(i+1)*hour*24})),
-  cycles:[{start,end:start,used:80,reset:false},{start:start+hour,end:start+hour*2,used:70,reset:true}],
+  cycles:[
+    {start,end:start,used:80,windowStart:start-hour,windowEnd:start+hour/2,endKind:'early'},
+    {start:start+hour,end:start+hour*2,used:70,windowStart:start+hour/2,windowEnd:start+hour*168.5,endKind:'expected'}
+  ],
   balance:[[[start,100],[start+hour,90]],[[start+hour*4,75],[start+hour*5,65]]],
   rate:[[[start,0],[start+hour,10]],[[start+hour*5,6]]]
 }
@@ -31,7 +34,7 @@ function api() {
   return {...scope,canvas,texts,strokes,points}
 }
 
-test('lists only detected resets and distinguishes zero from a gap',()=>{
+test('lists observed periods and distinguishes zero from a gap',()=>{
   const {formatSection}=api()
   const view=formatSection(section,false)
   assert.equal(view.total,'120.00%')
@@ -39,9 +42,10 @@ test('lists only detected resets and distinguishes zero from a gap',()=>{
   assert.equal(view.rows[1].used,'无记录')
   assert.equal(view.rows[1].fraction,null)
   assert.equal(view.rows[2].fraction,1)
-  assert.equal(view.events.length,1)
-  assert.equal(view.events[0].at,start+hour)
-  assert.match(view.events[0].label,/已用 70.00%/)
+  assert.equal(view.events.length,2)
+  assert.match(view.events[0].note,/提前结束 · 1小时30分/)
+  assert.match(view.events[1].label,/已用 70.00%/)
+  assert.match(view.events[1].date,/预计/)
   const cycles=formatSection(section,true)
   assert.equal(cycles.rows[0].detail,cycles.rows[0].name)
   assert.equal(cycles.rows[0].used,'80.00%')
@@ -64,7 +68,7 @@ test('the header and exports use the per-window average, independent of daily to
   assert.ok(texts.some(v=>v.text==='每周期平均 75.00%'))
   const output=new TextDecoder().decode(csv([view],selected))
   assert.match(output,/"每周期平均".*,75,.*"仅计完整周期"/)
-  assert.match(output,/"周期首采".*80.00%/)
+  assert.match(output,/"周期累计".*,80,/)
 })
 
 test('cycle PNG and CSV keep the last counter without summing across boundaries',async()=>{
@@ -75,9 +79,21 @@ test('cycle PNG and CSV keep the last counter without summing across boundaries'
   assert.ok(texts.some(v=>v.text==='70.00%'))
   assert.ok(!texts.some(v=>v.text.includes('150.00%')))
   const rows=new TextDecoder().decode(csv(report,selected)).trim().split('\r\n')
-  assert.match(rows[1],/"周期累计".*,80,.*"截至末次采样，未计入均值"/)
-  assert.match(rows[2],/"周期累计".*,70,.*"截至末次采样，未计入均值"/)
-  assert.match(rows[3],/"周期重置".*已用 70.00%/)
+  assert.match(rows[1],/"额度周期".*提前结束/)
+  assert.match(rows[2],/"周期累计".*,80,.*"截至末次采样，未计入均值"/)
+  assert.match(rows[4],/"预计重置"/)
+  assert.match(rows[5],/"周期累计".*,70,.*"截至末次采样，未计入均值"/)
+  assert.ok(texts.some(v=>v.text.includes('提前结束')))
+  assert.ok(texts.some(v=>v.text.includes('预计')))
+})
+
+test('uncertain boundaries stay intervals in the cycle view and exported records',()=>{
+  const {formatSection,csv}=api()
+  const report=formatSection({...section,cycles:[{...section.cycles[0],endKind:'uncertain'}]},true)
+  assert.match(report.rows[0].note,/之间/)
+  const rows=new TextDecoder().decode(csv([report],{summary:true})).split('\r\n')
+  assert.match(rows[1],/"额度周期","[^"]+",,/)
+  assert.match(rows[2],/"结束区间","[^"]+","[^"]+"/)
 })
 
 test('PNG honors the chosen layers and preserves gaps and isolated samples',async()=>{
@@ -92,7 +108,7 @@ test('PNG honors the chosen layers and preserves gaps and isolated samples',asyn
 
 test('full-length PNG includes events and the last rows outside the visible area',async()=>{
   const {formatSection,png,canvas,texts,strokes}=api()
-  const cycles = Array.from({length:144},(_,i)=>({start:start+i*hour*5,end:start+(i+1)*hour*5,used:i===143?99:20,reset:true}))
+  const cycles = Array.from({length:269},(_,i)=>({start:start+i*hour*5,end:start+(i+1)*hour*5,used:i===268?99:20,windowStart:start+i*hour*5,windowEnd:start+(i+1)*hour*5,endKind:'scheduled'}))
   await png([formatSection({...section,cycles},true)],{summary:true,balance:false,rate:false},'按周期','')
   assert.equal(strokes.length,0)
   assert.ok(texts.some(v=>v.text==='99.00%'))
