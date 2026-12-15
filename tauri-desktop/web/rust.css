@@ -22,7 +22,12 @@
 .settings .app-actions [data-key="inherit"] {margin-right:auto}
 .settings .provider-info .actions {justify-content:flex-end}
 .settings dialog[data-kind="editor"] h3 {font-size:14px;margin:16px 0 8px}
-.settings dialog[data-kind="editor"] input[type="checkbox"] {justify-self:start;margin:0}
+.settings dialog[data-kind="editor"] label:has(> input[type="checkbox"]) {
+  display:flex;width:fit-content;min-height:24px;cursor:pointer;
+}
+.settings dialog[data-kind="editor"] input[type="checkbox"] {
+  order:-1;flex:none;margin:0;accent-color:var(--green);cursor:pointer;
+}
 @media (max-width:380px) {
   .settings .range-control {grid-template-columns:minmax(0,1fr) 24px 84px;row-gap:0}
   .settings .range-control .slider {grid-column:1/-1;grid-row:2}

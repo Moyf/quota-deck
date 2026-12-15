@@ -113,7 +113,19 @@ struct Endpoint {
     fingerprint: [u8; 32],
 }
 async fn endpoint(s: &Source<'_>) -> Result<Endpoint, &'static str> {
-    let url = reqwest::Url::parse(s.url).map_err(|_| "供应商地址无效")?;
+    let mut url = reqwest::Url::parse(s.url).map_err(|_| "供应商地址无效")?;
+    if s.loopback {
+        // The literal host and explicit port were checked before parsing.
+        // Pin localhost to IPv4 without using DNS, proxies or the hosts file.
+        url.set_host(Some("127.0.0.1"))
+            .map_err(|_| "本机地址无效")?;
+        let addresses = vec![Ipv4Addr::LOCALHOST];
+        return Ok(Endpoint {
+            url,
+            fingerprint: fingerprint(&addresses),
+            addresses,
+        });
+    }
     let host = url
         .host_str()
         .filter(|h| h.contains('.') && h.parse::<IpAddr>().is_err())
@@ -281,6 +293,9 @@ impl ExtraService {
         if s.revision != revision {
             return Err(REAUTHORIZE);
         }
+        if s.loopback {
+            return Err("本机接口只支持直连");
+        }
         Ok(ExtraRoute::new(&s.request_identity()))
     }
 
@@ -314,7 +329,7 @@ impl ExtraService {
     ) -> Result<(), &'static str> {
         // Only return success or a static error. Never cache, adopt a new DNS
         // set, revoke a credential, or save a route during a network probe.
-        self.query(profile, id, revision, Some(draft))
+        self.query(profile, id, revision, Some(draft), false)
             .await
             .map(|_| ())
     }
@@ -325,7 +340,16 @@ impl ExtraService {
         id: &str,
         revision: &str,
     ) -> Result<Value, &'static str> {
-        self.query(profile, id, revision, None).await
+        self.query(profile, id, revision, None, false).await
+    }
+
+    pub async fn refresh_manual(
+        &self,
+        profile: &Path,
+        id: &str,
+        revision: &str,
+    ) -> Result<Value, &'static str> {
+        self.query(profile, id, revision, None, true).await
     }
 
     async fn query(
@@ -334,6 +358,7 @@ impl ExtraService {
         id: &str,
         revision: &str,
         draft: Option<&Value>,
+        manual: bool,
     ) -> Result<Value, &'static str> {
         let name = target(id)?;
         let l = self.lock(id)?;
@@ -344,7 +369,14 @@ impl ExtraService {
             return Err(REAUTHORIZE);
         }
         let rev = s.request_identity();
-        let route = ExtraRoute::new(&rev).resolve(profile, draft)?;
+        let route = if s.loopback {
+            if draft.is_some() {
+                return Err("本机接口只支持直连");
+            }
+            Route::Direct
+        } else {
+            ExtraRoute::new(&rev).resolve(profile, draft)?
+        };
         let revoke_if_collecting = |err| {
             if draft.is_none() {
                 credentials::clear(&name).map_err(|_| err)?;
@@ -379,21 +411,27 @@ impl ExtraService {
             Route::Auto => return Err("自定义供应商不支持自动代理"),
             Route::Direct => {
                 let host = end.url.host_str().ok_or("供应商地址无效")?;
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(12))
-                    .https_only(true)
+                let mut client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(if s.loopback { 38 } else { 12 }))
+                    .https_only(!s.loopback)
                     .no_proxy()
                     .no_gzip()
                     .no_brotli()
                     .no_deflate()
                     .no_zstd()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resolve(host, SocketAddr::from((end.addresses[0], 443)))
+                    .redirect(reqwest::redirect::Policy::none());
+                if !s.loopback {
+                    client = client.resolve(host, SocketAddr::from((end.addresses[0], 443)));
+                }
+                let mut request = client
                     .build()
-                    .map_err(|_| "供应商连接不可用")?;
+                    .map_err(|_| "供应商连接不可用")?
+                    .get(end.url.clone());
+                if s.loopback && manual {
+                    request = request.header("Cache-Control", "no-cache");
+                }
                 providers::fetch_with_encoding_policy(
-                    client
-                        .get(end.url.clone())
+                    request
                         .header(s.header, header)
                         .header("Accept", "application/json")
                         .header("Accept-Encoding", "identity"),
@@ -408,7 +446,9 @@ impl ExtraService {
             }
             return Err("配置已更新，本次结果不再使用");
         }
-        let mut data = s.map(&response?, providers::clock())?;
+        let response = response?;
+        let now = providers::clock();
+        let mut data = s.map(&response, now)?;
         // Only these labels originate in the untrusted response; never echo an
         // accidentally reflected credential in them. Leave fixed window IDs alone.
         let redact = |r: &mut Value| {
@@ -431,13 +471,94 @@ impl ExtraService {
                 }
             }
         }
-        Ok(json!({"source":s.meta(),"provider":providers::sample(Ok(data))}))
+        let mut provider = providers::sample(Ok(data));
+        if s.loopback {
+            if let Some(at) = response.get("sampledAtMs") {
+                let at = at
+                    .as_u64()
+                    .filter(|t| *t > 0 && *t <= providers::clock())
+                    .ok_or("本机接口采集时间无效")?;
+                provider["dataAt"] = json!(at);
+                if response["stale"] == true {
+                    provider["stale"] = json!(true);
+                    provider["error"] = json!("本机采集未更新");
+                }
+            }
+        }
+        let mut result = json!({"source":s.meta(),"provider":provider});
+        if s.loopback {
+            if let Some(rows) = local_history(&response, &result["provider"]) {
+                result["samples"] = Value::Array(rows);
+            }
+        }
+        Ok(result)
     }
+}
+
+// Only numeric, in-cycle observations can enter the native chart cache.
+// Fall back to polling history if the optional series is malformed.
+fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
+    let points = response.get("usageHistory")?.as_array()?;
+    let [window] = provider["data"]["windows"].as_array()?.as_slice() else {
+        return None;
+    };
+    let now = provider["dataAt"].as_u64()?;
+    let end = window["resetAt"].as_f64()? as u64;
+    let start = end.checked_sub(window["periodMs"].as_f64()? as u64)?;
+    if window["id"] != "primary" || !(start..end).contains(&now)
+        || points.is_empty() || points.len() > 2015 {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(points.len() + 1);
+    let mut earliest = start;
+    let mut interval = 1_800_000;
+    for pair in points {
+        let [time, used] = pair.as_array()?.as_slice() else { return None };
+        let time = time.as_u64().filter(|t| (earliest..now).contains(t))?;
+        let used = used.as_f64().filter(|v| (0.0..=100.0).contains(v))?;
+        if !rows.is_empty() {
+            interval = (time - (earliest - 1)).min(3_600_000);
+        }
+        earliest = time + 1;
+        let mut meter = window.clone();
+        meter["usedPercent"] = json!(used);
+        rows.push(json!({"timestampMs":time,"sampleIntervalMs":interval,
+            "data":{"windows":[meter]}}));
+    }
+    rows.push(json!({"timestampMs":now,"sampleIntervalMs":interval,
+        "data":{"windows":[window]}}));
+    Some(rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_samples_are_bounded_and_end_with_the_live_measurement() {
+        let provider = json!({"dataAt":300,"data":{"windows":[{"id":"primary",
+            "periodMs":300.0,"resetAt":400.0,"usedPercent":3}]}});
+        let rows = local_history(&json!({"usageHistory":[[100,0],[200,2]]}), &provider).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["timestampMs"], 300);
+        assert_eq!(rows[2]["data"]["windows"][0]["usedPercent"], 3);
+        for bad in [json!([[99,0]]), json!([[300,0]]), json!([[100,0],[100,1]]),
+                    json!([[100,101]]), json!([[150,"private"]])] {
+            assert!(local_history(&json!({"usageHistory":bad}), &provider).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_is_pinned_without_dns() {
+        let cfg = json!({"id":"test","name":"Test","auth":{"env":"TEST_KEY","header":"X-API-Key"},
+            "request":{"allowLocal":true,"url":"http://localhost:18765/test"},
+            "slots":[{"id":"primary","label":"Sample","used":{"path":["used"],"unit":"percent"}}]});
+        let s = custom_source::parse(&cfg).unwrap();
+        let e = endpoint(&s).await.unwrap();
+        assert_eq!(e.addresses, [Ipv4Addr::LOCALHOST]);
+        assert_eq!(e.url.as_str(), "http://127.0.0.1:18765/test");
+        assert!(checked_ips([Ipv4Addr::LOCALHOST].into_iter(), true).is_err());
+    }
+
     #[test]
     fn consent_requires_same_revision_and_normalized_dns_set() {
         let a = Ipv4Addr::new(8, 8, 8, 8);

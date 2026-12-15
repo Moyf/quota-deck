@@ -294,6 +294,7 @@ mod desktop {
         show_balance: bool,
         show_rate: bool,
         interval_minutes: u64,
+        manual: Option<bool>,
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
         id: String,
@@ -307,14 +308,19 @@ mod desktop {
             .collector
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
-        let result =
-            quota_app::refresh::custom(&service, &profile_dir(&app)?, &id, &revision).await;
+        let profile = profile_dir(&app)?;
+        let result = if manual == Some(true) {
+            service.refresh_manual(&profile, &id, &revision).await
+        } else {
+            quota_app::refresh::custom(&service, &profile, &id, &revision).await
+        };
         match &result {
             Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
             Err(_) => lease.forget(&id),
         }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
+        let samples = result.as_object_mut().and_then(|r| r.remove("samples"));
         if !show_balance && !show_rate {
             cache.remove(&id);
             result["charts"] = json!([]);
@@ -322,7 +328,10 @@ mod desktop {
         }
         let mut source = result["source"].clone();
         source["display"] = json!({"balance":show_balance, "rate":show_rate});
-        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        let dataset = cache.record_with_samples(
+            &source, &result["provider"], interval_minutes,
+            samples.as_ref().and_then(Value::as_array).map(Vec::as_slice),
+        );
         drop(cache);
         result["charts"] = json!(
             dataset

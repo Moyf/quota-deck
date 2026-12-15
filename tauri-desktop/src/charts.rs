@@ -185,6 +185,26 @@ mod tests {
     }
 
     #[test]
+    fn custom_month_has_balance_and_rate() {
+        let start = 1_800_000_000_000u64;
+        let period = 31 * 86_400_000u64;
+        let rows: Vec<_> = (0..=330u64).map(|i| {
+            json!({"timestampMs":start+i*1_800_000,"sampleIntervalMs":1_800_000,
+                "data":{"windows":[{"id":"primary","label":"Quota","periodMs":period as f64,
+                "resetAt":(start+period) as f64,"usedPercent":i as f64/250.0}]}})
+        }).collect();
+        let now = start + 330 * 1_800_000;
+        let provider = json!({"dataAt":now,"data":rows[330]["data"]});
+        let dataset = Dataset::custom(&provider, &rows);
+        let charts = series(dataset.analyze(now, Options::default()));
+        assert_eq!(charts.len(), 1);
+        assert_eq!(charts[0]["start"], start);
+        assert_eq!(charts[0]["end"], start + period);
+        assert!(!charts[0]["balance"].as_array().unwrap().is_empty());
+        assert!(!charts[0]["rate"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn shared_rates_daily_usage_and_guides_are_independent() {
         let now = 1_800_000_000_000u64;
         let data = |i: u64| {

@@ -59,7 +59,7 @@ if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 
 ## 添加自定义供应商
 
-支持通过一次 **HTTPS GET** 返回 JSON、并使用固定认证请求头的额度接口，无需编写代码。
+自定义供应商通过 GET 请求读取 JSON，使用固定认证请求头。默认要求 HTTPS 域名。Tauri 版也可显式启用[本机 HTTP 接口](#本机-http-接口)。
 
 1. 在「设置 → 供应商」中选择「新增供应商」，填写名称、HTTPS 接口、认证方式和用量字段，按需添加周额度或月额度。选择「保存并核对」。
 2. 点击「核对地址」，确认接口、认证请求头和解析地址都符合预期，再输入 API Key，选择「保存并授权」。**不要把 Key 写进 JSON。**
@@ -88,6 +88,28 @@ if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 ```
 
 更多 JSON 字段示例见[旧版配置指南](examples/README.md)。Tauri 的授权和存储方式见[客户端说明](tauri-desktop/README.md#数据与授权)。
+
+### 本机 HTTP 接口
+
+在 Tauri 版「设置 → 供应商 → 新增供应商」中勾选「本机 HTTP 接口（仅回环直连）」。地址必须使用 `http://127.0.0.1:端口/路径` 或 `http://localhost:端口/路径`，端口范围为 1–65535。请使用服务专属的随机 Key，核对进程和端口后再授权。切勿使用外部服务的凭据。
+
+例如本机服务通过 `X-API-Key` 认证，返回 `{"usage":{"used":25,"total":100}}`。填写已用字段 `usage.used`、总量字段 `usage.total`。高级配置可将以下对象加入 Tauri 数据目录下 `extra-providers.json` 的 `providers` 数组。
+
+```json
+{
+  "id": "local-example",
+  "name": "本机示例",
+  "request": {"url": "http://127.0.0.1:18080/usage", "allowLocal": true},
+  "auth": {"env": "LOCAL_EXAMPLE_KEY", "header": "X-API-Key"},
+  "slots": [{
+    "id": "primary", "label": "用量",
+    "used": {"path": ["usage", "used"], "unit": "count"},
+    "limit": {"path": ["usage", "total"], "unit": "count"}
+  }]
+}
+```
+
+本机接口可选返回顶层 `sampledAtMs`（Unix 毫秒，须为正整数且不晚于本机时间）。读取缓存时沿用真实采集时间，重复时间戳不会增加图表样本。采集失败且有上次快照时，可同时返回原采集时间和 `"stale": true`，挂件会标记旧数据。手动刷新会发送 `Cache-Control: no-cache`，具体更新频率由本机服务控制。
 
 ## 数据与隐私
 
