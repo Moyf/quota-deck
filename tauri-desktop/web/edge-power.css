@@ -9,7 +9,9 @@
 
 #edge-tab[data-power='true'] {
   --foreground: #ffec90;
-  background: linear-gradient(110deg, #454841, #222423 35%, #121516 62%, #383a34);
+  background: linear-gradient(110deg,
+    rgb(69 72 65 / var(--card-alpha)), rgb(34 36 35 / var(--card-alpha)) 35%,
+    rgb(18 21 22 / var(--card-alpha)) 62%, rgb(56 58 52 / var(--card-alpha)));
   border: 1px solid #17140c;
   border-radius: 4px;
   box-shadow: inset 1px 1px #f0d893, inset -1px -1px #8c6227, inset 0 0 0 2px #4a3f2a;
