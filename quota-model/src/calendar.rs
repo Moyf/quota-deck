@@ -24,7 +24,7 @@ pub fn day_segments_with(
     split_days(reset_at, period_ms, now, date_at, 16)
 }
 
-/// History reports may include a whole calendar month and a DST fallback.
+/// History reports may include up to eight weeks of local dates.
 /// The independent single-window chart limit remains one week.
 pub fn report_day_segments_with(
     end: u64,
@@ -32,10 +32,10 @@ pub fn report_day_segments_with(
     now: u64,
     date_at: impl Fn(u64) -> Option<Date>,
 ) -> Option<Vec<DaySegment>> {
-    if !(1..=31 * 24 * HOUR + HOUR).contains(&period_ms) {
+    if !(1..=8 * WEEK).contains(&period_ms) {
         return None;
     }
-    split_days(end, period_ms, now, date_at, 33)
+    split_days(end, period_ms, now, date_at, 58)
 }
 
 fn split_days(
@@ -113,6 +113,7 @@ mod tests {
         assert!(days[31].today);
         assert!(days.windows(2).all(|d| d[0].end_ms == d[1].start_ms));
         assert!(day_segments_with(end, WEEK + 1, start, date).is_none());
-        assert!(report_day_segments_with(end, span + 1, start, date).is_none());
+        assert!(report_day_segments_with(9 * WEEK, 8 * WEEK, end, date).is_some());
+        assert!(report_day_segments_with(9 * WEEK, 8 * WEEK + 1, end, date).is_none());
     }
 }

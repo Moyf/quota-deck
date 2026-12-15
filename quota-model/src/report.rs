@@ -2,7 +2,7 @@
 //! needed only for allocating consumption over time and drawing curves.
 use crate::{
     Meter,
-    history::{Sample, Span, WEEK},
+    history::{BalanceEvent, Sample, Span, WEEK, cycle_change},
     observation::{Observation, Observations},
 };
 
@@ -28,6 +28,9 @@ pub struct Cycle {
     /// First and last samples in the report, not inferred reset times.
     pub start: u64,
     pub end: u64,
+    /// Provider window boundaries, independent of the selected report page.
+    pub window_start: u64,
+    pub window_end: CycleEnd,
     /// False when the first visible sample is already mid-cycle.
     pub reset: bool,
     /// Both boundaries in range, with an official reading near the end.
@@ -36,39 +39,60 @@ pub struct Cycle {
     pub used: f64,
 }
 
-fn starts_cycle(a: &Observation, b: &Observation) -> bool {
-    // Idle deadlines can drift until first use. A new window after expiry
-    // also identifies a reset across a gap, even if already partly used.
-    let advanced = b.reset > a.reset.saturating_add(1_000);
-    let expired = a.reset <= b.time + 1_000;
-    let restarted = a.used > 0. && b.reset.saturating_sub(b.period) + 1_000 >= a.time;
-    (advanced && (expired || restarted)) || (a.used > 0. && b.used == 0.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CycleEnd {
+    Scheduled(u64),
+    Early(u64),
+    Expected(u64),
+    // The next window is already different, but we missed the transition.
+    Between { after: u64, by: u64 },
+    OutsidePage,
 }
 
-fn closed_in_range(last: &Observation, next: Option<&Observation>, limit: u64, gap: f64) -> bool {
-    // Use the next window only as evidence of an early reset, even when its
-    // first sample is beyond the right edge. Never include that sample's usage.
-    let mut end = last.reset;
+fn cycle_end(last: &Observation, next: Option<&Observation>, span: Span, gap: f64) -> CycleEnd {
+    let due = last.reset;
     if let Some(p) = next {
-        if p.period == last.period && p.plan == last.plan && starts_cycle(last, p) {
-            let start = p.reset.saturating_sub(p.period);
-            end = end.min(
-                if p.reset > last.reset && (last.time..=p.time).contains(&start) {
-                    start
-                } else {
-                    p.time
-                },
-            );
-        } else if p.time < end {
-            return false;
+        match cycle_change(last, p) {
+            Some(BalanceEvent::EarlyCycle) => {
+                return CycleEnd::Early(p.reset.saturating_sub(p.period));
+            }
+            Some(BalanceEvent::Scheduled { .. }) => return CycleEnd::Scheduled(due),
+            Some(BalanceEvent::NewCycle) => {
+                return CycleEnd::Between {
+                    after: last.time,
+                    by: due.min(p.time).max(last.time),
+                };
+            }
+            _ if (p.period != last.period || p.plan != last.plan) && p.time < due => {
+                return CycleEnd::Between {
+                    after: last.time,
+                    by: p.time,
+                };
+            }
+            _ if p.time < due => return CycleEnd::OutsidePage,
+            _ => {}
         }
     }
-    // Missing interior samples do not erase cumulative usage. A missing tail
-    // can hide more spending unless the allowance was already exhausted.
-    end <= limit
-        && (last.used == 100.
-            || (last.valid_interval
-                && end.saturating_sub(last.time) <= (last.interval as f64 * gap) as u64))
+    if due <= span.end {
+        if reliable_tail(last, due, gap) {
+            CycleEnd::Scheduled(due)
+        } else {
+            CycleEnd::Between {
+                after: last.time,
+                by: due.max(last.time),
+            }
+        }
+    } else if span.previous {
+        CycleEnd::OutsidePage
+    } else {
+        CycleEnd::Expected(due)
+    }
+}
+
+fn reliable_tail(last: &Observation, end: u64, gap: f64) -> bool {
+    last.used == 100.
+        || (last.valid_interval
+            && end.saturating_sub(last.time) <= (last.interval as f64 * gap) as u64)
 }
 
 /// History from a single already-scoped account. Keep a predecessor for
@@ -98,7 +122,7 @@ pub fn usage_report(
 
     let gap = gap_factor.clamp(1., 5.);
     let first = points.partition_point(|p| p.time < span.start);
-    let mut starts_in_range = false;
+
     for i in first..points.len() {
         let p = points[i];
         if p.time > span.end || (span.previous && p.time == span.end) {
@@ -112,7 +136,7 @@ pub fn usage_report(
             .checked_sub(1)
             .map(|j| points[j])
             .filter(|q| q.period == period && q.plan == p.plan);
-        let reset = same.is_some_and(|q| starts_cycle(q, p));
+        let reset = same.and_then(|q| cycle_change(q, p)).is_some();
         let adjacent = same.is_some_and(|q| {
             q.time >= span.start
                 && q.valid_interval
@@ -123,9 +147,9 @@ pub fn usage_report(
             && !reset
             && same.is_some_and(|q| p.used >= q.used && p.reset.abs_diff(q.reset) <= 1_000);
         if report.cycles.is_empty() || same.is_none() || reset {
-            starts_in_range = p.reset.saturating_sub(period) >= span.start
-                || (reset && same.is_some_and(|q| q.time >= span.start));
             report.cycles.push(Cycle {
+                window_start: p.reset.saturating_sub(period),
+                window_end: CycleEnd::OutsidePage,
                 start: p.time,
                 end: p.time,
                 reset,
@@ -136,8 +160,15 @@ pub fn usage_report(
         let cycle = report.cycles.last_mut().unwrap();
         cycle.end = p.time;
         cycle.used = p.used;
-        cycle.complete =
-            starts_in_range && closed_in_range(p, points.get(i + 1).copied(), span.end, gap);
+        // Do not move the start forward while an unused allowance is sliding.
+        cycle.window_end = cycle_end(p, points.get(i + 1).copied(), span, gap);
+        cycle.complete = cycle.window_start >= span.start
+            && match cycle.window_end {
+                CycleEnd::Scheduled(end) | CycleEnd::Early(end) => {
+                    end <= span.end && reliable_tail(p, end, gap)
+                }
+                _ => false,
+            };
         if !continuous {
             report.runs.push(Vec::new());
         }
@@ -182,7 +213,7 @@ mod tests {
         )
     }
     #[test]
-    fn full_is_observed_once_and_partial_recovery_starts_a_run_not_a_cycle() {
+    fn full_and_partial_recoveries_start_runs_not_periods() {
         let rows = [
             row(0, 72, WEEK),
             row(1, 0, WEEK),
@@ -195,11 +226,9 @@ mod tests {
             row(8, 0, WEEK),
         ];
         let r = report(&rows, 1, 8);
-        assert!(r.cycles.iter().all(|c| c.reset));
-        assert_eq!(r.cycles.len(), 2);
-        assert_eq!(r.cycles[0].used, 36.);
-        assert_eq!(r.cycles[0].end, 3 * STEP);
-        assert_eq!(r.cycles[1].used, 9.);
+        assert_eq!(r.cycles.len(), 1);
+        assert!(!r.cycles[0].reset);
+        assert_eq!(r.cycles[0].used, 9.);
         assert_eq!(r.runs.len(), 3);
     }
     #[test]
@@ -311,6 +340,40 @@ mod tests {
         let r = report(&rows, end - 1, end + 4);
         assert!(!r.cycles[0].reset && r.cycles[1].reset);
         assert_eq!(r.cycles.len(), 2);
+    }
+
+    #[test]
+    fn early_boundary_is_not_the_discovery_time_or_the_fixed_week_edge() {
+        let w = WEEK / STEP;
+        let rows = [
+            row(1, 2, WEEK),
+            row(5, 60, WEEK),
+            row(7, 4, WEEK + 6 * STEP),
+            row(w + 2, 70, WEEK + 6 * STEP),
+        ];
+        let r = report(&rows, 0, w + 4);
+        assert_eq!(r.cycles.len(), 2);
+        assert_eq!(r.cycles[0].window_end, CycleEnd::Early(6 * STEP));
+        assert_eq!(r.cycles[1].window_start, 6 * STEP);
+        assert_eq!(r.cycles[1].start, 7 * STEP);
+        assert_eq!(r.cycles[1].used, 70.);
+        assert_eq!(r.average_cycle_usage(), Some(60.));
+        assert_eq!(report(&rows, w, w + 4).cycles[0].window_start, 6 * STEP);
+    }
+
+    #[test]
+    fn missed_transition_reports_bounds_and_no_final_usage() {
+        let w = WEEK / STEP;
+        let rows = [row(w - 10, 40, WEEK), row(w + 5, 8, 2 * WEEK + 2 * STEP)];
+        let r = report(&rows, 0, w + 6);
+        assert_eq!(
+            r.cycles[0].window_end,
+            CycleEnd::Between {
+                after: WEEK - 10 * STEP,
+                by: WEEK
+            }
+        );
+        assert_eq!(r.average_cycle_usage(), None);
     }
 
     #[test]
