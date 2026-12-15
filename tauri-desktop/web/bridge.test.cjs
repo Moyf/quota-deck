@@ -28,7 +28,7 @@ function mock(response,storage=new Map()) {
     }
   }
   const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings'||name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
+    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startDragging:async()=>{calls.push(["native_drag"])},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
@@ -215,6 +215,46 @@ test('GLM key entry is one-way and never appears in widget state or saved layout
   assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-only'))
   assert.ok(!JSON.stringify([...storage.values()]).includes('synthetic-only'))
 })
+test('card shortcuts open only known providers and failed rechecks revoke the pending review',async()=>{
+  const source={id:'sample',name:'Example',url:'https://example.org/usage',revision:'one'}
+  let checked=false
+  const {bridge,dialog,events,messages}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return [{...source,saved:true}]
+    if(name==='refresh_extra_source')return {source,provider:{data:{windows:[]}}}
+    if(name==='glm_key_status')return {supported:true,saved:false}
+    if(name==='inspect_extra_source'){
+      if(checked)throw '供应商 DNS 查询失败'
+      checked=true
+      return {source,addresses:['192.0.2.1'],header:'Authorization',binding:'synthetic',private:true}
+    }
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  await bridge.configureProvider('unknown')
+  assert.ok(!messages.some(m=>m.type==='dialog'))
+  await bridge.configureProvider('glm')
+  assert.equal(dialog.dataset.kind,'glm')
+  await bridge.configureProvider('sample')
+  await tick()
+  assert.equal(dialog.dataset.source,'sample')
+  assert.equal(dialog.dataset.reviewed,'false')
+  assert.ok(label(dialog,source.url))
+  await label(dialog,'核对地址').events.click()
+  assert.ok(label(dialog,'已授权'))
+  assert.ok(label(dialog,'含私有地址，请确认网络可信后再输入 Key。'))
+  assert.equal(dialog.dataset.reviewed,'true')
+  const key=all(dialog).find(node=>node.type==='password')
+  key.value='synthetic'
+  await label(dialog,'重新核对').events.click()
+  assert.equal(key.value,'')
+  assert.equal(key.disabled,true)
+  assert.equal(label(dialog,'保存并授权').disabled,true)
+  assert.equal(dialog.dataset.reviewed,'false')
+  assert.ok(label(dialog,'供应商 DNS 查询失败'))
+})
+
 test('custom source has explicit consent, timed refresh and per-provider in-memory history',async()=>{
   let saved=false, at=Date.now()-HOUR
   const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
@@ -571,6 +611,28 @@ test('native move survives capture loss and recovers a missing pointerup on the 
   assert.equal(ends,1)
 })
 
+test('edge auto-hide defaults on and a manual opt-out survives reload',async()=>{
+  const windowItems=async settings=>(await settings.read()).items.find(i=>i.id==='window').children
+  for(const storage of [new Map(),new Map([['quota-deck-rust-display-v1','{"edgeLength":180}']])]){
+    const {settings,bridge,calls}=mock(()=>{},storage)
+    const items=await windowItems(settings)
+    assert.equal(items.find(i=>i.id==='edgeAutoHide').checked,true)
+    assert.ok(items.some(i=>i.id==='edgeLength'))
+    await bridge.onDock(()=>{})
+    assert.ok(calls.some(([name,args])=>name==='dock_widget'&&args.action==='configure'&&args.enabled))
+    settings.select('edgeAutoHide')
+    await tick()
+    const reloaded=mock(()=>{},storage)
+    const after=await windowItems(reloaded.settings)
+    assert.equal(after.find(i=>i.id==='edgeAutoHide').checked,false)
+    assert.ok(!after.some(i=>i.id==='edgeLength'))
+    await reloaded.bridge.onDock(()=>{})
+    reloaded.bridge.moveStart()
+    reloaded.bridge.gestureStep()
+    assert.deepEqual(reloaded.calls,[['native_drag']])
+  }
+})
+
 test('remaining mode, edge length and native actions are display-only',async()=>{
   const storage=new Map()
   const {settings,bridge,calls,native,trays}=mock(name=>{
@@ -581,7 +643,6 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal(model.appearance.edgeLength,96)
   assert.equal(model.ranges.edgeLength.sliderMax,400)
   settings.select('barMode:remaining')
-  settings.select('edgeAutoHide')
   settings.adjust('edgeLength',1080)
   settings.adjust('edgeLength',42)
   await tick()
@@ -633,7 +694,7 @@ test('the footer does not expose the connection button and the mini uses card op
   assert.match(css,/#footer \.footer-button\[hidden\] \{ display: none/)
 })
 
-test('quota progress compares against used amount, and tiny daily bars get a larger hover target',()=>{
+test('daily hover follows the green edge above all curves without changing date boundaries',()=>{
   const context={window:{}}
   vm.runInNewContext(read('dist/chart-view.js'),context)
   const {progressTooltip,dayHoverRect}=context.window.quotaCharts
@@ -641,9 +702,14 @@ test('quota progress compares against used amount, and tiny daily bars get a lar
   assert.equal(progressTooltip(40,65),'时间进度 40%（领先 25%）')
   assert.equal(progressTooltip(40,40),'时间进度 40%（与时间进度持平）')
   assert.equal(progressTooltip(null,15),'')
-  assert.equal(dayHoverRect(20,90,94).height,32)
-  assert.equal(dayHoverRect(20,90,15).height,82)
-  assert.equal(dayHoverRect(20,90,94).width,70)
+  for (const top of [15,94,97]) {
+    const hit=dayHoverRect(20,90,top)
+    assert.equal(hit.x,20)
+    assert.equal(hit.width,70)
+    assert.equal(hit.y,top-2)
+    assert.equal(hit.y+hit.height,97)
+  }
+  assert.match(read('dist/renderer.js'),/svg\.append\(guideHit\)\s+svg\.append\(\.\.\.dailyHits\)/)
   assert.match(read('dist/renderer.js'),/tooltipPoint = \{ x: event.clientX, y: event.clientY \}/)
   assert.match(read('dist/renderer.js'),/progressTooltip\(percent, node\.dataset\.used/)
   assert.match(read('dist/widget-layout.css'),/\.chart-daily-hit \{ fill: transparent; pointer-events: all/)
@@ -678,4 +744,180 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   assert.equal(edgeTab.dataset.level,'red')
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)
+})
+
+test('Codex network drafts stay in settings; testing is read-only and save refreshes once',async()=>{
+  const {settings,dialog,calls,messages,storage,events}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources'||name==='codex_charts')return []
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_network')return {mode:'auto',address:''}
+    if(name==='test_codex_network')return 'login'
+    if(name==='save_codex_network')return args.config
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const model=await settings.read()
+  const group=model.items.find(item=>item.id==='extra').children.find(item=>item.id==='provider-codex')
+  assert.equal(group.children[0].label,'网络设置')
+  settings.select(group.children[0].key)
+  await tick()
+  const click=text=>label(dialog,text).events.click()
+  const address=label(dialog,'代理地址').children[0]
+  const before=calls.length
+  await click('手动代理')
+  for(const value of ['http://proxy.example:7897','http://user@localhost:7897','http://localhost:0','http://127.0.0.1:65536','http://[::1]:8080/path']){
+    address.value=value
+    address.events.input()
+    await click('测试连接')
+    await click('保存')
+  }
+  address.value=' http://127.0.0.1:7897 '
+  address.events.input()
+  assert.equal(calls.length,before)
+  await click('测试连接')
+  assert.equal(dialog.open,true)
+  assert.ok(label(dialog,'网络已连通，请使用 Codex CLI 登录 ChatGPT。'))
+  assert.deepEqual(structuredClone(calls.slice(before)),[['test_codex_network',{config:{mode:'manual',address:'http://127.0.0.1:7897'}}]])
+  await click('直连')
+  assert.equal(label(dialog,'网络已连通，请使用 Codex CLI 登录 ChatGPT。'),undefined)
+  await click('保存')
+  await tick()
+  assert.equal(dialog.open,false)
+  assert.deepEqual(structuredClone(calls[before+1]),['save_codex_network',{config:{mode:'direct',address:''}}])
+  assert.equal(calls.slice(before).filter(([n])=>n==='refresh').length,1)
+  assert.equal(messages.filter(m=>m.type==='changed'&&m.value==='codex').length,1)
+  assert.ok(!JSON.stringify([messages,[...storage]]).includes('7897'))
+})
+
+test('Codex test cannot overwrite a reopened dialog and errors never expose raw exceptions',async()=>{
+  let finish
+  const {settings,dialog,calls,messages}=mock(name=>{
+    if(name==='codex_network')return {mode:'manual',address:'http://[::1]:8080'}
+    if(name==='test_codex_network')return new Promise(resolve=>{finish=resolve})
+    if(name==='save_codex_network')throw 'raw internal exception'
+    assert.fail(name)
+  })
+  const open=async()=>{settings.select('codex:configure');await tick()}
+  const click=text=>label(dialog,text).events.click()
+  await open()
+  assert.equal(label(dialog,'代理地址').children[0].value,'http://[::1]:8080')
+  const pending=click('测试连接')
+  await click('保存')
+  assert.equal(calls.length,2)
+  await click('取消')
+  await open()
+  finish('connected')
+  await pending
+  assert.equal(label(dialog,'连接成功，可以查询额度。'),undefined)
+  await click('保存')
+  assert.ok(label(dialog,'保存失败，请检查设置后重试。'))
+  assert.equal(label(dialog,'raw internal exception'),undefined)
+  assert.equal(dialog.open,true)
+  assert.ok(!messages.some(m=>m.type==='changed'))
+})
+
+test('unreadable network settings can be repaired explicitly without auto-saving a default',async()=>{
+  let finish
+  const {settings,dialog,calls}=mock(name=>{
+    if(name==='codex_network')throw 'unreadable'
+    if(name==='save_codex_network')return new Promise(resolve=>{finish=resolve})
+    assert.fail(name)
+  })
+  settings.select('codex:configure')
+  await tick()
+  assert.ok(label(dialog,'无法读取原设置，请重新选择并保存。'))
+  assert.equal(calls.length,1)
+  const pending=label(dialog,'保存').events.click()
+  assert.deepEqual(structuredClone(calls.at(-1)),['save_codex_network',{config:{mode:'auto',address:''}}])
+  await label(dialog,'取消').events.click()
+  assert.equal(dialog.open,true)
+  finish({mode:'auto',address:''})
+  await pending
+  assert.equal(dialog.open,false)
+})
+
+test('GLM and authorized custom network controls test their own drafts and save independently',async()=>{
+  const source={id:'example',revision:'r1',name:'Example',saved:true}
+  const {settings,dialog,calls,messages,storage,events}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh')return {providers:{}}
+    if(name==='refresh_extra_source')return {source,provider:{data:{windows:[]}}}
+    if(name==='codex_charts')return []
+    if(name==='provider_network')return {mode:args.id==='glm'?'auto':'direct',address:''}
+    if(name==='test_provider_network'){
+      if(args.id==='example'&&args.config.mode==='manual')throw '私网供应商仅支持直连'
+      return 'connected'
+    }
+    if(name==='save_provider_network')return args.config
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const model=await settings.read()
+  const groups=model.items.find(item=>item.id==='extra').children
+  assert.match(read('dist/settings.js'),/\['configure','network','test'\]\.includes\(item.id\)/)
+  const click=text=>label(dialog,text).events.click()
+  for(const [id,revision,title] of [['glm','','GLM Coding Plan'],['example','r1','Example']]){
+    const group=groups.find(item=>item.id==='provider-'+id)
+    const network=group.children.find(item=>item.id==='network')
+    assert.equal(network.label,'网络设置')
+    const before=calls.length
+    settings.select(network.key)
+    await tick()
+    assert.ok(label(dialog,title+' · 网络设置'))
+    assert.equal(!!label(dialog,'自动'),id==='glm')
+    await click('手动代理')
+    const address=label(dialog,'代理地址').children[0]
+    address.value='http://localhost:8123'
+    await click('测试连接')
+    assert.ok(label(dialog,id==='glm'?'连接成功，可以查询额度。':'私网供应商仅支持直连'))
+    assert.deepEqual(structuredClone(calls.slice(before)),[
+      ['provider_network',{id,revision}],
+      ['test_provider_network',{id,revision,config:{mode:'manual',address:address.value}}]
+    ])
+    await click('直连')
+    await click('保存')
+    await tick()
+    assert.equal(dialog.open,false)
+    assert.deepEqual(structuredClone(calls[before+2]),['save_provider_network',{id,revision,config:{mode:'direct',address:''}}])
+    assert.equal(calls.slice(before).filter(([name])=>name==='refresh').length,1)
+  }
+  assert.ok(!JSON.stringify([messages,[...storage]]).includes('8123'))
+})
+
+test('unauthorized custom network stays direct when unreadable; stale tests cannot update another provider',async()=>{
+  let finish
+  const {events,settings,calls,dialog}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [{id:'pending',name:'Pending',revision:'r2',saved:false}]
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_charts')return []
+    if(name==='provider_network'){
+      if(args.id==='pending')throw 'unreadable'
+      return {mode:'auto',address:''}
+    }
+    if(name==='test_provider_network')return new Promise(resolve=>{finish=resolve})
+    if(name==='save_provider_network')throw 'internal failure'
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const click=text=>label(dialog,text).events.click()
+  settings.select('glm:network')
+  await tick()
+  const testing=click('测试连接')
+  await click('取消')
+  settings.select('pending:network')
+  await tick()
+  finish('connected')
+  await testing
+  assert.ok(label(dialog,'请先在「配置 API 与管理」核对地址并授权，再测试连接。'))
+  assert.equal(label(dialog,'连接成功，可以查询额度。'),undefined)
+  assert.equal(label(dialog,'测试连接').disabled,true)
+  await click('测试连接')
+  assert.equal(calls.at(-1)[0],'provider_network')
+  await click('保存')
+  assert.deepEqual(structuredClone(calls.at(-1)),['save_provider_network',{id:'pending',revision:'r2',config:{mode:'direct',address:''}}])
+  assert.ok(label(dialog,'保存失败，请检查设置后重试。'))
+  assert.equal(label(dialog,'internal failure'),undefined)
 })

@@ -28,7 +28,7 @@
   }
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
   const state = {
-    edgeAutoHide:saved.edgeAutoHide===true,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
+    edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
@@ -493,7 +493,15 @@
     }else if(type==='reset'){
       adaptive={...adaptiveDefaults};patch({tuning:window.QdPrefs.normalizeTuning()})
     }else if(type==='adjust')adjust(value.key,value.amount)
-    else if(type==='changed'){
+    else if(type==='changed'||type==='networkChanged'){
+      // Network settings don't change provider identity or invalidate cached charts.
+      if(value==='codex'||type==='networkChanged'){
+        if(!state.disconnected){
+          if(state.refreshing)reloadAfterRefresh=true
+          else await refresh()
+        }
+        return
+      }
       ++sourceGeneration
       if(state.refreshing&&!state.disconnected)reloadAfterRefresh=true
       if(value){
@@ -516,6 +524,9 @@
       try { await invoke('widget_menu',{items}) } catch { await open() }
     },
     lock, refresh, preferences:patch, openSettings:()=>open(), onAppearance:()=>{},
+    configureProvider(id) {
+      if(id==='glm'||knownSources.some(source=>source.id===id))return open(id)
+    },
     openExtraWebsite(id) {
       if(id==='glm'){void shell('glm');return}
       const s=state.extraProviders.find(x=>x.id===id && x.hasWebsite)

@@ -46,6 +46,9 @@ window.quotaControls = function (host) {
       toggle('showLastWeek','显示上周用量'),
       item('weeklyReport','用量历史与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
+      group('provider-codex','OpenAI Codex',[
+        {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
+      ]),
       item('openConfig','打开配置文件',()=>shell('config')),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
         const {id,name}=source
@@ -53,6 +56,9 @@ window.quotaControls = function (host) {
         const view=displayFor(source)
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
+          option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
+            id,name,revision:source.revision??'',authorized:id==='glm'||(source.saved&&!source.needsReview)
+          }),!s.observer),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
             ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
