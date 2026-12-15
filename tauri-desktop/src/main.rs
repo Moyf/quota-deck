@@ -35,7 +35,6 @@ mod desktop {
         extra_service::ExtraService,
         providers::{self, env_glm, read_bounded},
     };
-    use reqwest::Client;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
     use std::{
@@ -47,7 +46,6 @@ mod desktop {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
         following: AtomicBool,
-        client: Option<Client>,
         pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
     }
@@ -182,6 +180,56 @@ mod desktop {
         providers::network::test(&config).await
     }
     #[tauri::command]
+    fn provider_network(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<Value, &'static str> {
+        let dir = profile_dir(&app)?;
+        if id == "glm" && revision.is_empty() {
+            return providers::network::glm_settings(&dir);
+        }
+        service.network_settings(&dir, &id, &revision)
+    }
+    #[tauri::command]
+    async fn save_provider_network(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+        config: Value,
+    ) -> Result<Value, &'static str> {
+        let dir = profile_dir(&app)?;
+        if id == "glm" && revision.is_empty() {
+            return providers::network::save_glm(&dir, &config);
+        }
+        service.save_network(&dir, &id, &revision, &config).await
+    }
+    #[tauri::command]
+    async fn test_provider_network(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+        config: Value,
+    ) -> Result<&'static str, &'static str> {
+        let dir = profile_dir(&app)?;
+        let _lease = match state.collector.active() {
+            Some(active) => active,
+            None => quota_app::collector::Collector::default()
+                .acquire(&dir)?
+                .ok_or("只读跟随中，请在采集端测试连接")?,
+        };
+        if id == "glm" && revision.is_empty() {
+            providers::network::test_glm(&config).await?;
+        } else {
+            service.test_network(&dir, &id, &revision, &config).await?;
+        }
+        Ok("connected")
+    }
+    #[tauri::command]
     async fn test_source(
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
@@ -199,8 +247,8 @@ mod desktop {
                 .ok_or("只读跟随中，请在采集端测试连接")?,
         };
         if id == "glm" {
-            let client = state.client.as_ref().ok_or("GLM 网络配置无效，请检查代理环境变量")?;
-            return providers::test_glm(client).await;
+            let client = providers::network::glm_for_refresh(&dir)?;
+            return providers::test_glm(&client).await;
         }
         service.refresh(&dir, &id, &revision).await.map(|_| ())
     }
@@ -355,8 +403,9 @@ mod desktop {
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
         let data = if let Some(lease) = lease {
+            let client = providers::network::glm_for_refresh(&profile).ok();
             let data =
-                quota_app::refresh::builtin(state.client.as_ref(), Ok(&profile), interval_minutes).await;
+                quota_app::refresh::builtin(client.as_ref(), Ok(&profile), interval_minutes).await;
             lease.publish_builtin(&profile, &data.display["providers"], interval_minutes);
             data
         } else {
@@ -509,8 +558,6 @@ mod desktop {
                 None => return,
             }
         };
-        // A malformed GLM proxy must not disable Codex or the network settings UI.
-        let client = providers::client().ok();
         let builder = tauri::Builder::default()
             .setup(move |app| {
                 #[cfg(target_os = "macos")]
@@ -535,7 +582,6 @@ mod desktop {
                 busy: AtomicBool::new(false),
                 collector: Default::default(),
                 following: AtomicBool::new(false),
-                client,
                 snapshot: Mutex::default(),
                 suppliers: Mutex::default(),
             })
@@ -545,6 +591,9 @@ mod desktop {
                 codex_network,
                 save_codex_network,
                 test_codex_network,
+                provider_network,
+                save_provider_network,
+                test_provider_network,
                 crate::settings::open_settings,
                 crate::settings::add_source,
                 crate::settings::source_draft,

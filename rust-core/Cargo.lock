@@ -648,6 +648,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "hyper",
  "hyper-util",
  "libc",
  "reqwest",
@@ -656,6 +657,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
 ]

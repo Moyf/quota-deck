@@ -107,7 +107,7 @@ pub async fn all(
         Turn::Follow => return Ok(observe(&collector, path, None).await),
         Turn::WaitUntil(at) => return Ok(observe(&collector, path, Some(at)).await),
     };
-    let client = providers::client().ok();
+    let client = providers::network::glm_for_refresh(path).ok();
     let (snapshot, suppliers) = tokio::join!(
         builtin(client.as_ref(), profile.as_deref().map_err(|e| *e), minutes),
         approved_sources(service, profile.clone().ok())

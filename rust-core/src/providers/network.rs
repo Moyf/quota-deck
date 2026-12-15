@@ -1,4 +1,4 @@
-//! Native-only Codex transport. The UI can select a route, never an endpoint.
+//! Native-only network settings. The UI selects a route, never a destination.
 use super::{auth, clock, read_bounded, Auth, Cooldown, CODEX, GLM, ORIGIN, USAGE_COOLDOWN};
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::{Client, Proxy, RequestBuilder};
@@ -6,11 +6,12 @@ use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path, time::Duration};
 
 const FILE: &str = "codex-network.json";
-const INVALID: &str = "Codex 网络设置无效，请重新设置本机 HTTP 代理或连接方式";
-const SAVE: &str = "无法保存 Codex 网络设置";
+const GLM_FILE: &str = "glm-network.json";
+const INVALID: &str = "网络设置无效，请重新设置本机 HTTP 代理或连接方式";
+const SAVE: &str = "无法保存网络设置";
 const ROUTE: &str = "无法使用当前代理，请检查 Codex 网络设置";
 
-enum Route {
+pub(crate) enum Route {
     Auto,
     Direct,
     Manual(String),
@@ -58,8 +59,12 @@ impl Route {
     }
 
     fn load(profile: &Path) -> Result<Self, &'static str> {
-        match read_bounded(&profile.join(FILE), 1024) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Auto),
+        Self::from_file(&profile.join(FILE), Self::Auto)
+    }
+
+    fn from_file(path: &Path, default: Self) -> Result<Self, &'static str> {
+        match read_bounded(path, 1024) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default),
             Err(_) => Err(INVALID),
             Ok(bytes) => Self::parse(&serde_json::from_slice(&bytes).map_err(|_| INVALID)?),
         }
@@ -165,22 +170,89 @@ pub fn settings(profile: &Path) -> Result<Value, &'static str> {
 }
 
 pub fn save(profile: &Path, config: &Value) -> Result<Value, &'static str> {
-    let value = Route::parse(config)?.value();
+    save_route(profile, FILE, Route::parse(config)?)
+}
+
+fn save_route(profile: &Path, filename: &str, route: Route) -> Result<Value, &'static str> {
+    let value = route.value();
     fs::create_dir_all(profile).map_err(|_| SAVE)?;
-    let temp = profile.join(format!("{FILE}.{}.{}.tmp", std::process::id(), clock()));
+    let temp = profile.join(format!("{filename}.{}.{}.tmp", std::process::id(), clock()));
     let mut file = fs::File::create_new(&temp).map_err(|_| SAVE)?;
     let written = file
         .write_all(value.to_string().as_bytes())
         .and_then(|_| file.sync_all());
     drop(file);
     if written
-        .and_then(|_| fs::rename(&temp, profile.join(FILE)))
+        .and_then(|_| fs::rename(&temp, profile.join(filename)))
         .is_err()
     {
         let _ = fs::remove_file(temp);
         return Err(SAVE);
     }
     Ok(value)
+}
+
+pub fn glm_settings(profile: &Path) -> Result<Value, &'static str> {
+    Ok(Route::from_file(&profile.join(GLM_FILE), Route::Auto)?.value())
+}
+
+pub fn save_glm(profile: &Path, config: &Value) -> Result<Value, &'static str> {
+    save_route(profile, GLM_FILE, Route::parse(config)?)
+}
+
+fn glm_route(route: Route) -> Result<Client, &'static str> {
+    match route {
+        // Upgrading must not opt GLM into the OS proxy or Codex settings.
+        Route::Auto => glm_client().map_err(|_| "GLM 代理环境变量无效"),
+        _ => route
+            .client()
+            .map(|(client, _)| client)
+            .map_err(|_| INVALID),
+    }
+}
+
+pub fn glm_for_refresh(profile: &Path) -> Result<Client, &'static str> {
+    glm_route(Route::from_file(&profile.join(GLM_FILE), Route::Auto)?)
+}
+
+pub async fn test_glm(config: &Value) -> Result<(), &'static str> {
+    super::test_glm(&glm_route(Route::parse(config)?)?).await
+}
+
+// The native request identity includes provider ID, URL, auth and private-IP policy.
+// Display edits retain the route; reusing an ID for a new target cannot inherit it.
+pub(crate) struct ExtraRoute(String);
+impl ExtraRoute {
+    pub(crate) fn new(identity: &[u8; 32]) -> Self {
+        let hash: String = identity.iter().map(|b| format!("{b:02x}")).collect();
+        Self(format!("extra-network-{hash}.json"))
+    }
+
+    fn allowed(route: Route) -> Result<Route, &'static str> {
+        match route {
+            Route::Auto => Err(INVALID),
+            _ => Ok(route),
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        profile: &Path,
+        draft: Option<&Value>,
+    ) -> Result<Route, &'static str> {
+        Self::allowed(match draft {
+            Some(value) => Route::parse(value)?,
+            None => Route::from_file(&profile.join(&self.0), Route::Direct)?,
+        })
+    }
+
+    pub(crate) fn settings(&self, profile: &Path) -> Result<Value, &'static str> {
+        Ok(self.resolve(profile, None)?.value())
+    }
+
+    pub(crate) fn save(&self, profile: &Path, config: &Value) -> Result<Value, &'static str> {
+        save_route(profile, &self.0, self.resolve(profile, Some(config))?)
+    }
 }
 
 pub(super) fn for_refresh(profile: Result<&Path, &'static str>) -> Result<Client, &'static str> {
@@ -309,6 +381,40 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_isolated_routes_and_corruption_fail_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("qd-upgrade-{}-{}", std::process::id(), clock()));
+        fs::create_dir(&dir).unwrap();
+        let codex = manual("http://127.0.0.1:7897");
+        let other = manual("http://127.0.0.1:9000");
+        fs::write(dir.join(FILE), codex.to_string()).unwrap();
+        let a = ExtraRoute::new(&[1; 32]);
+        let b = ExtraRoute::new(&[2; 32]);
+        assert_eq!(glm_settings(&dir).unwrap(), Route::Auto.value());
+        assert_eq!(a.settings(&dir).unwrap(), Route::Direct.value());
+        save_glm(&dir, &Route::Direct.value()).unwrap();
+        a.save(&dir, &other).unwrap();
+        assert!(a.save(&dir, &Route::Auto.value()).is_err());
+        assert!(a
+            .save(&dir, &manual("http://user:secret@127.0.0.1:7897"))
+            .is_err());
+        assert_eq!(a.settings(&dir).unwrap(), other);
+        assert_eq!(b.settings(&dir).unwrap(), Route::Direct.value());
+        assert_eq!(glm_settings(&dir).unwrap(), Route::Direct.value());
+        assert_eq!(settings(&dir).unwrap(), codex);
+        fs::write(dir.join(&a.0), "bad").unwrap();
+        assert!(a.resolve(&dir, None).is_err());
+        assert!(a.resolve(&dir, Some(&other)).is_ok());
+        assert!(a.settings(&dir).is_err());
+        save_glm(&dir, &other).unwrap();
+        assert_eq!(glm_settings(&dir).unwrap(), other);
+        fs::write(dir.join(GLM_FILE), "bad").unwrap();
+        assert!(glm_for_refresh(&dir).is_err());
+        assert_eq!(settings(&dir).unwrap(), codex);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fixed_destinations_share_auth_and_never_attach_it_to_a_probe_without_login() {
         let login = Auth {
             token: "fixture".into(),
@@ -367,6 +473,9 @@ mod tests {
             .unwrap();
         let (sample, key) = runtime.block_on(super::super::glm(glm.as_ref()));
         assert!(sample["error"].is_string() && key.is_none());
+        assert!(glm_route(Route::Auto).is_err());
+        assert!(glm_route(Route::Direct).is_ok());
+        assert!(glm_route(Route::parse(&manual("http://localhost:8080")).unwrap()).is_ok());
         assert!(Route::Auto.client().is_err());
         assert!(Route::Direct.client().is_ok());
         assert!(Route::parse(&manual("http://127.0.0.1:7897"))

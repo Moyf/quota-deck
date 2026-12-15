@@ -17,7 +17,7 @@ const GLM: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 
 pub mod network;
 
-// The long-lived built-in client is now exclusively for GLM.
+// Legacy GLM auto route: only environment proxy rules apply.
 pub fn client() -> Result<Client, reqwest::Error> {
     network::glm_client()
 }
@@ -220,6 +220,14 @@ async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, F
             Failure::Stop("网络请求失败")
         }
     })?;
+    checked_json(resp, identity_only).await
+}
+
+pub(crate) async fn tunnel_json(resp: reqwest::Response) -> Result<Value, &'static str> {
+    checked_json(resp, true).await.map_err(|e| e.message())
+}
+
+async fn checked_json(resp: reqwest::Response, identity_only: bool) -> Result<Value, Failure> {
     if resp.status().as_u16() != 200 {
         let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER);
         let failure = Failure::http(resp.status().as_u16(), retry_after.is_some());
@@ -290,7 +298,7 @@ pub async fn test_glm(client: &Client) -> Result<(), &'static str> {
 
 async fn glm(client: Option<&Client>) -> (Value, Option<zeroize::Zeroizing<String>>) {
     let Some(client) = client else {
-        return (sample(Err("GLM 网络配置无效，请检查代理环境变量")), None);
+        return (sample(Err("GLM 网络配置无效，请检查网络设置和代理环境变量")), None);
     };
     let key = match glm_credential() {
         Ok(key) => key,
