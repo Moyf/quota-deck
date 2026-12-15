@@ -74,6 +74,8 @@ adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventLi
 surface.addEventListener('pointerdown', (event) => {`)
 // Daily overlays and the legacy history fallback both consume the same measured data.
 renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
+renderer=section(renderer,'    for (const reset of series.resets)', '  if (section.updateRecommendation || section.updateForecast)',
+  '    window.quotaCharts.balanceEvents(plot, series, px, py, el)\n  }\n')
 renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`  const showRecommendation = !series.lastWeek && !balance &&
     (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
   const predict = showRecommendation && codex
@@ -146,9 +148,10 @@ adapt("  section.append(caption, plot)", `  if (balance && series.coupon && sect
     prefs().tuning.gapFactor*state.intervalMinutes*60000)
   section.append(caption, plot)`)
 adapt("    const [t, v] = runs[0][0]", `    const [t, v] = runs[0][0]
-    if (state.balanceBackfill && series.backfill && !series.lastWeek) {
+    const boundary = series.resets.some(event => event.t === t)
+    if (!boundary && state.balanceBackfill && series.backfill && !series.lastWeek) {
       window.quotaCharts.origin(series, svg, svgEl, px, py, [t,v])
-    } else`)
+    } else if (!boundary)`)
 adapt("      forecast.dataset.tooltip = reachesZero", "      forecast.dataset.tooltip = (series.preliminary ? '初估 · ' : '') + (reachesZero")
 adapt("        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis",
       "        : (series.coupon ? '预计券到期时剩余 ' : '预计重置时剩余 ') + format.formatNumber(endBalance) + '%' + basis)")
