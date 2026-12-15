@@ -84,7 +84,13 @@ window.quotaControls = function (host) {
       check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
       check('locked','锁定窗口',s.locked,()=>{lock(!s.locked);shell('show')}),
       check('edgeAutoHide','贴边自动隐藏',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
-      ...(s.edgeAutoHide?[{id:'edgeLength',label:'贴边条长度',settingsOnly:true}]:[]),
+      ...(s.edgeAutoHide?[
+        group('edgeDirection','贴边消耗方向',radios('edgeDirection',{forward:'向上 / 向右',reverse:'向下 / 向左'},
+          s.edgeReverse?'reverse':'forward',id=>host.displayOption('edgeReverse',id==='reverse'))),
+        group('edgeTheme','贴边条主题',radios('edgeTheme',{standard:'标准',power:'红警电量管'},
+          s.edgePower?'power':'standard',id=>host.displayOption('edgePower',id==='power'))),
+        {id:'edgeLength',label:'贴边条长度',settingsOnly:true}
+      ]:[]),
       check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
@@ -97,8 +103,8 @@ window.quotaControls = function (host) {
   ]
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/Moyf/quota-deck',
-    appearance:{...appearanceValues(p),edgeLength:s.edgeLength},
-    ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:96,min:80,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
+    appearance:{...appearanceValues(p),edgeLength:host.edgeLength},
+    ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:Math.max(96,host.edgeMin),min:host.edgeMin,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
       hint:'左右贴边时调节高度，上下贴边时调节宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
     tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}
   return {model,select:key=>actions.get(key)?.()}

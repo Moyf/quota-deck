@@ -29,6 +29,7 @@
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
   const state = {
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
+    edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
@@ -153,6 +154,7 @@
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
+      edgeReverse:state.edgeReverse,edgePower:state.edgePower,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
@@ -331,7 +333,10 @@
     if (toggledChart || changedPlot) updatePlots(toggledChart && !changedPlot)
     emit()
   }
-  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:state.edgeLength})
+  // Keep a short standard length intact when the power tube needs more room.
+  const edgeMin = () => state.edgePower ? 112 : 80
+  const edgeLength = () => Math.max(edgeMin(), state.edgeLength)
+  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
     .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
   function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
   function inheritDisplay(saved) {
@@ -399,7 +404,7 @@
   }
   function adjust(key,value){
     if(key==='edgeLength') {
-      if(!validLength(value)||value===state.edgeLength)return
+      if(!validLength(value)||value<edgeMin()||value===edgeLength())return
       state.edgeLength=value
       persisted()
       if(state.edgeAutoHide)void dock('configure')
@@ -420,9 +425,10 @@
     emit()
   }
   function displayOption(key,value) {
-    if(!['balanceBackfill','floatingFooter','edgeAutoHide'].includes(key))return
+    if(!['balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
+    const before=edgeLength()
     state[key]=value===true
-    if(key==='edgeAutoHide')void dock('configure')
+    if(key==='edgeAutoHide'||(state.edgeAutoHide && before!==edgeLength()))void dock('configure')
     persisted()
     emit()
   }
@@ -434,6 +440,7 @@
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
+      edgeLength:edgeLength(),edgeMin:edgeMin(),
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
