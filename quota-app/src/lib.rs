@@ -7,6 +7,7 @@ pub mod collector;
 #[cfg(feature = "providers")]
 mod follow;
 pub mod supplier;
+mod report;
 
 use chrono::{DateTime, Datelike, Local};
 use quota_deck_forecast::{
