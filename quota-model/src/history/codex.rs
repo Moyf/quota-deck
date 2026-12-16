@@ -43,6 +43,7 @@ struct Boundaries {
 fn confirm(points: &[&Observation]) -> Boundaries {
     let mut result = Boundaries::default();
     let mut active: Option<&Observation> = None;
+    let mut confirmed_at = 0_u64;
     let mut candidate: Option<&Observation> = None;
     let mut has_usage = false;
     let mut scope_start = 0;
@@ -60,8 +61,15 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             // partial recovery, require a transition out of the confirmed
             // deadline, with the inferred new start between these samples.
             let restored = p.used == 0. && p.time < window.reset;
-            let changed_window = old.reset.abs_diff(window.reset) <= DEADLINE_TOLERANCE_MS
-                && p.reset > window.reset.saturating_add(DEADLINE_TOLERANCE_MS)
+            // The last poll before a gap may carry a corrected deadline.
+            // It still belongs to the active window if its interval covers
+            // the last confirmed poll. Never chain drift through candidates.
+            let prior_covers_confirmation = old.time < window.reset
+                && old.reset.saturating_sub(old.period)
+                    <= confirmed_at.saturating_add(DEADLINE_TOLERANCE_MS);
+            let prior_deadline = old.reset.max(window.reset);
+            let changed_window = prior_covers_confirmation
+                && p.reset > prior_deadline.saturating_add(DEADLINE_TOLERANCE_MS)
                 && p.reset.checked_sub(p.period).is_some_and(|start| {
                     (old.time..=p.time).contains(&start) && start < window.reset
                 });
@@ -70,6 +78,7 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             }
         }
         if active.is_some_and(|old| p.reset.abs_diff(old.reset) <= DEADLINE_TOLERANCE_MS) {
+            confirmed_at = p.time;
             candidate = None;
             if p.used > 0. {
                 recovery = None;
@@ -133,6 +142,7 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             result.splits.push(observed_split);
         }
         active = Some(first);
+        confirmed_at = p.time;
         candidate = None;
         recovery = None;
     }
@@ -340,6 +350,38 @@ mod tests {
                 assert!(confirmed.breaks.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn corrected_deadline_before_a_gap_keeps_the_confirmed_cycle() {
+        let start = 2 * SHORT;
+        let due = start + SHORT;
+        let next = start + 12 * MIN;
+        let mut rows = [
+            (start, due, 10),
+            (start + 5 * MIN, due, 15),
+            (start + 10 * MIN, due + 2_000, 16),
+            (start + 35 * MIN, next + SHORT, 4),
+            (start + 40 * MIN, next + SHORT, 7),
+        ];
+        let early = CycleMarker::StartedEarly { at: next };
+        assert!(!chart(&rows[..4], SHORT, start).cycles.contains(&early));
+        let confirmed = chart(&rows, SHORT, start);
+        assert_eq!(
+            confirmed.cycles,
+            [CycleMarker::Started { at: start }, early]
+        );
+        assert_eq!(confirmed.breaks[0].kind, BreakKind::Gap);
+        assert_eq!(
+            confirmed.runs.iter().map(Vec::len).collect::<Vec<_>>(),
+            [3, 2]
+        );
+        assert_eq!(chart(&rows, SHORT, next).cycles, [early]);
+
+        // A genuinely different intervening window cannot serve as the
+        // final observation of the previously confirmed one.
+        rows[2].1 = due + 9 * MIN;
+        assert!(!chart(&rows, SHORT, start).cycles.contains(&early));
     }
 
     #[test]
