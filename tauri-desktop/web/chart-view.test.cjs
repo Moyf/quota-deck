@@ -113,3 +113,18 @@ test('weekly heading arrows flank the label and disable at the history limits',(
   back.click()
   assert.deepEqual(calls,[1,-1,1,-1,-1,1])
 })
+
+test('confirmed cycle markers use official boundary time without inventing balance or double-drawing a shared boundary',()=>{
+  const start = new Date(2026,11,15,8).getTime(), next = start + 3*60000
+  const markers = []
+  charts.balanceEvents({append:m=>markers.push(m)}, {start,end:start+hour,resets:[],cycleMarkers:[
+    {kind:'cycleEnded',t:start},{kind:'cycleStarted',t:start},
+    {kind:'cycleStarted',t:next},{kind:'cycleStarted',t:start-1}
+  ]}, t=>(t-start)/60000*100, ()=>{throw Error('not a balance measurement')},
+  ()=>({style:{},dataset:{},classList:new Set(),setAttribute(k,v){this[k]=v}}))
+  assert.equal(markers.length,2)
+  assert.match(markers[0].dataset.tooltip,/08:00 · 旧周期结束／新周期开始$/)
+  assert.match(markers[1].dataset.tooltip,/08:03 · 新周期开始$/)
+  assert.equal(markers[1].style.left,'30%')
+  assert.equal(markers[1].style.height,'0%')
+})

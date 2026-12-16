@@ -85,6 +85,7 @@ pub fn plan(v: &Value) -> Option<&str> {
 
 #[derive(Default, Debug)]
 pub struct Observations {
+    codex: bool,
     rows: Vec<(Observation, Option<usize>)>,
     // Most rows repeat the same few dates. Keep a new list only when they change.
     credit_sets: Vec<Vec<CreditExpiry>>,
@@ -186,10 +187,12 @@ impl Observations {
             }
         }
         Self {
+            codex: source == Source::Codex,
             rows: out,
             credit_sets,
         }
     }
+    pub(crate) fn is_codex(&self) -> bool { self.codex }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Observation> {
         self.rows.iter().map(|(row, _)| row)
     }

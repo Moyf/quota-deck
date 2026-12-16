@@ -165,3 +165,9 @@ body[data-theme=light] .target-pace {color:#936115}
 .chart-gap-edge {stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
 .chart-recommended {stroke-opacity:.85;stroke-linejoin:round}
 .provider-card.dragging {position:relative;z-index:5;will-change:transform}
+/* Confirmed cycle boundaries live on the time axis, not on the balance line. */
+.chart-reset.event-cycle::after {
+  background: transparent;
+  border: 1px solid currentColor;
+  box-sizing: border-box;
+}
