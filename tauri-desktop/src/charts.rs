@@ -3,7 +3,7 @@
 use quota_app::{Analysis, Dataset, Options};
 use quota_deck_forecast::EarlyDepletion;
 use quota_deck_forecast::Mode;
-use quota_model::history::{BalanceEvent, BreakKind};
+use quota_model::history::{BalanceEvent, BreakKind, CycleMarker};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -52,14 +52,17 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
             } else {
                 None
             };
-            let balance: Vec<Vec<_>> = history
-                .runs
+            let (runs, breaks, markers) = history.codex_balance.as_ref().map_or(
+                (history.runs.as_slice(), history.breaks.as_slice(), &[][..]),
+                |chart| (chart.runs.as_slice(), chart.breaks.as_slice(), chart.cycles.as_slice()),
+            );
+            let balance: Vec<Vec<_>> = runs
                 .iter()
                 .map(|run| run.iter().map(|p| (p.time, p.remaining)).collect())
                 .collect();
             let mut gaps = vec![];
             let mut resets = vec![];
-            for edge in &history.breaks {
+            for edge in breaks {
                 let (a, b) = (edge.from, edge.to);
                 match edge.kind {
                     BreakKind::Gap => gaps.push([(a.time, a.remaining), (b.time, b.remaining)]),
@@ -68,6 +71,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                             BalanceEvent::Scheduled { due } => ("scheduled", Some(due)),
                             BalanceEvent::EarlyCycle => ("earlyCycle", None),
                             BalanceEvent::NewCycle => ("newCycle", None),
+                            BalanceEvent::InCycleReset => ("inCycleReset", None),
                             BalanceEvent::Restored => ("restored", None),
                             BalanceEvent::Rise => ("rise", None),
                         };
@@ -76,6 +80,24 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                     }
                 }
             }
+            let cycle_markers: Vec<_> = markers.iter().map(|event| {
+                if let CycleMarker::Handoff { started_at, ended_at } = *event {
+                    return json!({"kind":"cycleHandoff","t":started_at,"endedAt":ended_at,
+                        "plotAt":event.time().max(span.start)});
+                }
+                let kind = match event {
+                    CycleMarker::Started { .. } => "cycleStarted",
+                    CycleMarker::StartedEarly { .. } => "cycleStartedEarly",
+                    CycleMarker::Ended { .. } => "cycleEnded",
+                    CycleMarker::Handoff { .. } => unreachable!(),
+                };
+                let at = event.time();
+                if at < span.start {
+                    json!({"kind":kind,"t":at,"plotAt":span.start})
+                } else {
+                    json!({"kind":kind,"t":at})
+                }
+            }).collect();
             let daily: Vec<_> = facts
                 .daily
                 .iter()
@@ -103,7 +125,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                 .collect();
             Some(json!({
                 "id":id, "start":span.start, "end":span.end, "lastWeek":previous, "weekOffset":week_offset,
-                "balance":balance, "gaps":gaps, "resets":resets, "daily":daily,
+                "balance":balance, "gaps":gaps, "resets":resets, "cycleMarkers":cycle_markers, "daily":daily,
                 "rate":a.rates.as_ref(), "recommended":a.recommended, "backfill":facts.backfill,
                 "lookbackMs":green.map(|line|line.lookback_ms),
                 "projection":projection, "forecastRate": green.map(|line| line.rate_per_hour),
@@ -298,17 +320,22 @@ mod tests {
     }
 
     #[test]
-    fn cycle_boundary_uses_previous_reading_only_for_the_marker() {
+    fn confirmed_boundary_uses_the_official_time_without_fabricating_a_balance_sample() {
         let start = 1_800_000_000_000u64;
         let data = |reset, used| {
             json!({"windows":[{"id":"secondary_window","label":"Week",
             "periodMs":WEEK,"resetAt":reset,"usedPercent":used}]})
         };
-        let now = start + 60_000;
+        let first = start + 60_000;
+        let now = first + 300_000;
         let current = data(start + WEEK, 15);
         let snapshot = json!({"providers":{"codex":{"dataAt":now,"data":current}},"history":[
+            {"provider":"codex","timestampMs":start-360_000,"sampleIntervalMs":300_000,
+             "data":data(start,9)},
             {"provider":"codex","timestampMs":start-60_000,"sampleIntervalMs":300_000,
              "data":data(start,10)},
+            {"provider":"codex","timestampMs":first,"sampleIntervalMs":300_000,
+             "data":data(start+WEEK-500,3)},
             {"provider":"codex","timestampMs":now,"sampleIntervalMs":300_000,"data":current}
         ]});
         let charts = codex(
@@ -320,13 +347,44 @@ mod tests {
             Default::default(),
             20,
         );
-        assert_eq!(charts[0]["balance"], json!([[[now, 85.0]]]));
-        assert_eq!(
-            charts[0]["resets"],
-            json!([{"fromTime":start-60_000,"t":now,
-            "from":90.0,"to":85.0,"kind":"scheduled","due":start,"gap":false}])
-        );
+        assert_eq!(charts[0]["balance"], json!([[[first, 97.0], [now, 85.0]]]));
+        assert_eq!(charts[0]["resets"], json!([]));
+        assert_eq!(charts[0]["start"], start);
+        assert_eq!(charts[0]["cycleMarkers"], json!([
+            {"t":start-500,"endedAt":start,"kind":"cycleHandoff","plotAt":start}
+        ]));
         assert_eq!(charts[0]["gaps"], json!([]));
+    }
+
+    #[test]
+    fn early_cycle_reason_survives_clipping_of_the_recovery_pair() {
+        let start = 1_800_000_000_000u64;
+        let period = 18_000_000;
+        let due = start + 10 * 60_000;
+        let data = |reset, used| {
+            json!({"windows":[{"id":"primary_window","label":"Short",
+            "periodMs":period,"resetAt":reset,"usedPercent":used}]})
+        };
+        let first = start + 60_000;
+        let now = first + 300_000;
+        let current = data(start + period, 6);
+        let snapshot = json!({"providers":{"codex":{"dataAt":now,"data":current}},"history":[
+            {"provider":"codex","timestampMs":start-360_000,"sampleIntervalMs":300_000,
+             "data":data(due,48)},
+            {"provider":"codex","timestampMs":start-240_000,"sampleIntervalMs":300_000,
+             "data":data(due,51)},
+            {"provider":"codex","timestampMs":first,"sampleIntervalMs":300_000,
+             "data":data(start+period,4)},
+            {"provider":"codex","timestampMs":now,"sampleIntervalMs":300_000,"data":current}
+        ]});
+        let charts = codex(
+            &Dataset::codex(&snapshot), Mode::Off, 0, now, 5, Default::default(), 20,
+        );
+        assert_eq!(charts[0]["balance"], json!([[[first, 96.0], [now, 94.0]]]));
+        assert_eq!(charts[0]["resets"], json!([]));
+        assert_eq!(charts[0]["cycleMarkers"], json!([
+            {"t":start,"kind":"cycleStartedEarly"}
+        ]));
     }
 
     #[test]
@@ -356,16 +414,10 @@ mod tests {
             assert_eq!(charts[0]["weekOffset"], n);
             assert_eq!(charts[0]["lastWeek"], n > 0);
             assert_eq!(charts[0]["balance"], json!([[[start,65.0]]]));
-            // A previous observation can mark a reset at this page's left
-            // edge, but must not duplicate data or leak into the prior week.
-            if n < 2 {
-                assert_eq!(charts[0]["resets"].as_array().unwrap().len(), 1);
-                assert_eq!(charts[0]["resets"][0]["kind"], "scheduled");
-                assert_eq!(charts[0]["resets"][0]["t"], start);
-                assert_eq!(charts[0]["resets"][0]["gap"], true);
-            } else {
-                assert_eq!(charts[0]["resets"], json!([]));
-            }
+            // One sample per window is enough to draw its point, not enough
+            // to display a confirmed cycle start or end.
+            assert_eq!(charts[0]["resets"], json!([]));
+            assert_eq!(charts[0]["cycleMarkers"], json!([]));
             assert_eq!(charts[1]["end"], now + 60_000);
             assert_eq!(charts[1]["lastWeek"], false);
             assert!(charts[1]["weekOffset"].is_null());
