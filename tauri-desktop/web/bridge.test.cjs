@@ -497,7 +497,7 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   await live.events.click()
   const model=await settings.read()
   const chart=model.items.find(x=>x.id==='rateChart')
-  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['off','daily','advanced','adaptive'])
+  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['adaptive','off','daily','advanced'])
   settings.select('rateMode:adaptive')
   settings.adjust('deadlineMinutes',90)
   assert.equal(calls.at(-1)[1].weighted.deadlineMinutes,90)

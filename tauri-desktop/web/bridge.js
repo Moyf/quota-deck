@@ -40,7 +40,7 @@
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
-  const modes={off:'关闭',daily:'均分预测',advanced:'高级预测',adaptive:'自适应预测'}
+  const modes={adaptive:'自适应预测',off:'关闭',daily:'均分预测',advanced:'高级预测'}
   const old=saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
     state.preferences.showRecommended?'advanced':'off'
