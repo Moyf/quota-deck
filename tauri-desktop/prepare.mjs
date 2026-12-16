@@ -334,5 +334,4 @@ settings=replace(settings,'  if (config) heading.append(action(config))',`  cons
   toolbar.append(element('h2', '', '自定义供应商'), buttons)
   content.append(toolbar)`)
 settings=replace(settings,"refresh.querySelector('.row').append(refreshButton)", "refresh.previousElementSibling.append(refreshButton)")
-settings=replace(settings,"  actions.append(action(items.hide)", "  actions.append(action(items.inherit), action(items.hide)")
 await put('settings.js',settings)

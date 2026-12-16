@@ -282,23 +282,6 @@ test('Windows tray refresh reuses widget refresh without connecting a disconnect
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
 const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
 const label = (dialog,text) => all(dialog).find(n=>n.textContent===text)
-test('read-only display inheritance applies safe preferences without connecting',async()=>{
-  const {bridge,calls,settings}=mock(name=>{
-    if(name==='glm_key_status') return {supported:true,environment:false,saved:false}
-    if(name==='read_electron_display') return {preferences:{theme:'light',order:['codex','glm']},locked:true,intervalMinutes:15}
-    assert.fail(name)
-  })
-  await settings.read()
-  settings.select('inherit')
-  await tick()
-  const state=await bridge.state()
-  assert.equal(state.disconnected,true)
-  assert.equal(state.locked,true)
-  assert.equal(state.intervalMinutes,15)
-  assert.equal(state.preferences.theme,'light')
-  assert.deepEqual(state.preferences.order,['codex','glm'])
-  assert.ok(!calls.some(c=>c[0]==='refresh'))
-})
 test('GLM key entry is one-way and never appears in widget state or saved layout',async()=>{
   const {bridge,calls,storage,dialog,settings,messages}=mock(name=>{
     if(name==='glm_key_status') return {supported:true,environment:false,saved:true}
