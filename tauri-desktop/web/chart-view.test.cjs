@@ -119,13 +119,15 @@ test('confirmed cycle markers use official boundary time without inventing balan
   const markers = [], at = start - 500
   charts.balanceEvents({append:m=>markers.push(m)}, {start,end:start+hour,resets:[],cycleMarkers:[
     {kind:'cycleHandoff',t:at,endedAt:start,plotAt:start},
-    {kind:'cycleStartedEarly',t:next},{kind:'cycleStarted',t:start-1500}
+    {kind:'cycleStartedEarly',t:next},{kind:'cycleStarted',t:start-1500},
+    {kind:'cycleEnded',t:next+60000},{kind:'cycleStarted',t:next+60000}
   ]}, t=>(t-start)/60000*100, ()=>{throw Error('not a balance measurement')},
   ()=>({style:{},dataset:{},classList:new Set(),setAttribute(k,v){this[k]=v}}))
-  assert.equal(markers.length,2)
-  assert.match(markers[0].dataset.tooltip,/08:00 · 旧周期结束\n.*07:59 · 新周期开始$/)
+  assert.equal(markers.length,3)
+  assert.match(markers[0].dataset.tooltip,/08:00:00\.000 · 旧周期结束\n.*07:59:59\.500 · 新周期开始$/)
   assert.equal(markers[0].style.left,'0%')
   assert.match(markers[1].dataset.tooltip,/08:03 · 周期内重置／新周期开始$/)
   assert.equal(markers[1].style.left,'30%')
   assert.equal(markers[1].style.height,'0%')
+  assert.match(markers[2].dataset.tooltip,/08:04 · 旧周期结束／新周期开始$/)
 })

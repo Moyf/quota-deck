@@ -184,8 +184,11 @@ window.quotaCharts = (() => {
       marker.style.height = '0%'
       marker.classList.add('event-cycle')
       const stamp = format.formatDateTime
+      const precise = time => stamp(time) + ':' +
+        String(new Date(time).getSeconds()).padStart(2, '0') + '.' +
+        String(new Date(time).getMilliseconds()).padStart(3, '0')
       marker.dataset.tooltip = endedAt !== undefined && endedAt !== t
-        ? stamp(endedAt) + ' · 旧周期结束\n' + stamp(t) + ' · 新周期开始'
+        ? precise(endedAt) + ' · 旧周期结束\n' + precise(t) + ' · 新周期开始'
         : stamp(t) + ' · ' + labels.join('／')
       marker.setAttribute('aria-label', marker.dataset.tooltip)
       marker.setAttribute('role', 'img')
