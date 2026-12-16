@@ -204,37 +204,6 @@ struct BalanceSample {
     interval: u64,
 }
 
-/// Calibrate a learned weekly profile against observed usage, without
-/// borrowing the green line's endpoint or its user-selected lookback.
-pub(super) fn weekly_pace(
-    rows: &[super::Sample<'_>],
-    win: super::Window<'_>,
-    now: i64,
-    gap: f64,
-) -> Option<f64> {
-    let points: Vec<_> = rows
-        .iter()
-        .filter(|p| {
-            p.window.reset.abs_diff(win.reset) <= 1_000 && (win.start()..=now).contains(&p.t)
-        })
-        .map(|p| BalanceSample {
-            time: p.t as u64,
-            balance: p.remaining,
-            interval: (p.interval as u64).min(HOUR),
-        })
-        .collect();
-    let max_age = (points.last()?.interval as f64 * gap.clamp(1., 5.)) as u64;
-    forecast_points(
-        points,
-        now as u64,
-        win.start().try_into().ok()?,
-        win.reset as u64,
-        max_age,
-        None,
-    )
-    .map(|f| f.rate_per_hour)
-}
-
 /// Short histories need distributed usage. Gaps count towards elapsed time,
 /// but cannot establish either observation coverage or a measured decline.
 fn weekly_lookback(run: &[BalanceSample]) -> Option<u64> {

@@ -45,6 +45,53 @@ pub(super) fn pressure(period: i64, remaining_ms: i64, opts: WeightedOptions) ->
     1. - x * x * (3. - 2. * x)
 }
 
+/// Cap the early-exhaustion estimate with recent measured spend, not elapsed
+/// time between readings. Missing and short-window-capped time is not quiet.
+fn weekly_evidence_cap(rows: &[Sample<'_>], win: Window<'_>, now: i64, gap: f64) -> Option<f64> {
+    let from = (now - DAY).max(win.start());
+    let gap = gap.clamp(1., 5.);
+    let mut current = rows
+        .iter()
+        .rev()
+        .copied()
+        .filter(|p| p.t <= now)
+        .take_while(|p| p.t >= from)
+        .filter(|p| p.window.id == win.id && p.window.period == win.period);
+    let mut newer = current.next()?;
+    let matches_window = |p: Sample<'_>| p.window.reset.abs_diff(win.reset) <= 1_000;
+    if !matches_window(newer) {
+        return None;
+    }
+
+    let mut latest = None;
+    let mut covered = 0;
+    let mut used = 0.;
+    for older in current {
+        // Samples are sorted, and the last row at a repeated time wins.
+        if older.t == newer.t {
+            continue;
+        }
+        if !matches_window(older) || older.plan != newer.plan || older.remaining < newer.remaining {
+            break;
+        }
+        if super::pace::valid_pair(older, newer, gap) {
+            latest.get_or_insert(newer);
+            covered += newer.t - older.t;
+            used += older.remaining - newer.remaining;
+        }
+        newer = older;
+    }
+    let latest = latest?;
+    if covered < DAY / 2 || (now - latest.t) as f64 > latest.interval as f64 * gap {
+        return None;
+    }
+
+    // Compared with the observed-only mean, this discounts by covered/24h.
+    // It limits confidence in cutting the gold curve short; it does not fill in
+    // missing history or estimate zero actual usage during a gap.
+    Some(used * HOUR as f64 / DAY as f64)
+}
+
 /// Keep the learned peaks and quiet hours. If the budget runs out well
 /// before the deadline, stop inside the crossing segment. Otherwise leave
 /// the original points untouched for the deadline allocation below.
@@ -178,7 +225,7 @@ pub(super) fn guide<T: TimeZone>(
     // Smooth profiles are conditional on observed time. Sparse active
     // samples can overstate normal throughput, so cap the mean, not peaks.
     if win.period == WEEK && learned.is_some() && span > 8 * HOUR && expected > left {
-        if let Some(pace) = super::balance::weekly_pace(rows, win, now, opts.gap_factor) {
+        if let Some(pace) = weekly_evidence_cap(rows, win, now, opts.gap_factor) {
             if fit_until_empty(&mut base, left, (pace / mean).min(1.), end) {
                 return base;
             }
@@ -231,6 +278,106 @@ mod tests {
     }
 
     #[test]
+    fn weekly_evidence_ignores_gaps_and_requires_a_fresh_pair() {
+        let now = 2 * WEEK;
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: now + 60 * HOUR,
+        };
+        let sample = |ago: i64, remaining| Sample {
+            window: win,
+            t: now - ago * HOUR,
+            remaining,
+            interval: HOUR,
+            plan: Some("plus"),
+            capped: false,
+            credit_deadline: None,
+        };
+        let cap = |rows: &[Sample<'_>]| weekly_evidence_cap(rows, win, now, 1.5);
+
+        assert_eq!(cap(&[sample(96, 90.), sample(0, 5.)]), None);
+        let mut stale: Vec<_> = (6..=18)
+            .rev()
+            .map(|ago| sample(ago, 36. + ago as f64))
+            .collect();
+        stale.push(sample(0, 5.));
+        assert_eq!(cap(&stale), None, "a fresh singleton is not a fresh pair");
+
+        let resumed: Vec<_> = std::iter::once(sample(96, 98.))
+            .chain((0..=12).rev().map(|ago| sample(ago, 5. + 2. * ago as f64)))
+            .collect();
+        assert_eq!(cap(&resumed), Some(1.));
+        assert_eq!(cap(&resumed[5..]), None, "an eight-hour run is not a day");
+
+        let full: Vec<_> = (0..=24)
+            .rev()
+            .map(|ago| sample(ago, 25. + 2. * ago as f64))
+            .collect();
+        assert_eq!(cap(&full), Some(2.));
+        let intermittent: Vec<_> = full
+            .iter()
+            .copied()
+            .filter(|row| !(6..=9).contains(&((now - row.t) / HOUR)))
+            .collect();
+        assert_eq!(cap(&intermittent), Some(38. / 24.));
+        let mut capped = full.clone();
+        for row in capped.iter_mut().take(14) {
+            row.capped = true;
+        }
+        assert_eq!(cap(&capped), None, "short-window caps are not observations");
+        let mut refilled = full;
+        for row in refilled.iter_mut().rev().take(9) {
+            row.remaining += 20.;
+        }
+        assert_eq!(cap(&refilled), None, "do not reuse pre-recovery usage");
+    }
+
+    #[test]
+    fn fresh_quota_after_four_days_offline_keeps_deadline_guidance() {
+        let now = 2 * WEEK;
+        let reset = now + 60 * HOUR;
+        let previous_reset = reset - WEEK;
+        let data = |at, used| {
+            json!({"windows":[{"id":"secondary_window","periodMs":WEEK,
+                "resetAt":at,"usedPercent":used}]})
+        };
+        let sample = |at, interval, data| {
+            json!({"provider":"codex","timestampMs":at,"sampleIntervalMs":interval,"data":data})
+        };
+        let history: Vec<_> = (1..=48)
+            .rev()
+            .map(|i| sample(previous_reset - i * HOUR, HOUR, data(previous_reset, (48 - i) * 2)))
+            .chain([
+                sample(now - 96 * HOUR, 5 * 60_000, data(reset, 10)),
+                sample(now, 5 * 60_000, data(reset, 95)),
+            ])
+            .collect();
+        // The old window supplies a learned shape. A fresh live reading
+        // still gets the existing guidance, with no claimed depletion time.
+        let snapshot = json!({
+            "providers":{"codex":{"dataAt":now,"data":data(reset, 95)}},
+            "history":history
+        });
+        let p = crate::calculate_with_options_in(
+            &snapshot,
+            Mode::Adaptive,
+            now as u64,
+            &Utc,
+            WeightedOptions {
+                gap_factor: 1.5,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(p.budget.unwrap().depletion_at, None);
+        assert_eq!(p.guide.last().unwrap()[0], 1.);
+        assert!((p.total - 5.).abs() < 1e-7);
+    }
+
+    #[test]
     fn weekly_guide_spends_only_the_balance_and_keeps_the_real_deadline() {
         let now = 2 * WEEK;
         let plot =
@@ -271,11 +418,20 @@ mod tests {
         assert_eq!(budget.mean_per_hour, 1.);
         assert_eq!(budget.pressure, 0.);
         assert!(early.guide.last().unwrap()[0] < 1.);
-        // The longest pressure setting must not move a forecast to the deadline.
-        let fast = plot(36, 12, 2, None, Mode::Adaptive).budget.unwrap();
-        assert_eq!(fast.depletion_at, Some((now + 20 * HOUR) as u64));
-        assert_eq!(fast.pressure, 0.);
-        for (hours, history) in [(48, 24), (30, 24), (80, 2)] {
+        // With only half a day observed, the 2 pp/h measured rate caps the
+        // estimate at 1 pp/h. The pressure setting cannot move a supported
+        // early endpoint to the deadline.
+        let partial = plot(60, 12, 2, None, Mode::Adaptive).budget.unwrap();
+        assert_eq!(partial.depletion_at, Some((now + 40 * HOUR) as u64));
+        assert_eq!(partial.pressure, 0.);
+        assert_eq!(
+            plot(36, 12, 2, None, Mode::Adaptive)
+                .budget
+                .unwrap()
+                .depletion_at,
+            None
+        );
+        for (hours, history) in [(48, 24), (30, 24), (80, 8), (80, 2)] {
             let p = plot(hours, history, 1, None, Mode::Adaptive);
             assert_eq!(p.budget.unwrap().depletion_at, None);
             assert_eq!(p.guide.last().unwrap()[0], 1.);
