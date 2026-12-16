@@ -30,6 +30,7 @@ pub use weighted::WeightedOptions;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
+const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 1_000;
 const BIN: i64 = HOUR / 4;
 // Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
@@ -627,7 +628,16 @@ pub fn calculate_with_state<T: TimeZone>(
                             reset: value.reset,
                             credit: credit_target,
                         });
-                        let continuing = key.is_some() && key == previous;
+                        let continuing = key
+                            .as_ref()
+                            .zip(previous.as_ref())
+                            .is_some_and(|(current, previous)| {
+                                current.id == previous.id
+                                    && current.plan == previous.plan
+                                    && current.credit == previous.credit
+                                    && current.reset.abs_diff(previous.reset)
+                                        <= SAME_WINDOW_RESET_TOLERANCE_MS
+                            });
                         let points = adaptive::guide(
                             tz, &scoped, win, now, end, remaining, options, continuing,
                         );
