@@ -498,7 +498,7 @@
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
       async inherit(){
         try{inheritDisplay(await invoke('read_electron_display'))}
-        catch{send('notice','未找到可读的原版设置')}
+        catch{send('notice','未找到可读的 Electron 版显示设置')}
       },
       async test(source){
         try{
