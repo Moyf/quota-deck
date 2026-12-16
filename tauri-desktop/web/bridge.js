@@ -51,7 +51,7 @@
   state.preferences.showRecommended=mode!=='off'
   state.preferences.predictRate=mode!=='off'
   let weeklyOffset = 0 // Temporary arrow navigation always starts on this week.
-  let timer, pendingMove = false, chartVersion = 0, hasSnapshot = false
+  let timer, pendingMove = null, chartVersion = 0, hasSnapshot = false
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let sourceGeneration=0, reloadAfterRefresh=false
@@ -386,9 +386,15 @@
   // Keep a short standard length intact when the power tube needs more room.
   const edgeMin = () => state.edgePower ? 112 : 80
   const edgeLength = () => Math.max(edgeMin(), state.edgeLength)
-  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
+  const requestDock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
+  const dock = action=>requestDock(action)
     .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
-  function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
+  function lock(enabled) {
+    state.locked=enabled===true
+    if (state.locked) pendingMove=null
+    persisted()
+    emit()
+  }
   function inheritDisplay(saved) {
     const received = saved?.preferences
     state.previewNextWeek = false
@@ -407,6 +413,7 @@
       void dock('configure')
     }
     if (typeof saved.locked === 'boolean') state.locked = saved.locked
+    if (state.locked) pendingMove=null
     if (typeof saved.alwaysOnTop === 'boolean') {
       state.alwaysOnTop = saved.alwaysOnTop
       doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
@@ -595,16 +602,26 @@
       if(state.edgeAutoHide)await dock('configure')
     },
     expandDock(){void dock('expand')},
-    moveStart(){pendingMove=true},
+    moveStart(){pendingMove={armed:true, attempts:0, docked:state.edgeAutoHide}},
     resizeStart(edge){
+      pendingMove=null
       if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))
     },
     gestureStep(){
-      if(!pendingMove)return
-      pendingMove=false
-      doWindow(w=>state.edgeAutoHide?dock('drag'):w.startDragging())
+      const move=pendingMove
+      if(!move?.armed || state.locked || !appWindow || move.docked!==state.edgeAutoHide)return
+      move.armed=false
+      move.attempts++
+      // Only another held pointermove can retry. Never dispatch from a late
+      // Promise handler, on missing confirmation, or after a successful move.
+      const request=move.docked?requestDock('drag'):appWindow.startDragging()
+      void request.catch(()=>{
+        if(move!==pendingMove || state.locked || move.docked!==state.edgeAutoHide)return
+        if(move.attempts===1)move.armed=true
+        else if(move.docked){state.storageNotice='贴边窗口操作失败';emit()}
+      })
     },
-    gestureEnd(){pendingMove=false},
+    gestureEnd(){pendingMove=null},
   }
   // The Win32 sizing overlay consumes its own hover events, outside the DOM.
   void appWindow?.listen?.('quota-native-resize-hover', ({payload}) => {

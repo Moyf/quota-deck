@@ -83,8 +83,16 @@ adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quo
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
   adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
+// WebView2 may already have lost the active pointer. Window listeners
+// still own movement and cleanup; capture is only an optimization.
+adapt('  target.setPointerCapture(event.pointerId)\n  windowGesture = {', `  try { target.setPointerCapture(event.pointerId) } catch (error) {
+    if (error?.name !== 'NotFoundError' && error?.name !== 'InvalidStateError') throw error
+  }
+  windowGesture = {
+    pointerType: event.pointerType,`)
 adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventListener('pointerdown', (event) => {
-  if (event.isPrimary && event.button === 0 && windowGesture?.pointerId === event.pointerId)
+  const newMousePress = event.pointerType === 'mouse' && windowGesture?.pointerType === 'mouse'
+  if (event.isPrimary && event.button === 0 && (newMousePress || windowGesture?.pointerId === event.pointerId))
     endWindowGesture()
 }, true)
 surface.addEventListener('pointerdown', (event) => {`)
