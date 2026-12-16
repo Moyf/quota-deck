@@ -7,12 +7,14 @@ pub enum CycleMarker {
     Started { at: u64 },
     StartedEarly { at: u64 },
     Ended { at: u64 },
+    Handoff { started_at: u64, ended_at: u64 },
 }
 
 impl CycleMarker {
     pub fn time(self) -> u64 {
         match self {
             Self::Started { at } | Self::StartedEarly { at } | Self::Ended { at } => at,
+            Self::Handoff { started_at, ended_at } => started_at.max(ended_at),
         }
     }
 }
@@ -109,9 +111,16 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             if start >= old.reset
                 || (old.reset - start <= DEADLINE_TOLERANCE_MS && p.time >= old.reset)
             {
-                result
-                    .cycles
-                    .push((p.period, CycleMarker::Ended { at: old.reset }));
+                if start.abs_diff(old.reset) <= DEADLINE_TOLERANCE_MS {
+                    marker = CycleMarker::Handoff {
+                        started_at: start,
+                        ended_at: old.reset,
+                    };
+                } else {
+                    result
+                        .cycles
+                        .push((p.period, CycleMarker::Ended { at: old.reset }));
+                }
             } else if let Some((_, changed_at)) = recovery.filter(|(last_used, changed_at)| {
                 let recovered = points[*changed_at];
                 last_used.time <= start
@@ -171,7 +180,8 @@ pub(super) fn balance(
         .cycles
         .iter()
         .filter_map(|&(len, marker)| match marker {
-            CycleMarker::Ended { at } if len == period => Some(at),
+            CycleMarker::Ended { at } | CycleMarker::Handoff { ended_at: at, .. }
+                if len == period => Some(at),
             _ => None,
         })
         .collect();

@@ -48,10 +48,15 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                 }
             }
             let cycle_markers: Vec<_> = markers.iter().map(|event| {
+                if let CycleMarker::Handoff { started_at, ended_at } = *event {
+                    return json!({"kind":"cycleHandoff","t":started_at,"endedAt":ended_at,
+                        "plotAt":event.time().max(span.start)});
+                }
                 let kind = match event {
                     CycleMarker::Started { .. } => "cycleStarted",
                     CycleMarker::StartedEarly { .. } => "cycleStartedEarly",
                     CycleMarker::Ended { .. } => "cycleEnded",
+                    CycleMarker::Handoff { .. } => unreachable!(),
                 };
                 let at = event.time();
                 if at < span.start {
@@ -218,14 +223,14 @@ mod tests {
         };
         let first = start + 60_000;
         let now = first + 300_000;
-        let current = data(start + WEEK + 500, 15);
+        let current = data(start + WEEK, 15);
         let snapshot = json!({"providers":{"codex":{"dataAt":now,"data":current}},"history":[
             {"provider":"codex","timestampMs":start-360_000,"sampleIntervalMs":300_000,
              "data":data(start,9)},
             {"provider":"codex","timestampMs":start-60_000,"sampleIntervalMs":300_000,
              "data":data(start,10)},
             {"provider":"codex","timestampMs":first,"sampleIntervalMs":300_000,
-             "data":data(start+WEEK,3)},
+             "data":data(start+WEEK-500,3)},
             {"provider":"codex","timestampMs":now,"sampleIntervalMs":300_000,"data":current}
         ]});
         let charts = codex(
@@ -239,10 +244,9 @@ mod tests {
         );
         assert_eq!(charts[0]["balance"], json!([[[first, 97.0], [now, 85.0]]]));
         assert_eq!(charts[0]["resets"], json!([]));
-        assert_eq!(charts[0]["start"], start + 500);
+        assert_eq!(charts[0]["start"], start);
         assert_eq!(charts[0]["cycleMarkers"], json!([
-            {"t":start,"kind":"cycleEnded","plotAt":start+500},
-            {"t":start,"kind":"cycleStarted","plotAt":start+500}
+            {"t":start-500,"endedAt":start,"kind":"cycleHandoff","plotAt":start}
         ]));
         assert_eq!(charts[0]["gaps"], json!([]));
     }
