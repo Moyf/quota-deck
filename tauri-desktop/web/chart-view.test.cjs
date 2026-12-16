@@ -76,6 +76,23 @@ test('coupon view clips forecasts to the same endpoint without changing the unde
   assert.equal(charts.until(earlier,10*hour).budget,null)
   assert.equal(charts.until(plot,17*hour).projection.depleted,true)
 })
+test('coupon caption keeps the gold depletion time, separate from the green projection',()=>{
+  const title={children:[],append(el){this.children.push(el.textContent)}}
+  const browser={QuotaFormat:window.QuotaFormat}
+  const document={createElement:()=>({})}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser,document})
+  const depletionAt=new Date(2026,11,16,23,0).getTime()
+  const render=budget=>{
+    title.children=[]
+    browser.quotaCharts.pace({firstElementChild:title},
+      {budget,rate:[[[hour,3]]],projection:{end:depletionAt-hour}},hour,60000)
+    assert.equal(title.textContent,'实测 3.0')
+    return title.children
+  }
+  assert.deepEqual(render({meanPerHour:2,depletionAt}),['预测均速 2.0','预计 12-16 23:00 耗尽'])
+  assert.deepEqual(render({meanPerHour:2}),['目标均速 2.0'])
+  assert.deepEqual(render(null),[])
+})
 test('the rate scale is stable for minor changes and separate between views',()=>{
   const plot={id:'weekly',start:0,end:week}
   assert.equal(charts.axis(plot,17),20)

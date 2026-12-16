@@ -121,6 +121,12 @@ window.quotaCharts = (() => {
       target.className = 'target-pace'
       target.textContent = (series.budget.depletionAt ? '预测均速 ' : '目标均速 ') + series.budget.meanPerHour.toFixed(1)
       title.append(target)
+      if (series.budget.depletionAt) {
+        const end = document.createElement('span')
+        end.className = 'target-pace'
+        end.textContent = '预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽'
+        title.append(end)
+      }
     }
   }
 

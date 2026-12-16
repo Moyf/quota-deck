@@ -130,6 +130,7 @@ adapt("      guideHit.setAttribute('d', guide.getAttribute('d'))", `      if (ba
       guideHit.setAttribute('d', guide.getAttribute('d'))`)
 adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + (series.budget.depletionAt ? ' · 预测 ' : ' · 建议 ') + format.formatNumber(rate)
         + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
+        + (series.budget.depletionAt ? '\\n预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽' : '')
       return format.formatDateTime(t) + ' · 预测速率 '`)
 adapt('series.forecastDurationMs','series.lookbackMs')
 adapt('Number.isFinite(series.forecastRate)','series.projection != null')
