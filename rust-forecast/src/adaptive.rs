@@ -42,12 +42,48 @@ pub(super) fn pressure(period: i64, remaining_ms: i64, opts: WeightedOptions) ->
     let x = ((remaining_ms - full) as f64 / (begin - full) as f64)
         .clamp(0., 1.)
         .powi(2);
-    1. - x * x * (3. - 2. * x)
+    1. - smoothstep(x)
 }
 
-/// Cap the early-exhaustion estimate with recent measured spend, not elapsed
-/// time between readings. Missing and short-window-capped time is not quiet.
-fn weekly_evidence_cap(rows: &[Sample<'_>], win: Window<'_>, now: i64, gap: f64) -> Option<f64> {
+#[derive(Debug, PartialEq)]
+struct WeeklyEvidence {
+    rate: f64,
+    confidence: f64,
+}
+
+fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+
+fn apply_recent_pace(points: &mut [Point], recent: f64, period: i64, left: f64) {
+    // Scaling a quiet profile up to spend the budget would multiply a
+    // short-lived surge too. Compensate only the positive correction.
+    let gain = if period == WEEK {
+        (area(points) / left).min(1.)
+    } else {
+        1.
+    };
+    let now = points[0].0;
+    for (t, v) in points {
+        let ahead = (*t - now) / HOUR as f64;
+        if ahead >= 6. {
+            break;
+        }
+        let weight = 0.55 * (-ahead).exp() * (1. - ahead / 6.);
+        let delta = recent - *v;
+        *v += weight * if delta > 0. { delta * gain } else { delta };
+    }
+}
+
+/// The daily rhythm is useful immediately. Shortening the forecast needs
+/// separate evidence of sustained demand within this quota window.
+fn weekly_evidence(
+    rows: &[Sample<'_>],
+    win: Window<'_>,
+    now: i64,
+    gap: f64,
+) -> Option<WeeklyEvidence> {
     let from = (now - DAY).max(win.start());
     let gap = gap.clamp(1., 5.);
     let mut current = rows
@@ -59,11 +95,12 @@ fn weekly_evidence_cap(rows: &[Sample<'_>], win: Window<'_>, now: i64, gap: f64)
         .filter(|p| p.window.id == win.id && p.window.period == win.period);
     let mut newer = current.next()?;
     let matches_window = |p: Sample<'_>| p.window.reset.abs_diff(win.reset) <= 1_000;
-    if !matches_window(newer) {
+    if !matches_window(newer) || (now - newer.t) as f64 > newer.interval as f64 * gap {
         return None;
     }
 
-    let mut latest = None;
+    let mut recent_run = 0;
+    let mut continuous = true;
     let mut covered = 0;
     let mut used = 0.;
     for older in current {
@@ -75,21 +112,26 @@ fn weekly_evidence_cap(rows: &[Sample<'_>], win: Window<'_>, now: i64, gap: f64)
             break;
         }
         if super::pace::valid_pair(older, newer, gap) {
-            latest.get_or_insert(newer);
+            if continuous {
+                recent_run += newer.t - older.t;
+            }
             covered += newer.t - older.t;
             used += older.remaining - newer.remaining;
+        } else {
+            continuous = false;
         }
         newer = older;
     }
-    let latest = latest?;
-    if covered < DAY / 2 || (now - latest.t) as f64 > latest.interval as f64 * gap {
+    if covered <= 4 * HOUR || recent_run == 0 {
         return None;
     }
-
-    // Compared with the observed-only mean, this discounts by covered/24h.
-    // It limits confidence in cutting the gold curve short; it does not fill in
-    // missing history or estimate zero actual usage during a gap.
-    Some(used * HOUR as f64 / DAY as f64)
+    // Count only valid pairs. A single poll after a gap must not restore
+    // yesterday's confidence; rebuild it over the existing one-hour pace window.
+    let coverage = smoothstep((covered - 4 * HOUR) as f64 / (DAY - 4 * HOUR) as f64);
+    Some(WeeklyEvidence {
+        rate: used * HOUR as f64 / covered as f64,
+        confidence: coverage * smoothstep(recent_run as f64 / HOUR as f64),
+    })
 }
 
 /// Keep the learned peaks and quiet hours. If the budget runs out well
@@ -148,6 +190,14 @@ pub(super) fn guide<T: TimeZone>(
         // Only splitting that rhythm by day type needs multiple dates.
         let sigma = f64::from(opts.sigma_minutes);
         let typical = d.all.mean();
+        // Learn the shape before moving the endpoint. With less than half
+        // a day across *all* history, start near an even allocation. An
+        // established routine survives a weekly reset.
+        let rhythm = if win.period == WEEK {
+            smoothstep(d.all.observed as f64 / (DAY / 2) as f64)
+        } else {
+            1.
+        };
         let today = date(tz, now as f64).map(ord);
         let week = today.and_then(|day| d.calendar.fit(day, sigma));
         let group_trust = d.calendar.group_coverage()
@@ -158,15 +208,15 @@ pub(super) fn guide<T: TimeZone>(
                         * (g.observed as f64 / DAY as f64).min(1.)
                 })
                 .fold(1., f64::min);
-        let groups =
-            (group_trust > 0.).then(|| d.groups.each_ref().map(|g| weighted::smooth(g, sigma)));
-        let base = weighted::smooth(&d.all, sigma);
+        let profile_for =
+            |slots: &weighted::Slots| weighted::smooth(slots, sigma, win.period == WEEK);
+        let groups = (group_trust > 0.).then(|| d.groups.each_ref().map(profile_for));
+        let base = profile_for(&d.all);
         let recent = today.zip(d.recent_days.as_ref()).map(|(day, days)| {
             let evidence = d
                 .calendar
                 .recent(day, local_hour(tz, now as f64 / HOUR as f64));
-            let profile =
-                (d.all.observed > DAY && days.mean() > 0.).then(|| weighted::smooth(days, sigma));
+            let profile = (d.all.observed > DAY && days.mean() > 0.).then(|| profile_for(days));
             (evidence, profile)
         });
         let expected = move |day: i32, h: f64| {
@@ -203,11 +253,7 @@ pub(super) fn guide<T: TimeZone>(
             if day == today {
                 v *= factor;
             }
-            if let Some(recent) = d.recent_rate {
-                let mix = 0.55 * (-ahead).exp() * (1. - ahead / 6.).max(0.);
-                v += (recent - v) * mix;
-            }
-            v.max(0.)
+            (typical * (1. - rhythm) + v * rhythm).max(0.)
         }
     });
     let span = end - now;
@@ -220,13 +266,19 @@ pub(super) fn guide<T: TimeZone>(
             (t, learned.as_ref().map_or(1., |f| f(t)))
         })
         .collect();
+    let required = left * HOUR as f64 / span as f64;
+    if let (Some(_), Some(recent)) = (&learned, data.as_ref().and_then(|d| d.recent_rate)) {
+        apply_recent_pace(&mut base, recent, win.period, left);
+    }
     let expected = area(&base);
     let mean = expected * HOUR as f64 / span as f64;
     // Smooth profiles are conditional on observed time. Sparse active
     // samples can overstate normal throughput, so cap the mean, not peaks.
     if win.period == WEEK && learned.is_some() && span > 8 * HOUR && expected > left {
-        if let Some(pace) = weekly_evidence_cap(rows, win, now, opts.gap_factor) {
-            if fit_until_empty(&mut base, left, (pace / mean).min(1.), end) {
+        if let Some(evidence) = weekly_evidence(rows, win, now, opts.gap_factor) {
+            let demand = mean.min(evidence.rate);
+            let rate = required + evidence.confidence * (demand - required);
+            if rate > required && fit_until_empty(&mut base, left, rate / mean, end) {
                 return base;
             }
         }
@@ -294,7 +346,8 @@ mod tests {
             capped: false,
             credit_deadline: None,
         };
-        let cap = |rows: &[Sample<'_>]| weekly_evidence_cap(rows, win, now, 1.5);
+        let evidence = |rows: &[Sample<'_>]| weekly_evidence(rows, win, now, 1.5);
+        let cap = |rows: &[Sample<'_>]| evidence(rows).map(|e| e.rate);
 
         assert_eq!(cap(&[sample(96, 90.), sample(0, 5.)]), None);
         let mut stale: Vec<_> = (6..=18)
@@ -307,30 +360,128 @@ mod tests {
         let resumed: Vec<_> = std::iter::once(sample(96, 98.))
             .chain((0..=12).rev().map(|ago| sample(ago, 5. + 2. * ago as f64)))
             .collect();
-        assert_eq!(cap(&resumed), Some(1.));
-        assert_eq!(cap(&resumed[5..]), None, "an eight-hour run is not a day");
+        assert_eq!(cap(&resumed), Some(2.));
+        let twelve = evidence(&resumed).unwrap().confidence;
+        let eight = evidence(&resumed[5..]).unwrap().confidence;
+        assert!(0. < eight && eight < twelve && twelve < 1.);
+        assert_eq!(cap(&resumed[9..]), None, "four hours are the lower edge");
 
         let full: Vec<_> = (0..=24)
             .rev()
             .map(|ago| sample(ago, 25. + 2. * ago as f64))
             .collect();
         assert_eq!(cap(&full), Some(2.));
+        assert_eq!(evidence(&full).unwrap().confidence, 1.);
         let intermittent: Vec<_> = full
             .iter()
             .copied()
             .filter(|row| !(6..=9).contains(&((now - row.t) / HOUR)))
             .collect();
-        assert_eq!(cap(&intermittent), Some(38. / 24.));
+        assert_eq!(cap(&intermittent), Some(2.));
+        assert!(evidence(&intermittent).unwrap().confidence < 1.);
         let mut capped = full.clone();
-        for row in capped.iter_mut().take(14) {
+        for row in capped.iter_mut().take(20) {
             row.capped = true;
         }
         assert_eq!(cap(&capped), None, "short-window caps are not observations");
         let mut refilled = full;
-        for row in refilled.iter_mut().rev().take(9) {
+        for row in refilled.iter_mut().rev().take(5) {
             row.remaining += 20.;
         }
         assert_eq!(cap(&refilled), None, "do not reuse pre-recovery usage");
+    }
+
+    #[test]
+    fn coverage_changes_the_horizon_gradually_at_four_eight_and_twelve_hours() {
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: WEEK,
+        };
+        let step = HOUR / 12;
+        let rows: Vec<_> = (0..=288)
+            .map(|i| Sample {
+                window: win,
+                t: i * step,
+                remaining: 100. - i as f64 / 6.,
+                interval: step,
+                plan: None,
+                capped: false,
+                credit_deadline: None,
+            })
+            .collect();
+        let next_six = |i: usize| {
+            let p = rows[i];
+            let curve = guide(
+                &Utc,
+                &rows[..=i],
+                win,
+                p.t,
+                win.reset,
+                p.remaining,
+                Default::default(),
+            );
+            assert!((area(&curve) - p.remaining).abs() < 1e-6);
+            let duration = curve.last().unwrap().0 - curve[0].0;
+            // Uniform input has a constant rate, even when the endpoint moves.
+            (curve[0].1 * 6., duration / HOUR as f64)
+        };
+        for i in [48, 96, 144] {
+            let (before, _) = next_six(i - 1);
+            let (after, _) = next_six(i + 1);
+            assert!((after - before).abs() < 0.2);
+        }
+        assert_eq!(next_six(48).1, 164.);
+        assert!(next_six(96).1 < 160. - 8.);
+        assert!((next_six(288).1 - 26.).abs() < 1e-6);
+        let mut resumed = rows[..=240].to_vec();
+        resumed.extend_from_slice(&rows[276..]);
+        let trust = |n| {
+            weekly_evidence(&resumed[..n], win, resumed[n - 1].t, 1.5).map_or(0., |e| e.confidence)
+        };
+        assert_eq!(trust(242), 0.);
+        assert!(0. < trust(243) && trust(243) < trust(resumed.len()));
+    }
+
+    #[test]
+    fn short_history_keeps_guidance_without_repeating_a_single_burst_all_week() {
+        let now = 3 * HOUR;
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: WEEK,
+        };
+        let rows: Vec<_> = (0..=36)
+            .map(|i| Sample {
+                window: win,
+                t: i * HOUR / 12,
+                remaining: if i < 5 { 100. } else { 99. },
+                interval: HOUR / 12,
+                plan: None,
+                capped: false,
+                credit_deadline: None,
+            })
+            .collect();
+        let line = guide(&Utc, &rows, win, now, win.reset, 99., Default::default());
+        assert_eq!(line.last().unwrap().0, WEEK as f64);
+        assert!((area(&line) - 99.).abs() < 1e-7);
+        let next_day = line.iter().filter(|(time, _)| (*time as i64) >= DAY);
+        let high = next_day.clone().map(|p| p.1).fold(0., f64::max);
+        let low = next_day.map(|p| p.1).fold(f64::MAX, f64::min);
+        assert!(low > 0. && high > low && high < 2. * low);
+    }
+
+    #[test]
+    fn quiet_hours_do_not_multiply_a_short_restart_by_the_budget_scale() {
+        let mut curve: Vec<_> = (0..=48).map(|i| ((i * BIN) as f64, 0.1)).collect();
+        let left = 60.;
+        let measured = 4.;
+        apply_recent_pace(&mut curve, measured, WEEK, left);
+        let scale = left / area(&curve);
+        let boost = (curve[0].1 - curve[24].1) * scale;
+        assert!(boost > 0. && boost <= 0.55 * measured);
+        assert_eq!(curve[24].1, 0.1);
+        assert_eq!(curve[48].1, 0.1);
     }
 
     #[test]
@@ -342,12 +493,16 @@ mod tests {
             json!({"windows":[{"id":"secondary_window","periodMs":WEEK,
                 "resetAt":at,"usedPercent":used}]})
         };
-        let sample = |at, interval, data| {
-            json!({"provider":"codex","timestampMs":at,"sampleIntervalMs":interval,"data":data})
-        };
+        let sample = |at, interval, data| json!({"provider":"codex","timestampMs":at,"sampleIntervalMs":interval,"data":data});
         let history: Vec<_> = (1..=48)
             .rev()
-            .map(|i| sample(previous_reset - i * HOUR, HOUR, data(previous_reset, (48 - i) * 2)))
+            .map(|i| {
+                sample(
+                    previous_reset - i * HOUR,
+                    HOUR,
+                    data(previous_reset, (48 - i) * 2),
+                )
+            })
             .chain([
                 sample(now - 96 * HOUR, 5 * 60_000, data(reset, 10)),
                 sample(now, 5 * 60_000, data(reset, 95)),
@@ -418,11 +573,11 @@ mod tests {
         assert_eq!(budget.mean_per_hour, 1.);
         assert_eq!(budget.pressure, 0.);
         assert!(early.guide.last().unwrap()[0] < 1.);
-        // With only half a day observed, the 2 pp/h measured rate caps the
-        // estimate at 1 pp/h. The pressure setting cannot move a supported
-        // early endpoint to the deadline.
+        // Half a day of evidence blends deadline guidance and measured pace.
         let partial = plot(60, 12, 2, None, Mode::Adaptive).budget.unwrap();
-        assert_eq!(partial.depletion_at, Some((now + 40 * HOUR) as u64));
+        assert!(
+            (now + 20 * HOUR..now + 52 * HOUR).contains(&(partial.depletion_at.unwrap() as i64))
+        );
         assert_eq!(partial.pressure, 0.);
         assert_eq!(
             plot(36, 12, 2, None, Mode::Adaptive)
