@@ -167,18 +167,19 @@ window.quotaCharts = (() => {
     const labels = {scheduled:'周期重置', earlyCycle:'提前进入新周期', newCycle:'进入新周期',
       inCycleReset:'周期内重置', restored:'提前恢复满额', rise:'额度回升'}
     const confirmed = new Map()
-    for (const {kind, t} of series.cycleMarkers || []) {
-      if (t < series.start || t > series.end) continue
-      const label = {cycleEnded:'旧周期结束', cycleStarted:'新周期开始'}[kind]
+    for (const {kind, t, plotAt = t} of series.cycleMarkers || []) {
+      if (plotAt < series.start || plotAt > series.end) continue
+      const label = {cycleEnded:'旧周期结束', cycleStarted:'新周期开始',
+        cycleStartedEarly:'周期内重置／新周期开始'}[kind]
       if (!label) continue
-      const labels = confirmed.get(t) || []
-      if (!labels.includes(label)) labels.push(label)
-      confirmed.set(t, labels)
+      const marker = confirmed.get(t) || {plotAt, labels:[]}
+      if (!marker.labels.includes(label)) marker.labels.push(label)
+      confirmed.set(t, marker)
     }
-    for (const [t, labels] of confirmed) {
+    for (const [t, {plotAt, labels}] of confirmed) {
       // A boundary is not a balance sample. Keep it at the axis edge.
       const marker = el('span', 'chart-reset')
-      marker.style.left = (px(t) / 10) + '%'
+      marker.style.left = (px(plotAt) / 10) + '%'
       marker.style.top = '0%'
       marker.style.height = '0%'
       marker.classList.add('event-cycle')

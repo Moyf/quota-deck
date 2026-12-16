@@ -47,9 +47,18 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                     }
                 }
             }
-            let cycle_markers: Vec<_> = markers.iter().map(|event| match event {
-                CycleMarker::Started { at } => json!({"kind":"cycleStarted","t":at}),
-                CycleMarker::Ended { at } => json!({"kind":"cycleEnded","t":at}),
+            let cycle_markers: Vec<_> = markers.iter().map(|event| {
+                let kind = match event {
+                    CycleMarker::Started { .. } => "cycleStarted",
+                    CycleMarker::StartedEarly { .. } => "cycleStartedEarly",
+                    CycleMarker::Ended { .. } => "cycleEnded",
+                };
+                let at = event.time();
+                if at < span.start {
+                    json!({"kind":kind,"t":at,"plotAt":span.start})
+                } else {
+                    json!({"kind":kind,"t":at})
+                }
             }).collect();
             let daily: Vec<_> = facts
                 .daily
@@ -209,7 +218,7 @@ mod tests {
         };
         let first = start + 60_000;
         let now = first + 300_000;
-        let current = data(start + WEEK, 15);
+        let current = data(start + WEEK + 500, 15);
         let snapshot = json!({"providers":{"codex":{"dataAt":now,"data":current}},"history":[
             {"provider":"codex","timestampMs":start-360_000,"sampleIntervalMs":300_000,
              "data":data(start,9)},
@@ -230,10 +239,43 @@ mod tests {
         );
         assert_eq!(charts[0]["balance"], json!([[[first, 97.0], [now, 85.0]]]));
         assert_eq!(charts[0]["resets"], json!([]));
+        assert_eq!(charts[0]["start"], start + 500);
         assert_eq!(charts[0]["cycleMarkers"], json!([
-            {"t":start,"kind":"cycleEnded"},{"t":start,"kind":"cycleStarted"}
+            {"t":start,"kind":"cycleEnded","plotAt":start+500},
+            {"t":start,"kind":"cycleStarted","plotAt":start+500}
         ]));
         assert_eq!(charts[0]["gaps"], json!([]));
+    }
+
+    #[test]
+    fn early_cycle_reason_survives_clipping_of_the_recovery_pair() {
+        let start = 1_800_000_000_000u64;
+        let period = 18_000_000;
+        let due = start + 10 * 60_000;
+        let data = |reset, used| {
+            json!({"windows":[{"id":"primary_window","label":"Short",
+            "periodMs":period,"resetAt":reset,"usedPercent":used}]})
+        };
+        let first = start + 60_000;
+        let now = first + 300_000;
+        let current = data(start + period, 6);
+        let snapshot = json!({"providers":{"codex":{"dataAt":now,"data":current}},"history":[
+            {"provider":"codex","timestampMs":start-360_000,"sampleIntervalMs":300_000,
+             "data":data(due,48)},
+            {"provider":"codex","timestampMs":start-240_000,"sampleIntervalMs":300_000,
+             "data":data(due,51)},
+            {"provider":"codex","timestampMs":first,"sampleIntervalMs":300_000,
+             "data":data(start+period,4)},
+            {"provider":"codex","timestampMs":now,"sampleIntervalMs":300_000,"data":current}
+        ]});
+        let charts = codex(
+            &Dataset::codex(&snapshot), Mode::Off, 0, now, 5, Default::default(), 20,
+        );
+        assert_eq!(charts[0]["balance"], json!([[[first, 96.0], [now, 94.0]]]));
+        assert_eq!(charts[0]["resets"], json!([]));
+        assert_eq!(charts[0]["cycleMarkers"], json!([
+            {"t":start,"kind":"cycleStartedEarly"}
+        ]));
     }
 
     #[test]

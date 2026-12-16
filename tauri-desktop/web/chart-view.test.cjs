@@ -116,15 +116,16 @@ test('weekly heading arrows flank the label and disable at the history limits',(
 
 test('confirmed cycle markers use official boundary time without inventing balance or double-drawing a shared boundary',()=>{
   const start = new Date(2026,11,15,8).getTime(), next = start + 3*60000
-  const markers = []
+  const markers = [], at = start - 500
   charts.balanceEvents({append:m=>markers.push(m)}, {start,end:start+hour,resets:[],cycleMarkers:[
-    {kind:'cycleEnded',t:start},{kind:'cycleStarted',t:start},
-    {kind:'cycleStarted',t:next},{kind:'cycleStarted',t:start-1}
+    {kind:'cycleEnded',t:at,plotAt:start},{kind:'cycleStarted',t:at,plotAt:start},
+    {kind:'cycleStartedEarly',t:next},{kind:'cycleStarted',t:start-1500}
   ]}, t=>(t-start)/60000*100, ()=>{throw Error('not a balance measurement')},
   ()=>({style:{},dataset:{},classList:new Set(),setAttribute(k,v){this[k]=v}}))
   assert.equal(markers.length,2)
-  assert.match(markers[0].dataset.tooltip,/08:00 · 旧周期结束／新周期开始$/)
-  assert.match(markers[1].dataset.tooltip,/08:03 · 新周期开始$/)
+  assert.match(markers[0].dataset.tooltip,/07:59 · 旧周期结束／新周期开始$/)
+  assert.equal(markers[0].style.left,'0%')
+  assert.match(markers[1].dataset.tooltip,/08:03 · 周期内重置／新周期开始$/)
   assert.equal(markers[1].style.left,'30%')
   assert.equal(markers[1].style.height,'0%')
 })
