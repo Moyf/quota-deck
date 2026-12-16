@@ -218,6 +218,7 @@ mod tests {
                 next.reset,
                 100.,
                 Default::default(),
+                false,
             );
             assert!((area(&guide) - 100.).abs() < 1e-6);
             assert!(guide.iter().all(|p| (p.1 - guide[0].1).abs() < 1e-8));
@@ -244,7 +245,16 @@ mod tests {
         fresh.window = win;
         rows.push(fresh);
         let future = |history: &[Sample]| {
-            adaptive::guide(&Utc, history, win, now, win.reset, 100., Default::default())
+            adaptive::guide(
+                &Utc,
+                history,
+                win,
+                now,
+                win.reset,
+                100.,
+                Default::default(),
+                false,
+            )
         };
         let protected = future(&rows);
         for s in &mut rows {

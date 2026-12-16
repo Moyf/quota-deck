@@ -81,6 +81,16 @@ pub struct RatePlot {
     pub total: f64,
 }
 
+/// Retain only the last early decision for the same owner's weekly meter.
+/// The caller discards this in-memory state when the account changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EarlyDepletion {
+    id: String,
+    plan: Option<String>,
+    reset: u64,
+    credit: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct Window<'a> {
     id: &'a str,
@@ -533,6 +543,19 @@ pub fn calculate_observed<T: TimeZone>(
     tz: &T,
     options: WeightedOptions,
 ) -> Option<Vec<RatePlot>> {
+    calculate_with_state(input, provider, mode, now, tz, options, &mut None)
+}
+
+pub fn calculate_with_state<T: TimeZone>(
+    input: &Observations,
+    provider: &LiveQuota,
+    mode: Mode,
+    now: u64,
+    tz: &T,
+    options: WeightedOptions,
+    early: &mut Option<EarlyDepletion>,
+) -> Option<Vec<RatePlot>> {
+    let previous = early.take();
     let now = i64::try_from(now).ok()?;
     let rows = if mode == Mode::Off {
         vec![]
@@ -598,10 +621,21 @@ pub fn calculate_observed<T: TimeZone>(
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
                         let end = credit_target.map_or(win.reset, |t| t as i64);
-                        let points =
-                            adaptive::guide(tz, &scoped, win, now, end, remaining, options);
+                        let key = (win.period == WEEK).then(|| EarlyDepletion {
+                            id: value.id.clone(),
+                            plan: provider.plan.clone(),
+                            reset: value.reset,
+                            credit: credit_target,
+                        });
+                        let continuing = key.is_some() && key == previous;
+                        let points = adaptive::guide(
+                            tz, &scoped, win, now, end, remaining, options, continuing,
+                        );
                         if remaining > 0. {
                             let until = points.last()?.0.round() as i64;
+                            if until < end {
+                                *early = key;
+                            }
                             let duration = (until - now).max(1);
                             budget = Some(Budget {
                                 depletion_at: (until < end).then_some(until as u64),

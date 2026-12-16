@@ -54,7 +54,7 @@ use quota_deck_rust::providers::Scope;
 
 #[cfg(feature = "desktop")]
 pub(crate) struct ReportSnapshot {
-    pub(crate) dataset: std::sync::Mutex<Option<std::sync::Arc<Dataset>>>,
+    pub(crate) charts: std::sync::Mutex<crate::charts::ChartSession>,
     binding: std::sync::Mutex<OwnerEpoch<Scope>>,
 }
 
@@ -62,7 +62,7 @@ pub(crate) struct ReportSnapshot {
 impl Default for ReportSnapshot {
     fn default() -> Self {
         Self {
-            dataset: Default::default(),
+            charts: Default::default(),
             binding: std::sync::Mutex::new(OwnerEpoch {
                 revision: 0,
                 window_epoch: 0,
@@ -79,14 +79,15 @@ impl ReportSnapshot {
     pub(crate) fn clear(&self) -> Result<(), &'static str> {
         let mut binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
         binding.replace(None);
-        *self.dataset.lock().map_err(|_| "图表不可用")? = None;
+        self.charts.lock().map_err(|_| "图表不可用")?.replace(None, false);
         Ok(())
     }
 
     pub(crate) fn begin_refresh(&self) -> Result<bool, &'static str> {
         let mut binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
-        *self.dataset.lock().map_err(|_| "图表不可用")? = None;
-        Ok(binding.owner.as_ref().is_some_and(|s| !s.is_current()) && binding.replace(None))
+        let changed = binding.owner.as_ref().is_some_and(|s| !s.is_current()) && binding.replace(None);
+        self.charts.lock().map_err(|_| "图表不可用")?.replace(None, binding.owner.is_some());
+        Ok(changed)
     }
 
     pub(crate) fn install(
@@ -95,8 +96,10 @@ impl ReportSnapshot {
         owner: Option<Scope>,
     ) -> Result<bool, &'static str> {
         let mut binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
-        let changed = binding.replace(owner.filter(Scope::is_current));
-        *self.dataset.lock().map_err(|_| "图表不可用")? = Some(data);
+        let owner = owner.filter(Scope::is_current);
+        let same_owner = owner.is_some() && binding.owner == owner;
+        let changed = binding.replace(owner);
+        self.charts.lock().map_err(|_| "图表不可用")?.replace(Some(data), same_owner);
         Ok(changed)
     }
 }
@@ -305,9 +308,10 @@ pub async fn weekly_report_data(
             .map_err(|_| "用量历史不可用")?;
         let snapshot = state
             .snapshot
-            .dataset
+            .charts
             .lock()
             .map_err(|_| "图表不可用")?
+            .dataset
             .clone()
             .ok_or("暂无额度快照，请在主窗口刷新后重新打开用量历史。")?;
         let revision = current.revision;
@@ -335,9 +339,10 @@ pub async fn weekly_report_data(
         .map_err(|_| "用量历史不可用")?;
     if !state
         .snapshot
-        .dataset
+        .charts
         .lock()
         .map_err(|_| "图表不可用")?
+        .dataset
         .as_ref()
         .is_some_and(|s| expected.ptr_eq(&Arc::downgrade(s)))
         || !current.permits(revision, Scope::is_current)

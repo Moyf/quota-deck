@@ -483,23 +483,22 @@ mod desktop {
         weekly_offset: u8,
         interval_minutes: u64,
     ) -> Result<Vec<Value>, &'static str> {
-        let snapshot = state.snapshot.dataset.lock().map_err(|_| "图表不可用")?.clone();
-        let Some(data) = snapshot else {
+        let charts = &state.snapshot.charts;
+        let request = charts.lock().map_err(|_| "图表不可用")?.request();
+        let Some((data, revision, mut early)) = request else {
             return Ok(vec![]);
         };
-        tauri::async_runtime::spawn_blocking(move || {
-            charts::codex(
-                &data,
-                mode,
-                weekly_offset,
-                providers::clock(),
-                interval_minutes.clamp(1, 60),
-                weighted,
-                smooth_minutes,
-            )
+        let (plots, early) = tauri::async_runtime::spawn_blocking(move || {
+            let plots = charts::codex_with_state(
+                &data, mode, weekly_offset, providers::clock(), interval_minutes.clamp(1, 60),
+                weighted, smooth_minutes, &mut early,
+            );
+            (plots, early)
         })
         .await
-        .map_err(|_| "图表计算失败")
+        .map_err(|_| "图表计算失败")?;
+        charts.lock().map_err(|_| "图表不可用")?.finish(revision, early);
+        Ok(plots)
     }
 
     #[tauri::command]

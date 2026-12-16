@@ -1,9 +1,42 @@
 //! Adapt Rust results to the existing renderer. History and credentials stay
 //! on the native side. No chart action performs a provider request.
 use quota_app::{Analysis, Dataset, Options};
+use quota_deck_forecast::EarlyDepletion;
 use quota_deck_forecast::Mode;
 use quota_model::history::{BalanceEvent, BreakKind};
 use serde_json::{json, Value};
+use std::sync::Arc;
+
+/// Keep one live forecast decision per account. Jobs compute outside the
+/// snapshot lock and only the most recently requested plot can update it.
+#[derive(Default)]
+pub(crate) struct ChartSession {
+    pub dataset: Option<Arc<Dataset>>,
+    early: Option<EarlyDepletion>,
+    revision: u64,
+}
+
+impl ChartSession {
+    pub fn replace(&mut self, data: Option<Arc<Dataset>>, same_owner: bool) {
+        self.dataset = data;
+        self.revision = self.revision.wrapping_add(1);
+        if !same_owner {
+            self.early = None;
+        }
+    }
+
+    pub fn request(&mut self) -> Option<(Arc<Dataset>, u64, Option<EarlyDepletion>)> {
+        let dataset = self.dataset.clone()?;
+        self.revision = self.revision.wrapping_add(1);
+        Some((dataset, self.revision, self.early.clone()))
+    }
+
+    pub fn finish(&mut self, revision: u64, early: Option<EarlyDepletion>) {
+        if self.revision == revision {
+            self.early = early;
+        }
+    }
+}
 
 pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
     analysis
@@ -106,7 +139,7 @@ pub fn supplier(dataset: &Dataset, now: u64, options: Options) -> Vec<Value> {
         .collect()
 }
 
-pub fn codex(
+pub fn codex_with_state(
     snapshot: &Dataset,
     mode: Mode,
     weekly_offset: u8,
@@ -114,8 +147,9 @@ pub fn codex(
     interval: u64,
     weighted: quota_deck_forecast::WeightedOptions,
     smooth_minutes: u16,
+    early: &mut Option<EarlyDepletion>,
 ) -> Vec<Value> {
-    series(snapshot.analyze(
+    series(snapshot.analyze_with_state(
         now,
         Options {
             mode,
@@ -125,6 +159,7 @@ pub fn codex(
             smooth_minutes,
             interval_minutes: interval,
         },
+        early,
     ))
 }
 
@@ -132,6 +167,76 @@ pub fn codex(
 mod tests {
     use super::*;
     use quota_model::history::WEEK;
+
+    fn codex(
+        snapshot: &Dataset, mode: Mode, offset: u8, now: u64, interval: u64,
+        weighted: quota_deck_forecast::WeightedOptions, smooth: u16,
+    ) -> Vec<Value> {
+        codex_with_state(snapshot, mode, offset, now, interval, weighted, smooth, &mut None)
+    }
+
+    #[test]
+    fn only_adaptive_keeps_the_early_decision_for_the_same_live_window() {
+        const HOUR: u64 = 3_600_000;
+        let now = 2 * WEEK;
+        let reset = now + 48 * HOUR;
+        // A constant 1 pp/h over the last day makes hours to empty equal to
+        // the remaining percentage. Vary only that balance for each scenario.
+        let make = |left: u64, due: u64, credit: Option<u64>, plan: &str| {
+            let data = |ago| json!({
+                "planType":plan,"credits":1,"creditExpiries":[credit],
+                "windows":[{"id":"secondary_window","label":"Weekly","periodMs":WEEK,
+                    "resetAt":due,"usedPercent":100-left-ago}]
+            });
+            let history: Vec<_> = (0..=24_u64).rev().map(|ago| json!({
+                "provider":"codex","timestampMs":now-ago*HOUR,"sampleIntervalMs":HOUR,
+                "data":data(ago)
+            })).collect();
+            Arc::new(Dataset::codex(&json!({
+                "providers":{"codex":{"dataAt":now,"data":data(0)}},"history":history
+            })))
+        };
+        let weekly = |left| make(left, reset, None, "plus");
+        let mut session = ChartSession::default();
+        let draw = |s: &mut ChartSession, input, same, mode, offset| {
+            s.replace(Some(input), same);
+            let (snapshot, revision, mut early) = s.request().unwrap();
+            let plots = codex_with_state(&snapshot, mode, offset, now, 60, Default::default(), 20, &mut early);
+            s.finish(revision, early);
+            plots.into_iter().next().unwrap()
+        };
+        let adaptive = |s: &mut ChartSession, left| {
+            let plot = draw(s, weekly(left), true, Mode::Adaptive, 0);
+            plot["budget"]["depletionAt"].as_u64()
+        };
+        assert_eq!(adaptive(&mut session, 40), None); // exactly 8 h
+        assert_eq!(adaptive(&mut session, 39), Some(now + 39 * HOUR));
+        draw(&mut session, weekly(41), true, Mode::Adaptive, 1);
+        assert_eq!(adaptive(&mut session, 41), Some(now + 41 * HOUR));
+        assert_eq!(adaptive(&mut session, 42), Some(now + 42 * HOUR)); // exactly 6 h
+        assert_eq!(adaptive(&mut session, 43), None);
+        assert_eq!(adaptive(&mut session, 41), None);
+
+        for (input, same) in [
+            (weekly(41), false),
+            (make(41, reset, None, "pro"), true),
+            (make(42, reset + HOUR, None, "plus"), true),
+            (make(40, reset, Some(reset - HOUR), "plus"), true),
+        ] {
+            assert!(adaptive(&mut session, 39).is_some());
+            let plot = draw(&mut session, input, same, Mode::Adaptive, 0);
+            assert!(plot["budget"]["depletionAt"].is_null());
+        }
+        assert!(adaptive(&mut session, 39).is_some());
+        let (_, late, old) = session.request().unwrap();
+        let advanced = draw(&mut session, weekly(41), true, Mode::Advanced, 0);
+        let fresh = codex(&weekly(41), Mode::Advanced, 0, now, 60, Default::default(), 20);
+        assert_eq!(advanced, fresh[0]);
+        assert!(advanced["budget"].is_null());
+        assert_eq!(advanced["guide"].as_array().unwrap().last().unwrap()[0], reset);
+        session.finish(late, old);
+        assert_eq!(adaptive(&mut session, 41), None);
+    }
 
     #[test]
     fn supplier_days_need_no_reset_and_never_imply_a_budget() {

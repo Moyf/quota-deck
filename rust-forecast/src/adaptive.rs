@@ -137,7 +137,7 @@ fn weekly_evidence(
 /// Keep the learned peaks and quiet hours. If the budget runs out well
 /// before the deadline, stop inside the crossing segment. Otherwise leave
 /// the original points untouched for the deadline allocation below.
-fn fit_until_empty(points: &mut Vec<Point>, left: f64, scale: f64, deadline: i64) -> bool {
+fn fit_until_empty(points: &mut Vec<Point>, left: f64, scale: f64, latest: i64) -> bool {
     if scale <= 0. || !scale.is_finite() {
         return false;
     }
@@ -159,7 +159,7 @@ fn fit_until_empty(points: &mut Vec<Point>, left: f64, scale: f64, deadline: i64
             .sqrt();
         let fraction = (2. * per_hour / (start + rate)).clamp(0., 1.);
         let at = a + fraction * (b - a);
-        if at.round() >= (deadline - 8 * HOUR) as f64 {
+        if at.round() > latest as f64 {
             return false;
         }
         points.truncate(i + 1);
@@ -180,6 +180,7 @@ pub(super) fn guide<T: TimeZone>(
     end: i64,
     left: f64,
     opts: WeightedOptions,
+    continuing: bool,
 ) -> Vec<Point> {
     if left == 0. {
         return super::flat(now, end, left);
@@ -274,11 +275,14 @@ pub(super) fn guide<T: TimeZone>(
     let mean = expected * HOUR as f64 / span as f64;
     // Smooth profiles are conditional on observed time. Sparse active
     // samples can overstate normal throughput, so cap the mean, not peaks.
-    if win.period == WEEK && learned.is_some() && span > 8 * HOUR && expected > left {
+    // Millisecond timestamps: enter strictly above 8 h, stay through exactly 6 h.
+    // Only the cutoff carries over. Always refit the curve from current evidence.
+    let latest = end - if continuing { 6 * HOUR } else { 8 * HOUR + 1 };
+    if win.period == WEEK && learned.is_some() && latest > now && expected > left {
         if let Some(evidence) = weekly_evidence(rows, win, now, opts.gap_factor) {
             let demand = mean.min(evidence.rate);
             let rate = required + evidence.confidence * (demand - required);
-            if rate > required && fit_until_empty(&mut base, left, rate / mean, end) {
+            if rate > required && fit_until_empty(&mut base, left, rate / mean, latest) {
                 return base;
             }
         }
@@ -319,7 +323,7 @@ mod tests {
         let original = curve.clone();
         // At half intensity the first two hours are quiet. One point of
         // quota is spent exactly halfway up the following two-hour ramp.
-        assert!(!fit_until_empty(&mut curve, 1., 0.5, 11 * HOUR));
+        assert!(!fit_until_empty(&mut curve, 1., 0.5, 3 * HOUR - 1));
         assert_eq!(curve, original);
         assert!(fit_until_empty(&mut curve, 1., 0.5, WEEK));
         assert_eq!(curve, vec![(0., 0.), (t(2.), 0.), (t(3.), 2.)]);
@@ -420,6 +424,7 @@ mod tests {
                 win.reset,
                 p.remaining,
                 Default::default(),
+                false,
             );
             assert!((area(&curve) - p.remaining).abs() < 1e-6);
             let duration = curve.last().unwrap().0 - curve[0].0;
@@ -462,7 +467,16 @@ mod tests {
                 credit_deadline: None,
             })
             .collect();
-        let line = guide(&Utc, &rows, win, now, win.reset, 99., Default::default());
+        let line = guide(
+            &Utc,
+            &rows,
+            win,
+            now,
+            win.reset,
+            99.,
+            Default::default(),
+            false,
+        );
         assert_eq!(line.last().unwrap().0, WEEK as f64);
         assert!((area(&line) - 99.).abs() < 1e-7);
         let next_day = line.iter().filter(|(time, _)| (*time as i64) >= DAY);
@@ -633,7 +647,7 @@ mod tests {
                 }
             }
             let advanced = weighted::fit(&Utc, &rows, win, now, opts).unwrap();
-            let points = guide(&Utc, &rows, win, now, win.reset, remaining, opts);
+            let points = guide(&Utc, &rows, win, now, win.reset, remaining, opts, false);
             let at = |h: i64| {
                 points
                     .iter()
@@ -676,7 +690,7 @@ mod tests {
             sigma_minutes: 5,
             ..Default::default()
         };
-        let points = guide(&Utc, &rows, win, 26 * HOUR, 30 * HOUR, 84., opts);
+        let points = guide(&Utc, &rows, win, 26 * HOUR, 30 * HOUR, 84., opts, false);
         assert!((area(&points) - 84.).abs() < 1e-8);
         assert!(points[points.len() / 2].1 > points[0].1);
     }
@@ -742,7 +756,16 @@ mod tests {
             }
         }
         let now = 2 * WEEK;
-        let p = guide(&Utc, &rows, win, now, 3 * WEEK, 40., Default::default());
+        let p = guide(
+            &Utc,
+            &rows,
+            win,
+            now,
+            3 * WEEK,
+            40.,
+            Default::default(),
+            false,
+        );
         let at = |h: i64| p.iter().find(|p| p.0 == (now + h * HOUR) as f64).unwrap().1;
         assert!(at(36) > at(60) * 2.);
         let late = guide(
@@ -753,6 +776,7 @@ mod tests {
             3 * WEEK,
             40.,
             Default::default(),
+            false,
         );
         assert_eq!(late.last().unwrap().1, late[0].1);
         assert!(late[late.len() / 2].1 > 2400.);
@@ -798,7 +822,7 @@ mod tests {
         let adv = |r: &[Sample<'_>]| weighted::fit(&Utc, r, win, now, opts).unwrap();
         assert_eq!(adv(&rows).at(12.), adv(last_two).at(12.));
         let ratio = |r: &[Sample<'_>]| {
-            let p = guide(&Utc, r, win, now, win.reset, 50., opts);
+            let p = guide(&Utc, r, win, now, win.reset, 50., opts, false);
             assert!((area(&p) - 50.).abs() < 1e-8);
             p[12 * 4].1 / p[36 * 4].1
         };
@@ -856,7 +880,16 @@ mod tests {
                 };
             }
         }
-        let p = guide(&Utc, &rows, win, now, win.reset, 75., Default::default());
+        let p = guide(
+            &Utc,
+            &rows,
+            win,
+            now,
+            win.reset,
+            75.,
+            Default::default(),
+            false,
+        );
         let at = |day: usize, hour: usize| p[(day * 24 + hour) * 4].1;
         assert!(at(0, 4) < 0.1 * at(0, 12));
         assert!(at(1, 4) < at(3, 4) && at(3, 4) < at(6, 4));
@@ -880,6 +913,7 @@ mod tests {
                 WEEK,
                 left,
                 Default::default(),
+                false,
             );
             assert!((area(&rows) - left).abs() < 1e-8);
             assert!(rows.windows(2).all(|p| p[0].0 < p[1].0));
