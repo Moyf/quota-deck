@@ -528,18 +528,17 @@ mod desktop {
     }
     #[tauri::command]
     fn smoke_test() -> bool {
-        #[cfg(all(windows, feature = "portable"))]
-        if !is_smoke() {
-            // The real WebView has reached its startup handshake.
-            crate::updater::portable::renderer_started();
-        }
         is_smoke()
     }
     fn is_smoke() -> bool {
         std::env::args().any(|arg| arg == "--smoke-test")
     }
     #[tauri::command]
-    fn renderer_ready(app: tauri::AppHandle) {
+    fn renderer_ready(window: tauri::WebviewWindow) {
+        if window.label() != "main" {
+            return;
+        }
+        let app = window.app_handle();
         if is_smoke() {
             if let Some(path) = std::env::var_os("QUOTA_DECK_SMOKE_READY_FILE") {
                 let root = std::env::var_os("QUOTA_DECK_USER_DATA_DIR");
@@ -552,6 +551,9 @@ mod desktop {
             }
             println!("QUOTA_DECK_RENDERER_READY {}", env!("CARGO_PKG_VERSION"));
             app.exit(0);
+        } else {
+            #[cfg(all(windows, feature = "portable"))]
+            crate::updater::portable::renderer_started();
         }
     }
 
