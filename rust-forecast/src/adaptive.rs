@@ -114,49 +114,35 @@ fn weekly_evidence(
         .filter(|p| p.t <= now)
         .take_while(|p| p.t >= from)
         .filter(|p| p.window.id == win.id && p.window.period == win.period);
-    let mut newer = current.next()?;
+    let last = current.next()?;
     let matches_window =
         |p: Sample<'_>| p.window.reset.abs_diff(win.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS;
-    if !matches_window(newer) || (now - newer.t) as f64 > newer.interval as f64 * gap {
+    if !matches_window(last) || (now - last.t) as f64 > last.interval as f64 * gap {
         return None;
     }
 
-    let mut recent_run = 0;
-    let mut continuous = true;
-    let mut covered = 0;
-    let last = newer;
+    // Elapsed time supports the net rate between endpoints. Only continuous
+    // pairs inform the separate pace and time-of-day profiles.
+    let mut first = last;
     for older in current {
         // Samples are sorted, and the last row at a repeated time wins.
-        if older.t == newer.t {
+        if older.t == first.t {
             continue;
         }
         if !matches_window(older)
-            || older.plan != newer.plan
-            || older.remaining < newer.remaining
+            || older.plan != first.plan
+            || older.remaining < first.remaining
             || older.capped
-            || newer.capped
+            || first.capped
         {
             break;
         }
-        // A flat gap gives an exact net change. A drop during a gap still
-        // counts toward the average, but cannot confirm a recent pace.
-        if older.remaining == newer.remaining || super::pace::valid_pair(older, newer, gap) {
-            if continuous {
-                recent_run += newer.t - older.t;
-            }
-            covered += newer.t - older.t;
-        } else {
-            continuous = false;
-        }
-        newer = older;
+        first = older;
     }
-    if covered <= 4 * HOUR || recent_run == 0 {
-        return None;
-    }
-    let coverage = smoothstep((covered - 4 * HOUR) as f64 / (DAY - 4 * HOUR) as f64);
-    Some(WeeklyEvidence {
-        rate: (newer.remaining - last.remaining) * HOUR as f64 / (last.t - newer.t) as f64,
-        confidence: coverage * smoothstep(recent_run as f64 / HOUR as f64),
+    let span = last.t - first.t;
+    (span > 4 * HOUR).then(|| WeeklyEvidence {
+        rate: (first.remaining - last.remaining) * HOUR as f64 / span as f64,
+        confidence: smoothstep((span - 4 * HOUR) as f64 / (DAY - 4 * HOUR) as f64),
     })
 }
 
