@@ -36,7 +36,7 @@
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
     intervalMinutes: Number.isInteger(saved.intervalMinutes) ? Math.max(1, Math.min(60, saved.intervalMinutes)) : 5,
     preferences: normalizePreferences({...storedPreferences,visible:initialVisible}), providers:{},
-    fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
+    fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null, settingsNotice:null,
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
@@ -184,7 +184,7 @@
     return result
   }
   function emit() {
-    const notices=[state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
+    const notices=[state.settingsNotice,state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
     note.hidden = !notices.length
     note.textContent = notices.join(' · ')
     // A page rendering failure must not turn a successful refresh into a
@@ -442,11 +442,21 @@
       {...state.preferences,order:saved.preferences.order,visible:initialVisible,collapsed:saved.preferences.collapsed}:state.preferences,
       sources.map(x=>x.id))
   }
-  function open(id){
+  let openingSettings = null
+  async function open(id){
     pendingDialog=id||null
-    return invoke('open_settings').then(()=>{if(id)send('dialog',id)}).catch(()=>{
-      state.historyNotice='设置窗口无法打开';emit()
-    })
+    // Repeated clicks share one native creation request.
+    if(openingSettings)return openingSettings
+    openingSettings=invoke('open_settings').then(()=>{
+      if(state.settingsNotice){state.settingsNotice=null;emit()}
+      if(pendingDialog)send('dialog',pendingDialog)
+    },err=>{
+      pendingDialog=null
+      state.settingsNotice=typeof err?.settingsError==='string' && err.settingsError.trim()
+        ? err.settingsError : '无法打开设置：窗口请求失败，请重试或重启 Quota Deck'
+      emit()
+    }).finally(()=>{openingSettings=null})
+    return openingSettings
   }
   function setDisplay(source,key,value){
     const id=source.id

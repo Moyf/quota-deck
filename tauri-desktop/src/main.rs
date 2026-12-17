@@ -574,6 +574,8 @@ mod desktop {
                     };
                     app.manage(lease);
                 }
+                #[cfg(windows)]
+                app.manage(crate::settings::StartupWebview(tauri::webview_version().ok()));
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {

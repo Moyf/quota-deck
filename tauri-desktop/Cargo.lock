@@ -2576,6 +2576,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-runtime",
  "windows-sys 0.61.2",
  "zeroize",
 ]

@@ -10,7 +10,7 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
-function mock(response,storage=new Map(),nativeDrag=()=>{}) {
+function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) {
   const calls=[],trays=[],timers=new Map(),native=new Map()
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
@@ -27,7 +27,7 @@ function mock(response,storage=new Map(),nativeDrag=()=>{}) {
       for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
     }
   }
-  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings'||name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
+  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return openSettings();if(name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startDragging:async()=>{calls.push(["native_drag"]);return nativeDrag()},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
@@ -37,6 +37,37 @@ function mock(response,storage=new Map(),nativeDrag=()=>{}) {
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
+test('settings errors survive refresh independently and clear on successful retry',async()=>{
+  const message='设置窗口创建失败：WebView2 初始化失败（0x8007139F），请重启 Quota Deck 后重试'
+  let tries=0
+  const {bridge,surface,live,trays}=mock(name=>{
+    if(name==='refresh')return {providers:{},historyNotice:'历史不可用'}
+    if(name==='list_electron_sources')return []
+    assert.fail(name)
+  },undefined,undefined,()=>{
+    if(++tries===1)throw {settingsError:message}
+    if(tries===2)throw new Error('private path')
+  })
+  await live.events.click()
+  await Promise.all([bridge.openSettings(),bridge.openSettings()])
+  assert.equal(tries,1)
+  assert.equal((await bridge.state()).settingsNotice,message)
+  assert.equal((await bridge.state()).historyNotice,'历史不可用')
+  await bridge.refresh()
+  assert.ok(surface.children.some(n=>n.textContent?.includes(message)))
+  await tick()
+  assert.ok(trays.at(-1).items.some(i=>i.label===message))
+  await bridge.openSettings()
+  assert.match((await bridge.state()).settingsNotice,/窗口请求失败/)
+  assert.doesNotMatch((await bridge.state()).settingsNotice,/private/)
+  await bridge.openSettings()
+  assert.equal((await bridge.state()).settingsNotice,null)
+  assert.equal((await bridge.state()).historyNotice,'历史不可用')
+  assert.ok(!surface.children.some(n=>n.textContent?.includes('窗口请求失败')))
+  await tick()
+  assert.ok(!trays.at(-1).items.some(i=>i.label?.includes('窗口请求失败')))
+})
+
 test('loopback keeps key consent, skips proxies and distinguishes timed requests',async()=>{
   const source={id:'example-local',name:'Local',loopback:true,revision:'example',saved:true,
     url:'http://localhost:18080/usage'}
