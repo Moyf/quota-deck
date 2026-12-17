@@ -155,6 +155,7 @@
 .week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
 .actual-pace {color:#74b5ff}
 .target-pace {color:#e5bd72;margin-inline-start:7px}
+.target-pace + .target-pace {display:inline-block;white-space:nowrap}
 body[data-theme=light] .actual-pace {color:#1564ad}
 body[data-theme=light] .target-pace {color:#936115}
 .chart-caption {align-items:baseline;flex-wrap:wrap}
@@ -164,3 +165,9 @@ body[data-theme=light] .target-pace {color:#936115}
 .chart-gap-edge {stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
 .chart-recommended {stroke-opacity:.85;stroke-linejoin:round}
 .provider-card.dragging {position:relative;z-index:5;will-change:transform}
+/* Confirmed cycle boundaries live on the time axis, not on the balance line. */
+.chart-reset.event-cycle::after {
+  background: transparent;
+  border: 1px solid currentColor;
+  box-sizing: border-box;
+}

@@ -3,6 +3,9 @@ use crate::Meter;
 use crate::observation::Observation;
 use serde_json::Value;
 
+mod codex;
+pub use codex::{CodexBalance, CycleMarker};
+
 #[derive(Clone, Copy)]
 pub struct Sample {
     pub time: u64,
@@ -14,6 +17,7 @@ pub enum BalanceEvent {
     Scheduled { due: u64 },
     EarlyCycle,
     NewCycle,
+    InCycleReset,
     Restored,
     Rise,
 }
@@ -35,6 +39,8 @@ pub struct Break {
 pub struct History {
     pub runs: Vec<Vec<Sample>>,
     pub breaks: Vec<Break>,
+    /// Codex chart rendering only; accounting and forecasts keep measured runs.
+    pub codex_balance: Option<CodexBalance>,
 }
 
 pub const WEEK: u64 = 168 * 3_600_000;
@@ -157,6 +163,9 @@ pub fn analyze_with_gap(
             run.push(sample(p));
         }
         previous = Some(p);
+    }
+    if input.is_codex() {
+        result.codex_balance = Some(codex::balance(input, id, period, span, gap_factor));
     }
     result
 }

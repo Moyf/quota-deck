@@ -207,10 +207,10 @@ pub(super) fn fit<T: TimeZone>(
     let data = collect(tz, rows, win, now, opts, false)?;
     // A single measured decline already supports a profile. The duration
     // still weights the fit, but is not an eligibility threshold (upstream #18).
-    (data.all.mean() > 0.).then(|| smooth(&data.all, opts.sigma_minutes.into()))
+    (data.all.mean() > 0.).then(|| smooth(&data.all, opts.sigma_minutes.into(), false))
 }
 
-pub(super) fn smooth(data: &Slots, sigma: f64) -> DailyProfile {
+pub(super) fn smooth(data: &Slots, sigma: f64, soften_sparse: bool) -> DailyProfile {
     let Slots { used, hours, .. } = data;
     let mean = data.mean();
     let sigma = sigma.clamp(5., 360.);
@@ -226,7 +226,14 @@ pub(super) fn smooth(data: &Slots, sigma: f64) -> DailyProfile {
             amount += used[j] * weight;
             duration += hours[j] * weight;
         }
-        *slot = if duration > 1e-8 {
+        *slot = if soften_sparse {
+            // In the Gaussian tail, even a single distant decrement can
+            // dominate amount / duration. Below one effective slot, fade
+            // the local deviation back to the observed mean.
+            let slot_hours = SLOT as f64 / HOUR as f64;
+            let prior = (slot_hours - duration).max(0.);
+            (amount + prior * mean) / (duration + prior)
+        } else if duration > 1e-8 {
             amount / duration
         } else {
             mean
@@ -240,6 +247,18 @@ mod tests {
     use super::*;
     use crate::{Profile, WEEK, area, project};
     use chrono::Utc;
+
+    #[test]
+    fn an_isolated_drop_does_not_define_unobserved_hours() {
+        let mut data = Slots::new();
+        data.add(0, 1., 1. / 12., SLOT, 0);
+        data.add(144, 0., 1. / 12., SLOT, 0);
+        let profile = smooth(&data, 90., true);
+        assert!(profile.at(0.) > 11.);
+        assert!(profile.at(12.) < 0.1);
+        assert!((profile.at(5.) - data.mean()).abs() < 0.1);
+        assert!(smooth(&data, 90., false).at(5.) > 10.);
+    }
 
     #[test]
     fn short_history_needs_a_measured_decline_but_no_minimum_day() {

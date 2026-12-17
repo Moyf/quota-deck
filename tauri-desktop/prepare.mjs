@@ -83,8 +83,16 @@ adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quo
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
   adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
+// WebView2 may already have lost the active pointer. Window listeners
+// still own movement and cleanup; capture is only an optimization.
+adapt('  target.setPointerCapture(event.pointerId)\n  windowGesture = {', `  try { target.setPointerCapture(event.pointerId) } catch (error) {
+    if (error?.name !== 'NotFoundError' && error?.name !== 'InvalidStateError') throw error
+  }
+  windowGesture = {
+    pointerType: event.pointerType,`)
 adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventListener('pointerdown', (event) => {
-  if (event.isPrimary && event.button === 0 && windowGesture?.pointerId === event.pointerId)
+  const newMousePress = event.pointerType === 'mouse' && windowGesture?.pointerType === 'mouse'
+  if (event.isPrimary && event.button === 0 && (newMousePress || windowGesture?.pointerId === event.pointerId))
     endWindowGesture()
 }, true)
 surface.addEventListener('pointerdown', (event) => {`)
@@ -96,7 +104,7 @@ renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`
     (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
   const predict = showRecommendation && codex
   const guidePoints = now => {
-    if (!showRecommendation || now < series.start || now >= (series.creditTarget ?? series.end)) return []
+    if (!showRecommendation || now < series.start || now >= (series.budget?.depletionAt ?? series.creditTarget ?? series.end)) return []
     if (codex) return series.guide
     return [[now,series.recommended[0]],[series.end,series.recommended[0]]]
   }
@@ -108,15 +116,16 @@ renderer=section(renderer,'      const index = (t - first)','      return format
       const rate = b > a ? x+(y-x)*(t-a)/(b-a) : y
 `)
 adapt("(series.rateProfile ? '' : '（均摊）')","(series.creditTarget ? '（券到期前）' : series.guide.length === 2 ? '（均摊）' : '')")
-adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
+adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.budget?.depletionAt ? '预计耗尽 · ' + format.formatDateTime(series.budget.depletionAt) : series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
 adapt("    svg.append(guide)\n    let displayedPoints", `    const band = series.budget && predict ? svgEl('path', '', {
       fill: '#dfad4d', 'fill-opacity': 0.08 + 0.16 * series.budget.pressure,
       'pointer-events': 'none', 'aria-hidden': 'true'
     }) : null
     if (band) {
       svg.append(band)
-      const target = series.creditTarget ? '券到期前' : '重置前'
-      caption.firstElementChild.textContent += ' · ' + target + '用 ' + format.formatNumber(series.budget.remaining) + '%'
+      caption.firstElementChild.textContent += ' · ' + (series.budget.depletionAt
+        ? '预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽'
+        : (series.creditTarget ? '券到期前' : '重置前') + '用 ' + format.formatNumber(series.budget.remaining) + '%')
     }
     svg.append(guide)
     let displayedPoints`)
@@ -127,8 +136,9 @@ adapt("      guideHit.setAttribute('d', guide.getAttribute('d'))", `      if (ba
           + ' H' + px(points[0][0]) + ' Z')
       }
       guideHit.setAttribute('d', guide.getAttribute('d'))`)
-adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + ' · 建议 ' + format.formatNumber(rate)
+adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + (series.budget.depletionAt ? ' · 预测 ' : ' · 建议 ') + format.formatNumber(rate)
         + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
+        + (series.budget.depletionAt ? '\\n预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽' : '')
       return format.formatDateTime(t) + ' · 预测速率 '`)
 adapt('series.forecastDurationMs','series.lookbackMs')
 adapt('Number.isFinite(series.forecastRate)','series.projection != null')

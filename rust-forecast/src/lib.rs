@@ -30,6 +30,7 @@ pub use weighted::WeightedOptions;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
+const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 1_000;
 const BIN: i64 = HOUR / 4;
 // Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
@@ -61,6 +62,9 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
+    /// Present only when the fitted usage curve exhausts the budget early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depletion_at: Option<u64>,
     pub duration_ms: u64,
     pub remaining: f64,
     pub mean_per_hour: f64,
@@ -76,6 +80,16 @@ pub struct RatePlot {
     pub budget: Option<Budget>,
     pub guide: Vec<[f32; 2]>,
     pub total: f64,
+}
+
+/// Retain only the last early decision for the same owner's weekly meter.
+/// The caller discards this in-memory state when the account changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EarlyDepletion {
+    id: String,
+    plan: Option<String>,
+    reset: u64,
+    credit: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -530,6 +544,19 @@ pub fn calculate_observed<T: TimeZone>(
     tz: &T,
     options: WeightedOptions,
 ) -> Option<Vec<RatePlot>> {
+    calculate_with_state(input, provider, mode, now, tz, options, &mut None)
+}
+
+pub fn calculate_with_state<T: TimeZone>(
+    input: &Observations,
+    provider: &LiveQuota,
+    mode: Mode,
+    now: u64,
+    tz: &T,
+    options: WeightedOptions,
+    early: &mut Option<EarlyDepletion>,
+) -> Option<Vec<RatePlot>> {
+    let previous = early.take();
     let now = i64::try_from(now).ok()?;
     let rows = if mode == Mode::Off {
         vec![]
@@ -595,16 +622,44 @@ pub fn calculate_observed<T: TimeZone>(
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
                         let end = credit_target.map_or(win.reset, |t| t as i64);
-                        let duration = end - now;
+                        let key = (win.period == WEEK).then(|| EarlyDepletion {
+                            id: value.id.clone(),
+                            plan: provider.plan.clone(),
+                            reset: value.reset,
+                            credit: credit_target,
+                        });
+                        let continuing = key
+                            .as_ref()
+                            .zip(previous.as_ref())
+                            .is_some_and(|(current, previous)| {
+                                current.id == previous.id
+                                    && current.plan == previous.plan
+                                    && current.credit == previous.credit
+                                    && current.reset.abs_diff(previous.reset)
+                                        <= SAME_WINDOW_RESET_TOLERANCE_MS
+                            });
+                        let points = adaptive::guide(
+                            tz, &scoped, win, now, end, remaining, options, continuing,
+                        );
                         if remaining > 0. {
+                            let until = points.last()?.0.round() as i64;
+                            if until < end {
+                                *early = key;
+                            }
+                            let duration = (until - now).max(1);
                             budget = Some(Budget {
+                                depletion_at: (until < end).then_some(until as u64),
                                 duration_ms: duration as u64,
                                 remaining,
                                 mean_per_hour: remaining * HOUR as f64 / duration as f64,
-                                pressure: adaptive::pressure(win.period, duration, options),
+                                pressure: if until < end {
+                                    0.
+                                } else {
+                                    adaptive::pressure(win.period, end - now, options)
+                                },
                             });
                         }
-                        adaptive::guide(tz, &scoped, win, now, end, remaining, options)
+                        points
                     }
                 };
             }
