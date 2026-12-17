@@ -56,6 +56,27 @@ fn smoothstep(x: f64) -> f64 {
     x * x * (3. - 2. * x)
 }
 
+// Redistribute only the local budget. Keep the last vertex fixed so the
+// segment crossing into the rest of the forecast is unchanged.
+fn local_pace(points: &mut [Point], recent: f64) {
+    let now = points[0].0;
+    let n = points.partition_point(|p| p.0 <= now + 6. * HOUR as f64);
+    if points[n - 1].0 - now < 2. * HOUR as f64 {
+        return;
+    }
+    let local = &mut points[..n];
+    let edge = std::mem::take(&mut local[n - 1].1);
+    let budget = area(local);
+    if budget > 0. {
+        apply_recent_pace(&mut local[..n - 1], recent, WEEK, budget);
+        let scale = budget / area(local);
+        for (_, rate) in &mut local[..n - 1] {
+            *rate *= scale;
+        }
+    }
+    local[n - 1].1 = edge;
+}
+
 fn apply_recent_pace(points: &mut [Point], recent: f64, period: i64, left: f64) {
     // Scaling a quiet profile up to spend the budget would multiply a
     // short-lived surge too. Compensate only the positive correction.
@@ -94,9 +115,8 @@ fn weekly_evidence(
         .take_while(|p| p.t >= from)
         .filter(|p| p.window.id == win.id && p.window.period == win.period);
     let mut newer = current.next()?;
-    let matches_window = |p: Sample<'_>| {
-        p.window.reset.abs_diff(win.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS
-    };
+    let matches_window =
+        |p: Sample<'_>| p.window.reset.abs_diff(win.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS;
     if !matches_window(newer) || (now - newer.t) as f64 > newer.interval as f64 * gap {
         return None;
     }
@@ -104,21 +124,27 @@ fn weekly_evidence(
     let mut recent_run = 0;
     let mut continuous = true;
     let mut covered = 0;
-    let mut used = 0.;
+    let last = newer;
     for older in current {
         // Samples are sorted, and the last row at a repeated time wins.
         if older.t == newer.t {
             continue;
         }
-        if !matches_window(older) || older.plan != newer.plan || older.remaining < newer.remaining {
+        if !matches_window(older)
+            || older.plan != newer.plan
+            || older.remaining < newer.remaining
+            || older.capped
+            || newer.capped
+        {
             break;
         }
-        if super::pace::valid_pair(older, newer, gap) {
+        // A flat gap gives an exact net change. A drop during a gap still
+        // counts toward the average, but cannot confirm a recent pace.
+        if older.remaining == newer.remaining || super::pace::valid_pair(older, newer, gap) {
             if continuous {
                 recent_run += newer.t - older.t;
             }
             covered += newer.t - older.t;
-            used += older.remaining - newer.remaining;
         } else {
             continuous = false;
         }
@@ -127,11 +153,9 @@ fn weekly_evidence(
     if covered <= 4 * HOUR || recent_run == 0 {
         return None;
     }
-    // Count only valid pairs. A single poll after a gap must not restore
-    // yesterday's confidence; rebuild it over the existing one-hour pace window.
     let coverage = smoothstep((covered - 4 * HOUR) as f64 / (DAY - 4 * HOUR) as f64);
     Some(WeeklyEvidence {
-        rate: used * HOUR as f64 / covered as f64,
+        rate: (newer.remaining - last.remaining) * HOUR as f64 / (last.t - newer.t) as f64,
         confidence: coverage * smoothstep(recent_run as f64 / HOUR as f64),
     })
 }
@@ -270,9 +294,23 @@ pub(super) fn guide<T: TimeZone>(
         })
         .collect();
     let required = left * HOUR as f64 / span as f64;
-    if let (Some(_), Some(recent)) = (&learned, data.as_ref().and_then(|d| d.recent_rate)) {
+    let pace = learned
+        .as_ref()
+        .and(data.as_ref())
+        .and_then(|d| d.recent_rate);
+    if win.period != WEEK
+        && let Some(recent) = pace
+    {
         apply_recent_pace(&mut base, recent, win.period, left);
     }
+    let finish = |mut points: Vec<Point>| {
+        if win.period == WEEK
+            && let Some(recent) = pace
+        {
+            local_pace(&mut points, recent);
+        }
+        points
+    };
     let expected = area(&base);
     let mean = expected * HOUR as f64 / span as f64;
     // Smooth profiles are conditional on observed time. Sparse active
@@ -285,7 +323,7 @@ pub(super) fn guide<T: TimeZone>(
             let demand = mean.min(evidence.rate);
             let rate = required + evidence.confidence * (demand - required);
             if rate > required && fit_until_empty(&mut base, left, rate / mean, latest) {
-                return base;
+                return finish(base);
             }
         }
     }
@@ -308,7 +346,7 @@ pub(super) fn guide<T: TimeZone>(
         *v *= scale;
     }
 
-    base
+    finish(base)
 }
 
 #[cfg(test)]
