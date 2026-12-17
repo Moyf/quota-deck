@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn weekly_evidence_ignores_gaps_and_requires_a_fresh_pair() {
+    fn weekly_evidence_uses_elapsed_time_and_requires_a_fresh_endpoint() {
         let now = 2 * WEEK;
         let win = Window {
             id: "secondary_window",
@@ -384,8 +384,13 @@ mod tests {
             .rev()
             .map(|ago| sample(ago, 36. + ago as f64))
             .collect();
+        assert_eq!(cap(&stale), None);
         stale.push(sample(0, 5.));
-        assert_eq!(cap(&stale), None, "a fresh singleton is not a fresh pair");
+        let first = stale[0];
+        let last = stale.last().unwrap();
+        let hours = (last.t - first.t) as f64 / HOUR as f64;
+        let rate = (first.remaining - last.remaining) / hours;
+        assert_eq!(cap(&stale), Some(rate));
 
         let resumed: Vec<_> = std::iter::once(sample(96, 98.))
             .chain((0..=12).rev().map(|ago| sample(ago, 5. + 2. * ago as f64)))
@@ -408,7 +413,7 @@ mod tests {
             .filter(|row| !(6..=9).contains(&((now - row.t) / HOUR)))
             .collect();
         assert_eq!(cap(&intermittent), Some(2.));
-        assert!(evidence(&intermittent).unwrap().confidence < 1.);
+        assert_eq!(evidence(&intermittent), evidence(&full));
         let mut capped = full.clone();
         for row in capped.iter_mut().take(20) {
             row.capped = true;
@@ -422,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_changes_the_horizon_gradually_at_four_eight_and_twelve_hours() {
+    fn elapsed_time_changes_the_horizon_gradually_across_gaps() {
         let win = Window {
             id: "secondary_window",
             period: WEEK,
@@ -470,8 +475,9 @@ mod tests {
         let trust = |n| {
             weekly_evidence(&resumed[..n], win, resumed[n - 1].t, 1.5).map_or(0., |e| e.confidence)
         };
-        assert_eq!(trust(242), 0.);
-        assert!(0. < trust(243) && trust(243) < trust(resumed.len()));
+        let continuous = weekly_evidence(&rows[..=276], win, resumed[241].t, 1.5).unwrap();
+        assert_eq!(trust(242), continuous.confidence);
+        assert!(0. < trust(242) && trust(242) < trust(243) && trust(243) < trust(resumed.len()));
     }
 
     #[test]
