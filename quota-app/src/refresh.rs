@@ -89,15 +89,6 @@ fn snapshot((mut display, owner): (Value, Option<providers::Scope>)) -> Snapshot
     Snapshot { display, dataset, report_owner }
 }
 
-pub async fn custom(
-    service: &ExtraService,
-    profile: &Path,
-    id: &str,
-    revision: &str,
-) -> Result<Value, &'static str> {
-    service.refresh(profile, id, revision).await
-}
-
 pub async fn all(
     collector: Arc<crate::collector::Collector>,
     service: Arc<ExtraService>,
@@ -114,7 +105,7 @@ pub async fn all(
     let client = providers::network::glm_for_refresh(path).ok();
     let (snapshot, suppliers) = tokio::join!(
         builtin(client.as_ref(), profile.as_deref().map_err(|e| *e), minutes),
-        approved_sources(service, profile.clone().ok())
+        approved_sources(service, profile.clone().ok(), minutes)
     );
     lease.publish_builtin(path, &snapshot.display["providers"], minutes);
     for item in &suppliers {
@@ -131,6 +122,7 @@ pub struct Supplier {
 pub async fn approved_sources(
     service: Arc<ExtraService>,
     profile: Option<PathBuf>,
+    minutes: u64,
 ) -> Vec<Supplier> {
     let Some(profile) = profile else {
         return Vec::new();
@@ -159,7 +151,7 @@ pub async fn approved_sources(
                         provider: serde_json::json!({"data":null,"error":message}),
                     });
                 }
-                let provider = match custom(&service, &path, id, rev).await {
+                let provider = match service.collect(&path, id, rev, minutes, false).await {
                     Ok(row) => row["provider"].clone(),
                     Err(error) => serde_json::json!({"data":null,"error":error}),
                 };

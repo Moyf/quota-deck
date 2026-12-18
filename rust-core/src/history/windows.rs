@@ -153,7 +153,7 @@ fn aead(key: &[u8]) -> io::Result<LessSafeKey> {
     ))
 }
 
-fn history_key(
+pub(super) fn history_key(
     profile: &Path,
     mut history_for_initialization: Option<&mut File>,
 ) -> io::Result<Zeroizing<[u8; 32]>> {
@@ -203,37 +203,20 @@ fn history_key(
     Ok(out)
 }
 
-pub fn read_only(
-    profile: &Path,
-    workspace: &str,
-    member: &str,
-    now: u64,
-) -> io::Result<Vec<Value>> {
-    let scope = format::scope(&*history_key(profile, None)?, workspace, member);
-    let mut file = File::open(profile.join("quota-history.jsonl"))?;
-    format::read_only(&mut file, &scope, now)
-}
-
-pub fn record(
-    profile: &Path,
-    workspace: &str,
-    member: &str,
-    data: &Value,
-    now: u64,
-    interval: u64,
-    same_account: impl FnOnce() -> bool,
-) -> io::Result<Vec<Value>> {
+pub(super) fn writer(profile: &Path) -> io::Result<File> {
     fs::create_dir_all(profile)?;
     // FILE_SHARE_READ only. Exclude other opens for append/write/replacement
     // for the scan + append, including another copy of either runtime.
-    let mut file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         .share_mode(1)
-        .open(profile.join("quota-history.jsonl"))?;
-    let scope = format::scope(&*history_key(profile, Some(&mut file))?, workspace, member);
-    format::append(&mut file, &scope, data, now, interval, same_account)
+        .open(profile.join("quota-history.jsonl"))
+}
+
+pub(super) fn reader(profile: &Path) -> io::Result<File> {
+    File::open(profile.join("quota-history.jsonl"))
 }
 
 pub fn record_glm(
@@ -248,15 +231,7 @@ pub fn record_glm(
     if !still_current() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    fs::create_dir_all(profile)?;
-    // Same append exclusion as the Codex path. A fresh GLM-only session must
-    // not make the original scope-key bootstrap reject this profile later.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .share_mode(1)
-        .open(profile.join("quota-history.jsonl"))?;
+    let mut file = writer(profile)?;
     if file.metadata()?.len() == 0 {
         history_key(profile, Some(&mut file))?;
     }
@@ -266,6 +241,7 @@ pub fn record_glm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::{read_only, record};
 
     #[test]
     fn glm_only_startup_still_allows_later_codex_history() {

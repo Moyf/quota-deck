@@ -31,22 +31,27 @@ mod format {
         text
     }
 
-    pub fn chart_row(record: &Value, scope: &str, now: u64) -> Option<Value> {
-        if record["provider"] != "codex" || record["historyScope"].as_str() != Some(scope) {
-            return None;
-        }
+    pub(super) fn timing(record: &Value, now: u64, fallback: u64) -> Option<(u64, u64)> {
         let ts = record["timestampMs"].as_u64()?;
         if ts > now || ts < now.saturating_sub(HISTORY_MS) {
             return None;
         }
         let interval = if record["sampleIntervalMs"].is_null() {
-            300_000
+            fallback
         } else {
             record["sampleIntervalMs"].as_u64()?
         };
         if !(1..=3_600_000).contains(&interval) {
             return None;
         }
+        Some((ts, interval))
+    }
+
+    pub fn chart_row(record: &Value, scope: &str, now: u64) -> Option<Value> {
+        if record["provider"] != "codex" || record["historyScope"].as_str() != Some(scope) {
+            return None;
+        }
+        let (ts, interval) = timing(record, now, 300_000)?;
         let mut windows: Vec<Value> = Vec::with_capacity(2);
         for w in record["data"]["windows"].as_array()? {
             let Some(id @ ("primary_window" | "secondary_window")) = w["id"].as_str() else {
@@ -216,19 +221,33 @@ mod format {
         if !meta.is_file() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut encoded = Vec::new();
+        let mut partial = false;
         if meta.len() > 0 {
             file.seek(SeekFrom::End(-1))?;
             let mut b = [0];
             file.read_exact(&mut b)?;
-            if b[0] != b'\n' {
-                encoded.push(b'\n');
-            }
+            partial = b[0] != b'\n';
         }
-        serde_json::to_writer(&mut encoded, record)?;
-        encoded.push(b'\n');
-        if encoded.len() > MAX_LINE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
+        append_records(file, partial, [record], still_current)
+    }
+
+    pub(super) fn append_records<'a>(
+        file: &mut File,
+        partial: bool,
+        records: impl IntoIterator<Item = &'a Value>,
+        still_current: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
+        let mut encoded = Vec::new();
+        if partial {
+            encoded.push(b'\n');
+        }
+        for record in records {
+            let start = encoded.len();
+            serde_json::to_writer(&mut encoded, record)?;
+            encoded.push(b'\n');
+            if encoded.len() - start > MAX_LINE_BYTES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         }
         if !still_current() {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -239,10 +258,10 @@ mod format {
 
     // One bounded scan of the existing file; never compact, truncate, or rewrite
     // mixed-account history. Preserve other providers and anonymous rows on disk.
-    fn scan(
+    pub(super) fn scan(
         file: &mut File,
-        scope: &str,
-        now: u64,
+        limit: usize,
+        parse: impl Fn(&Value) -> Option<Value>,
     ) -> io::Result<(VecDeque<Value>, Option<u64>, bool)> {
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -277,11 +296,11 @@ mod format {
             } else if !skip {
                 if let Some(row) = serde_json::from_slice::<Value>(&line)
                     .ok()
-                    .and_then(|record| chart_row(&record, scope, now))
+                    .and_then(|record| parse(&record))
                 {
                     let ts = row["timestampMs"].as_u64().unwrap();
                     newest = Some(newest.map_or(ts, |value| value.max(ts)));
-                    if rows.len() == ROW_LIMIT {
+                    if rows.len() == limit {
                         rows.pop_front();
                     }
                     rows.push_back(row);
@@ -293,7 +312,7 @@ mod format {
     }
 
     pub fn read_only(file: &mut File, scope: &str, now: u64) -> io::Result<Vec<Value>> {
-        let (rows, _, _) = scan(file, scope, now)?;
+        let (rows, _, _) = scan(file, ROW_LIMIT, |r| chart_row(r, scope, now))?;
         let mut rows: Vec<_> = rows.into();
         rows.sort_by_key(|r| r["timestampMs"].as_u64());
         Ok(rows)
@@ -307,7 +326,7 @@ mod format {
         interval: u64,
         same_account: impl FnOnce() -> bool,
     ) -> io::Result<Vec<Value>> {
-        let (mut rows, newest, incomplete_tail) = scan(file, scope, now)?;
+        let (mut rows, newest, incomplete_tail) = scan(file, ROW_LIMIT, |r| chart_row(r, scope, now))?;
         if !same_account() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -322,17 +341,7 @@ mod format {
                 .is_some_and(|(last, next)| last["data"] == next["data"])
         });
         if !duplicate {
-            let mut encoded = Vec::new();
-            if incomplete_tail {
-                encoded.push(b'\n');
-            }
-            serde_json::to_writer(&mut encoded, &record)?;
-            encoded.push(b'\n');
-            if encoded.len() > MAX_LINE_BYTES {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            file.write_all(&encoded)?;
-            file.sync_data()?;
+            append_records(file, incomplete_tail, [&record], || true)?;
             if let Some(row) = next {
                 if rows.len() == ROW_LIMIT {
                     rows.pop_front();
@@ -528,13 +537,65 @@ mod format {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::record_glm;
-#[cfg(windows)]
-pub use windows::{read_only, record};
-
+use windows as platform;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{read_only, record};
-#[cfg(target_os = "macos")]
-pub(crate) use macos::record_glm;
+use macos as platform;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use platform::record_glm;
+
+#[cfg(any(windows, target_os = "macos"))]
+mod scoped {
+    use super::{format, platform};
+    use serde_json::Value;
+    use std::{fs::File, io, path::Path};
+    use zeroize::Zeroizing;
+
+    pub(super) fn scoped_file(
+        profile: &Path,
+        writable: bool,
+    ) -> io::Result<(File, Zeroizing<[u8; 32]>)> {
+        let mut file = if writable {
+            platform::writer(profile)?
+        } else {
+            platform::reader(profile)?
+        };
+        let secret = platform::history_key(profile, writable.then_some(&mut file))?;
+        Ok((file, secret))
+    }
+
+    pub fn read_only(
+        profile: &Path,
+        workspace: &str,
+        member: &str,
+        now: u64,
+    ) -> io::Result<Vec<Value>> {
+        let (mut file, key) = scoped_file(profile, false)?;
+        let scope = format::scope(&key, workspace, member);
+        format::read_only(&mut file, &scope, now)
+    }
+
+    pub fn record(
+        profile: &Path,
+        workspace: &str,
+        member: &str,
+        data: &Value,
+        now: u64,
+        interval: u64,
+        same_account: impl FnOnce() -> bool,
+    ) -> io::Result<Vec<Value>> {
+        let (mut file, key) = scoped_file(profile, true)?;
+        let scope = format::scope(&key, workspace, member);
+        format::append(&mut file, &scope, data, now, interval, same_account)
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub use scoped::{read_only, record};
+
+#[cfg(all(feature = "providers", any(windows, target_os = "macos")))]
+mod custom;
+#[cfg(all(feature = "providers", any(windows, target_os = "macos")))]
+pub(crate) use custom::supplier_rows;

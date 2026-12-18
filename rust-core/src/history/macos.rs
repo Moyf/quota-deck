@@ -64,7 +64,7 @@ fn publish_id(profile: &Path, id: &[u8; 32]) -> io::Result<()> {
     result
 }
 
-fn key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8; 32]>> {
+pub(super) fn history_key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8; 32]>> {
     // Reject known Electron scope files, even in relocated profiles. GLM-only
     // JSONL is indistinguishable; overrides must use dedicated Tauri profiles.
     if profile.join("history-scope.enc").try_exists()? {
@@ -113,7 +113,7 @@ fn key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8;
     Ok(secret)
 }
 
-fn writer(profile: &Path) -> io::Result<File> {
+pub(super) fn writer(profile: &Path) -> io::Result<File> {
     fs::create_dir_all(profile)?;
     if profile.join("history-scope.enc").try_exists()? {
         return Err(io::ErrorKind::InvalidData.into());
@@ -123,31 +123,10 @@ fn writer(profile: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn read_only(
-    profile: &Path,
-    workspace: &str,
-    member: &str,
-    now: u64,
-) -> io::Result<Vec<Value>> {
-    let mut file = open(&profile.join(HISTORY), false)?;
-    file.try_lock_shared()
-        .map_err(|_| io::ErrorKind::WouldBlock)?;
-    let scope = format::scope(&*key(profile, None)?, workspace, member);
-    format::read_only(&mut file, &scope, now)
-}
-
-pub fn record(
-    profile: &Path,
-    workspace: &str,
-    member: &str,
-    data: &Value,
-    now: u64,
-    interval: u64,
-    same_account: impl FnOnce() -> bool,
-) -> io::Result<Vec<Value>> {
-    let mut file = writer(profile)?;
-    let scope = format::scope(&*key(profile, Some(&mut file))?, workspace, member);
-    format::append(&mut file, &scope, data, now, interval, same_account)
+pub(super) fn reader(profile: &Path) -> io::Result<File> {
+    let file = open(&profile.join(HISTORY), false)?;
+    file.try_lock_shared().map_err(|_| io::ErrorKind::WouldBlock)?;
+    Ok(file)
 }
 
 pub fn record_glm(
@@ -164,13 +143,14 @@ pub fn record_glm(
     }
     let mut file = writer(profile)?;
     // Do not append even a GLM sample to an unknown scoped timeline.
-    key(profile, Some(&mut file))?;
+    history_key(profile, Some(&mut file))?;
     format::append_glm(&mut file, &record, still_current)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::{read_only, record};
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 

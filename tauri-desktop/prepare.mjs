@@ -55,6 +55,9 @@ const adapt=(from,to)=>{
     throw Error('Ambiguous renderer hook: '+from)
   renderer=replace(renderer,from,to)
 }
+// Keep one timestamped notice on both built-in and custom cards, even across days.
+adapt('查询失败：${provider.error}；显示 ${format.formatClock(provider.dataAt)} 数据',
+  "查询失败：${provider.error.replace(/；显示上次成功数据$/, '')}；显示 ${format.formatDateTime(provider.dataAt)} 数据")
 // The source pages may already include #18. Never install a second tab or event handler.
 if (legacyWidget) {
   adapt('Math.round(window.usedPercent)', 'Math.round(displayPercent(window.usedPercent))')
