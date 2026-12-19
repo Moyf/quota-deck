@@ -161,6 +161,27 @@ pub fn supplier(dataset: &Dataset, now: u64, options: Options) -> Vec<Value> {
         .collect()
 }
 
+// An underscore cannot occur in an external supplier ID. Keep the native
+// session fingerprint out of all return values, the follow relay and disk.
+pub const AG_ID: &str = "_antigravity";
+pub fn record_antigravity(
+    cache: &mut quota_app::supplier::Suppliers,
+    provider: &Value,
+    scope: Option<&[u8; 32]>,
+    interval: u64,
+) -> Option<std::sync::Arc<Dataset>> {
+    let Some(scope) = scope else {
+        cache.remove(AG_ID);
+        return None;
+    };
+    // A missing bucket is an explicit interruption, not merely a longer
+    // polling interval. Never interpolate through it, even at gapFactor 5.
+    let ids: Vec<_> = provider["data"]["windows"].as_array()?.iter()
+        // A newly reported reset must not retroactively anchor old samples.
+        .filter_map(|w| Some((w["id"].as_str()?, w["resetAt"].is_u64()))).collect();
+    cache.record(&json!({"id":AG_ID,"revision":[scope,ids]}), provider, interval)
+}
+
 pub fn codex_with_state(
     snapshot: &Dataset,
     mode: Mode,
@@ -258,6 +279,60 @@ mod tests {
         assert_eq!(advanced["guide"].as_array().unwrap().last().unwrap()[0], reset);
         session.finish(late, old);
         assert_eq!(adaptive(&mut session, 41), None);
+    }
+
+    #[test]
+    fn antigravity_four_independent_series_identity_and_resetless_fallback() {
+        use chrono::{Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .single().unwrap().timestamp_millis() as u64;
+        let ids = ["gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"];
+        let mut cache = quota_app::supplier::Suppliers::default();
+        let mut plots = vec![];
+        for i in 0..=8 {
+            let t = now - (8-i)*300_000;
+            let windows: Vec<_> = ids.iter().enumerate().map(|(k,id)| {
+                let period = if k % 2 == 0 {18_000_000} else {WEEK};
+                json!({"id":id,"label":id,"periodMs":period,
+                   "resetAt": if k == 3 {None} else {Some(now+3_600_000)},
+                   "usedPercent": 10*k as u64+i})
+            }).collect();
+            let provider = json!({"dataAt":t, "data":{"windows":windows}});
+            let scope = if i == 8 { [2;32] } else { [1;32] };
+            if i == 0 {
+                assert!(record_antigravity(&mut cache,&provider,None,5).is_none());
+                assert!(!cache.datasets().contains_key(AG_ID));
+            }
+            let data = record_antigravity(&mut cache,&provider,Some(&scope),5).unwrap();
+            plots = supplier(&data,now,Options::default());
+            assert_eq!(plots.len(),4);
+            for (k, id) in ids.iter().enumerate() {
+                let series = plots.iter().find(|plot| plot["id"] == *id).unwrap();
+                assert_eq!(series["calendar"] == true,k==3);
+                let points = series["balance"][0].as_array().unwrap();
+                assert_eq!(points.len(),if i == 8 {1} else {(i+1) as usize});
+                assert_eq!(points.last().unwrap()[0],t);
+                assert!((points.last().unwrap()[1].as_f64().unwrap() - (100-10*k as u64-i) as f64).abs()<0.001);
+                if i == 7 { assert!(series["rate"][0][0][1].as_f64().unwrap() > 0.); }
+            }
+        }
+        assert!(!plots.is_empty());
+        assert!(!cache.datasets().contains_key("antigravity"));
+        assert!(cache.datasets().contains_key(AG_ID));
+        // Missing windows and both reset-mode transitions break continuity.
+        for (i,reset) in [Some(now+3_600_000),None,Some(now+3_600_000)].iter().enumerate() {
+            let t = now + (i as u64+1)*300_000;
+            let partial = json!({"dataAt":t,"data":{"windows":[{
+                "id":"gemini_5h","label":"Gemini","periodMs":18_000_000,
+                "resetAt":reset,"usedPercent":12+i
+            }]}});
+            let short = record_antigravity(&mut cache,&partial,Some(&[2;32]),5).unwrap();
+            let short = supplier(&short,t,Options::default());
+            assert_eq!(short.len(),1);
+            assert_eq!(short[0]["balance"][0].as_array().unwrap().len(),1);
+        }
+        assert!(record_antigravity(&mut cache,&json!({}),None,5).is_none());
+        assert!(!cache.datasets().contains_key(AG_ID));
     }
 
     #[test]
