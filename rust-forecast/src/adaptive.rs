@@ -487,7 +487,7 @@ mod tests {
             period: WEEK,
             reset: now + 2 * DAY,
         };
-        let opts = WeightedOptions::default();
+        let opts = WeightedOptions { show_usage_advice: false, ..Default::default() };
         for (hours, offline) in [(12, false), (24, false), (72, false), (72, true)] {
             let mut rows = Vec::new();
             let mut remaining = 100.;
