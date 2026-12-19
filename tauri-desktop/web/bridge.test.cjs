@@ -10,6 +10,72 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
+function earlyFixture(now=Date.UTC(2026,11,19,10)) {
+  const timers=new Map(), module={exports:{}}
+  const clock={now}
+  vm.runInNewContext(read('web/early-reset.js'),{
+    module, Date:class extends Date {static now(){return clock.now}},
+    setTimeout:(fn,ms)=>{timers.set(fn,ms);return fn},clearTimeout:fn=>timers.delete(fn),
+    window:{QuotaFormat:require('../../desktop/quota-format.js')}
+  })
+  return {...module.exports,clock,timers}
+}
+test('early reset resolves local, regional and fixed offsets on the target date',()=>{
+  const {wall,candidates,strings}=earlyFixture()
+  for(const [zone,input,utc] of [
+    ['America/Los_Angeles','2026-12-20T08:00','2026-12-20T16:00'],
+    ['America/Los_Angeles','2026-07-20T08:00','2026-07-20T15:00'],
+    ['America/New_York','2026-07-20T08:00','2026-07-20T12:00'],
+    ['UTC+05:45','2026-12-20T00:00','2026-12-19T18:15'],
+    ['UTC-08:00','2026-07-20T23:00','2026-07-21T07:00']
+  ]) {
+    const at=Date.parse(utc+'Z')
+    assert.deepEqual([...candidates(input,zone)],[at])
+    assert.equal(wall(at,zone),input)
+  }
+  const at=Date.UTC(2026,11,20,16)
+  assert.ok(candidates(wall(at,'local'),'local').includes(at))
+  assert.equal(wall(at,'Asia/Shanghai'),'2026-12-21T00:00')
+  assert.equal(strings.zh.countdown(14*HOUR),'14小时00分后提前重置')
+  assert.equal(strings.en.countdown(14*HOUR),'Early reset in 14h 00m')
+})
+test('early reset rejects invalid dates and spring gaps, preserves both fall occurrences',()=>{
+  const {candidates}=earlyFixture()
+  assert.equal(candidates('2026-02-30T08:00','UTC').length,0)
+  assert.equal(candidates('2026-03-08T02:30','America/New_York').length,0)
+  assert.deepEqual([...candidates('2026-11-01T01:30','America/New_York')],
+    [Date.UTC(2026,10,1,5,30),Date.UTC(2026,10,1,6,30)])
+})
+test('early reset restores only the matching member and week, expires and can be removed',()=>{
+  const {create,clock,timers,valid}=earlyFixture()
+  const a='a'.repeat(64),b='b'.repeat(64),end=clock.now+3*24*HOUR
+  const data={windows:[{periodMs:7*24*HOUR,resetAt:end}]}
+  const entry={end,at:clock.now+14*HOUR,zone:'America/New_York'}
+  for (const at of [clock.now,clock.now-1,end,end+1,NaN]) assert.equal(valid({...entry,at},end,clock.now),false)
+  assert.equal(valid({...entry,zone:'bad'},end,clock.now),false)
+  const source=create({[a]:entry},()=>{})
+  const restored=create(JSON.parse(JSON.stringify(source.serialize())),()=>{})
+  restored.bind(a,data)
+  assert.deepEqual({...restored.current()},entry)
+  const menu=restored.actions((id,label,click)=>({id,click}),()=>{})
+  restored.bind(b,data)
+  assert.equal(restored.current(),null)
+  menu[1].click()
+  restored.bind(a,data)
+  assert.deepEqual({...restored.current()},entry)
+  restored.actions((id,label,click)=>({id,click}),()=>{})[1].click()
+  assert.equal(restored.current(),null)
+  source.bind(a,data)
+  assert.equal([...timers.values()][0],14*HOUR)
+  clock.now=entry.at
+  for(const cb of timers.keys())cb()
+  assert.equal(source.current(),null)
+  assert.equal(Object.keys(source.serialize()).length,0)
+  clock.now-=HOUR
+  const changed=create({[a]:entry},()=>{})
+  changed.bind(a,{windows:[{...data.windows[0],resetAt:end+HOUR}]})
+  assert.equal(changed.current(),null)
+})
 function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) {
   const calls=[],trays=[],timers=new Map(),native=new Map()
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
@@ -34,7 +100,7 @@ function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) 
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
-  for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
+  for (const file of ['dist/quota-format.js','dist/upstream.js','dist/early-reset.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
 test('settings errors survive refresh independently and clear on successful retry',async()=>{
@@ -313,23 +379,6 @@ test('Windows tray refresh reuses widget refresh without connecting a disconnect
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
 const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
 const label = (dialog,text) => all(dialog).find(n=>n.textContent===text)
-test('read-only display inheritance applies safe preferences without connecting',async()=>{
-  const {bridge,calls,settings}=mock(name=>{
-    if(name==='glm_key_status') return {supported:true,environment:false,saved:false}
-    if(name==='read_electron_display') return {preferences:{theme:'light',order:['codex','glm']},locked:true,intervalMinutes:15}
-    assert.fail(name)
-  })
-  await settings.read()
-  settings.select('inherit')
-  await tick()
-  const state=await bridge.state()
-  assert.equal(state.disconnected,true)
-  assert.equal(state.locked,true)
-  assert.equal(state.intervalMinutes,15)
-  assert.equal(state.preferences.theme,'light')
-  assert.deepEqual(state.preferences.order,['codex','glm'])
-  assert.ok(!calls.some(c=>c[0]==='refresh'))
-})
 test('GLM key entry is one-way and never appears in widget state or saved layout',async()=>{
   const {bridge,calls,storage,dialog,settings,messages}=mock(name=>{
     if(name==='glm_key_status') return {supported:true,environment:false,saved:true}

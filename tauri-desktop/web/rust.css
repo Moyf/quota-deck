@@ -19,7 +19,6 @@
   background:color-mix(in srgb,var(--green) 88%,var(--foreground));
 }
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
-.settings .app-actions [data-key="inherit"] {margin-right:auto}
 .settings .provider-info .actions {justify-content:flex-end}
 .settings dialog[data-kind="editor"] h3 {font-size:14px;margin:16px 0 8px}
 .settings dialog[data-kind="editor"] label:has(> input[type="checkbox"]) {
@@ -150,6 +149,47 @@
 .window-next-week .week-expiry-summary {color:var(--muted);font-size:.82em}
 .window-next-week .bar-row {margin-top:3px}
 .window-next-week .bar-resets {z-index:3}
+.window[data-early-week] .bar-resets {z-index:3}
+.early-marker {color:var(--early-mark)}
+.bar-reset.near {top:calc(50% + 5px)}
+.early-marker.near {top:calc(50% - 5px)}
+.window[data-level] .window-meta.early {
+  color:var(--early-time);
+  white-space:nowrap;
+  min-height:1.5em;
+  align-items:center;
+}
+.window-meta.early span {font-size:var(--fit-size, inherit)}
+#early-editor {
+  margin:auto;
+  width:min(330px,96vw);
+  max-height:98vh;
+  padding:14px;
+  background:rgb(var(--tooltip-rgb));
+  color:var(--foreground);
+  border:1px solid var(--card-border-hover);
+  border-radius:12px;
+  color-scheme:dark;
+  font-size:14px;
+}
+body[data-theme='light'] #early-editor {color-scheme:light}
+#early-editor::backdrop {background:rgb(0 0 0 / .45)}
+#early-editor form {display:grid; gap:8px; grid-template-columns:minmax(0,1fr)}
+#early-editor output {color:var(--muted);font-size:12px}
+#early-editor form div {display:flex;gap:8px;justify-content:flex-end}
+#early-editor :is(input,select,button) {
+  min-width:0; border:1px solid var(--card-border-hover); border-radius:6px;
+  font:inherit; padding:4px 8px; color:inherit; background:var(--chip)
+}
+#early-editor option {background:rgb(var(--tooltip-rgb))}
+#early-editor button {cursor:pointer}
+#early-editor button[type=submit] {color:var(--early-time)}
+#early-editor button:disabled {opacity:.5;cursor:default}
+@media (max-height:240px) {
+  #early-editor {padding:5px 9px;font-size:12px}
+  #early-editor form {gap:2px}
+  #early-editor :is(input,select,button) {padding:1px 4px}
+}
 .window-next-week .window-meta {flex-wrap:wrap;row-gap:2px}
 .week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
 .week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
