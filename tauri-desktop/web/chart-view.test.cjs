@@ -34,6 +34,18 @@ test('balance markers distinguish observations, scheduled dates and gaps without
   for(const m of markers) assert.doesNotMatch(m.dataset.tooltip,/用券|重置券/)
 })
 
+test('rate gaps have separate vertical markers and isolated readings stay dots',()=>{
+  const a=[[0,1],[hour,4]], single=[[hour+60000,11]], b=[[2*hour,3],[3*hour,0]]
+  const runs=[a,single,b], before=structuredClone(runs)
+  const x=t=>t/hour, y=v=>10-v
+  assert.equal(charts.rateGapEdges(runs,x,y),'M1 6 V10 M2 7 V10')
+  const first=[[0,4]], last=[[4*hour,9]]
+  assert.equal(charts.rateGapEdges([first,last],x,y),'')
+  assert.equal(charts.rateGapEdges([a],x,y),'')
+  assert.equal(charts.rateGapEdges([first,b,last],x,y),'M2 7 V10 M3 10 V10')
+  assert.deepEqual(runs,before)
+})
+
 test('weekly header is conditional, and consumed or expired coupons never shorten the next cycle',()=>{
   const win={periodMs:week,resetAt:week}, options={codex:true,credits:2,creditExpiries:[week,14*hour,10*hour]}
   assert.equal(charts.credit(win,options,6*hour),10*hour)
@@ -59,7 +71,27 @@ test('coupon view clips forecasts to the same endpoint without changing the unde
   assert.deepEqual(plot,original)
   const target=charts.until({...plot,creditTarget:10*hour},10*hour)
   assert.equal(target.budget.remaining,30)
+  const earlier={...plot,budget:{remaining:30,depletionAt:14*hour}}
+  assert.equal(charts.until(earlier,15*hour).budget.depletionAt,14*hour)
+  assert.equal(charts.until(earlier,10*hour).budget,null)
   assert.equal(charts.until(plot,17*hour).projection.depleted,true)
+})
+test('coupon caption keeps the gold depletion time, separate from the green projection',()=>{
+  const title={children:[],append(el){this.children.push(el.textContent)}}
+  const browser={QuotaFormat:window.QuotaFormat}
+  const document={createElement:()=>({})}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser,document})
+  const depletionAt=new Date(2026,11,16,23,0).getTime()
+  const render=budget=>{
+    title.children=[]
+    browser.quotaCharts.pace({firstElementChild:title},
+      {budget,rate:[[[hour,3]]],projection:{end:depletionAt-hour}},hour,60000)
+    assert.equal(title.textContent,'实测 3.0')
+    return title.children
+  }
+  assert.deepEqual(render({meanPerHour:2,depletionAt}),['预测均速 2.0','预计 12-16 23:00 耗尽'])
+  assert.deepEqual(render({meanPerHour:2}),['目标均速 2.0'])
+  assert.deepEqual(render(null),[])
 })
 test('the rate scale is stable for minor changes and separate between views',()=>{
   const plot={id:'weekly',start:0,end:week}
@@ -100,4 +132,22 @@ test('weekly heading arrows flank the label and disable at the history limits',(
   assert.equal(forward.disabled,true)
   back.click()
   assert.deepEqual(calls,[1,-1,1,-1,-1,1])
+})
+
+test('confirmed cycle markers use official boundary time without inventing balance or double-drawing a shared boundary',()=>{
+  const start = new Date(2026,11,15,8).getTime(), next = start + 3*60000
+  const markers = [], at = start - 500
+  charts.balanceEvents({append:m=>markers.push(m)}, {start,end:start+hour,resets:[],cycleMarkers:[
+    {kind:'cycleHandoff',t:at,endedAt:start,plotAt:start},
+    {kind:'cycleStartedEarly',t:next},{kind:'cycleStarted',t:start-1500},
+    {kind:'cycleEnded',t:next+60000},{kind:'cycleStarted',t:next+60000}
+  ]}, t=>(t-start)/60000*100, ()=>{throw Error('not a balance measurement')},
+  ()=>({style:{},dataset:{},classList:new Set(),setAttribute(k,v){this[k]=v}}))
+  assert.equal(markers.length,3)
+  assert.match(markers[0].dataset.tooltip,/08:00:00\.000 · 旧周期结束\n.*07:59:59\.500 · 新周期开始$/)
+  assert.equal(markers[0].style.left,'0%')
+  assert.match(markers[1].dataset.tooltip,/08:03 · 周期内重置／新周期开始$/)
+  assert.equal(markers[1].style.left,'30%')
+  assert.equal(markers[1].style.height,'0%')
+  assert.match(markers[2].dataset.tooltip,/08:04 · 旧周期结束／新周期开始$/)
 })

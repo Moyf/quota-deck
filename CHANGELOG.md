@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-19
+
+- 右键挂件 → Codex → 添加提前重置。默认明天本地 08:00，也可以按公告选择美西、美东等地区或固定 UTC 偏移，保存前预览本地时间。夏令时跳过的时间无法保存，重复的时间可选具体时刻。
+- 本周倒计时和重置时间原位变黄，橘黄菱形标出提前重置，原有重置券标记保留。按工作区和成员保存，到期或移除后恢复。仅用于估算，不会兑换重置券，也不改变真实额度、自然周期或预测。
+- **Early reset** — choose a local or announcement time zone, preview the local time and mark a one-time reset on this week's timeline. The estimate expires automatically and does not change your quota or redeem credits.
+
 ## [0.5.5] - 2026-12-15
 
 - Codex 周额度可按周翻看近 8 周内已有的本地记录，离线时也能查看；在线时可预览下周和已知的重置券到期时间。翻页不发送额度请求。

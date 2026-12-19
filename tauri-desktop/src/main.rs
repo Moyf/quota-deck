@@ -19,8 +19,6 @@ mod mac_profile;
 #[cfg(feature = "desktop")]
 mod resize_hover;
 #[cfg(feature = "desktop")]
-mod legacy_layout;
-#[cfg(feature = "desktop")]
 mod settings;
 #[cfg(feature = "desktop")]
 mod shell;
@@ -29,16 +27,16 @@ mod window_layout;
 
 #[cfg(feature = "desktop")]
 mod desktop {
-    use crate::{charts, legacy_layout};
-    use quota_app::{Dataset, Options, supplier::Suppliers};
+    use crate::charts;
+    use quota_app::{Options, supplier::Suppliers};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
         credentials,
         extra_service::ExtraService,
-        providers::{self, env_glm, read_bounded},
+        providers::{self, env_glm},
     };
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::{
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
@@ -48,7 +46,7 @@ mod desktop {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
         following: AtomicBool,
-        pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
+        pub(crate) snapshot: crate::weekly_report::ReportSnapshot,
         suppliers: Mutex<Suppliers>,
     }
     pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
@@ -116,14 +114,6 @@ mod desktop {
         )
         .map_err(|_| "请选择独立于 Electron 的 Tauri 数据目录")?;
         Ok(profile)
-    }
-    #[tauri::command]
-    fn read_electron_display(app: tauri::AppHandle) -> Result<Value, &'static str> {
-        let electron = app.path().data_dir()
-            .map_err(|_| "找不到旧版数据目录")?.join("quota-deck-community");
-        let bytes = read_bounded(&electron.join("layout.json"), 64 * 1024)
-            .map_err(|_| "找不到可读的旧版显示设置")?;
-        legacy_layout::for_display(&bytes).ok_or("旧版显示设置格式无效")
     }
     #[tauri::command]
     fn list_electron_sources(
@@ -291,9 +281,8 @@ mod desktop {
     async fn refresh_extra_source(
         smooth_minutes: u16,
         weighted: quota_deck_forecast::WeightedOptions,
-        show_balance: bool,
-        show_rate: bool,
         interval_minutes: u64,
+        manual: Option<bool>,
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
         id: String,
@@ -307,26 +296,30 @@ mod desktop {
             .collector
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
-        let result =
-            quota_app::refresh::custom(&service, &profile_dir(&app)?, &id, &revision).await;
+        let profile = profile_dir(&app)?;
+        let result = if manual == Some(true) {
+            service.refresh_manual(&profile, &id, &revision).await
+        } else {
+            quota_app::refresh::custom(&service, &profile, &id, &revision).await
+        };
         match &result {
             Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
             Err(_) => lease.forget(&id),
         }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
-        if !show_balance && !show_rate {
-            cache.remove(&id);
-            result["charts"] = json!([]);
-            return Ok(result);
-        }
-        let mut source = result["source"].clone();
-        source["display"] = json!({"balance":show_balance, "rate":show_rate});
-        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        let mut samples = result.as_object_mut().and_then(|r| r.remove("samples"));
+        let dataset = cache.record_with_samples(
+            &result["source"],
+            &result["provider"],
+            interval_minutes,
+            samples.as_mut().and_then(Value::as_array_mut).map(Vec::as_mut_slice),
+        );
         drop(cache);
         result["charts"] = json!(
             dataset
-                .map(|d| charts::series(d.analyze(
+                .map(|d| charts::supplier(
+                    &d,
                     providers::clock(),
                     Options {
                         smooth_minutes,
@@ -334,7 +327,7 @@ mod desktop {
                         interval_minutes,
                         ..Default::default()
                     }
-                )))
+                ))
                 .unwrap_or_default()
         );
         Ok(result)
@@ -385,14 +378,16 @@ mod desktop {
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
         interval_minutes: u64,
-        extra_display: Option<Value>,
         automatic: Option<bool>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
             return Err("已有额度查询在运行");
         }
         let _guard = Busy(&state.busy);
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+        let changed = state.snapshot.begin_refresh()?;
+        if changed {
+            crate::weekly_report::expire_window(&app);
+        }
         let profile = profile_dir(&app)?;
         use quota_app::collector::Turn;
         let (lease, wait_until) =
@@ -414,19 +409,13 @@ mod desktop {
             let (mut data, rows) =
                 quota_app::refresh::observe(&state.collector, &profile, wait_until).await;
             let minutes = data.display["sampleMinutes"].as_u64().unwrap_or(5);
-            let overrides = extra_display.unwrap_or_default();
             let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
             cache.retain(|id| rows.iter().any(|s| s.meta["id"] == id));
             let mut cards = Vec::new();
-            for mut item in rows {
-                let Some(id) = item.meta["id"].as_str().map(str::to_owned) else {
+            for item in rows {
+                let Some(id) = item.meta["id"].as_str() else {
                     continue;
                 };
-                for key in ["balance", "rate", "daily"] {
-                    if let Some(flag) = overrides[&id][key].as_bool() {
-                        item.meta["display"][key] = json!(flag);
-                    }
-                }
                 cache.record(&item.meta, &item.provider, minutes);
                 cards.push(
                     json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
@@ -439,7 +428,14 @@ mod desktop {
             data
         };
         data.display["weeklyDepth"] = json!(data.dataset.weekly_depth());
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(owner) = data.report_owner.as_ref().filter(|o| o.is_current()) {
+            data.display["displayKey"] = json!(owner.display_key());
+        }
+        let changed = state.snapshot.install(data.dataset, data.report_owner)?;
+        if changed {
+            crate::weekly_report::expire_window(&app);
+        }
         Ok(data.display)
     }
 
@@ -465,7 +461,7 @@ mod desktop {
             let at = providers::clock();
             let mut output = json!({});
             for (id, dataset) in sources {
-                output[id] = json!(charts::series(dataset.analyze(at, options)));
+                output[id] = json!(charts::supplier(&dataset, at, options));
             }
             output
         })
@@ -482,23 +478,22 @@ mod desktop {
         weekly_offset: u8,
         interval_minutes: u64,
     ) -> Result<Vec<Value>, &'static str> {
-        let snapshot = state.snapshot.lock().map_err(|_| "图表不可用")?.clone();
-        let Some(data) = snapshot else {
+        let charts = &state.snapshot.charts;
+        let request = charts.lock().map_err(|_| "图表不可用")?.request();
+        let Some((data, revision, mut early)) = request else {
             return Ok(vec![]);
         };
-        tauri::async_runtime::spawn_blocking(move || {
-            charts::codex(
-                &data,
-                mode,
-                weekly_offset,
-                providers::clock(),
-                interval_minutes.clamp(1, 60),
-                weighted,
-                smooth_minutes,
-            )
+        let (plots, early) = tauri::async_runtime::spawn_blocking(move || {
+            let plots = charts::codex_with_state(
+                &data, mode, weekly_offset, providers::clock(), interval_minutes.clamp(1, 60),
+                weighted, smooth_minutes, &mut early,
+            );
+            (plots, early)
         })
         .await
-        .map_err(|_| "图表计算失败")
+        .map_err(|_| "图表计算失败")?;
+        charts.lock().map_err(|_| "图表不可用")?.finish(revision, early);
+        Ok(plots)
     }
 
     #[tauri::command]
@@ -507,17 +502,18 @@ mod desktop {
         state: tauri::State<'_, AppState>,
         id: Option<String>,
     ) -> Result<(), &'static str> {
-        let mut suppliers = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         if let Some(id) = id {
-            suppliers.remove(&id);
+            state.suppliers.lock().map_err(|_| "供应商图表不可用")?.remove(&id);
         } else {
+            // Revoke outstanding export dialogs before window teardown. Never
+            // hold either data mutex across window operations or disconnect.
+            state.snapshot.clear()?;
             if let Some(report) = app.get_webview_window("report") {
                 let _ = report.destroy();
             }
             state.collector.disconnect();
             state.following.store(false, Ordering::Release);
-            *suppliers = Suppliers::default();
-            *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+            *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
         Ok(())
     }
@@ -586,7 +582,7 @@ mod desktop {
                 busy: AtomicBool::new(false),
                 collector: Default::default(),
                 following: AtomicBool::new(false),
-                snapshot: Mutex::default(),
+                snapshot: Default::default(),
                 suppliers: Mutex::default(),
             })
             .invoke_handler(tauri::generate_handler![
@@ -610,6 +606,7 @@ mod desktop {
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,
                 crate::weekly_report::save_weekly_png,
+                crate::weekly_report::save_weekly_csv,
                 crate::settings::widget_action,
                 crate::settings::sync_tray,
                 codex_charts,
@@ -620,7 +617,6 @@ mod desktop {
                 glm_key_status,
                 save_glm_key,
                 clear_glm_key,
-                read_electron_display,
                 list_electron_sources,
                 inspect_extra_source,
                 authorize_extra_source,

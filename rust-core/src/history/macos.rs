@@ -64,7 +64,7 @@ fn publish_id(profile: &Path, id: &[u8; 32]) -> io::Result<()> {
     result
 }
 
-fn key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8; 32]>> {
+pub(super) fn key(profile: &Path, writable: Option<&mut File>) -> io::Result<Zeroizing<[u8; 32]>> {
     // Reject known Electron scope files, even in relocated profiles. GLM-only
     // JSONL is indistinguishable; overrides must use dedicated Tauri profiles.
     if profile.join("history-scope.enc").try_exists()? {

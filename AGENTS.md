@@ -1,9 +1,20 @@
 # Quota Deck
 
-- Read `README.md` and `examples/README.md` before changing provider integrations.
-- Fetch and normalize provider data in `src/quota.cjs`. Keep credentials in the main process and send only display data to the renderer.
-- Use synthetic fixtures for tests and demos. Never ship local configuration, auth files, tokens, API captures, or logs.
-- Validate user preferences in `desktop/preferences.cjs`. Keep theme colors in `desktop/quota.css` so cards, controls, and tooltips stay consistent.
-- Run `pnpm test` and `pnpm test:desktop` after functional changes. Windows is the primary verification target.
-- Do not rely on `setPointerCapture` for drag gestures: measured in this app, capture requested on pointerdown usually never takes effect and can be lost while the button is still held. Never treat `lostpointercapture` as the end of a drag; listen for `pointermove` / `pointerup` / `pointercancel` on `window`.
-- Test scripts injected into the page live inside backtick template strings in `desktop/main.cjs`; do not nest backtick template strings in them. The launcher compile-checks scripts before starting Electron, and `--smoke-test` is stopped after 90 s.
+[Tauri](tauri-desktop/README.md) is the Windows and macOS client. Electron is legacy.
+
+The Electron display settings importer was intentionally removed from Tauri. No need to restore it when syncing the shared UI.
+
+- Use synthetic data for tests and demos. Keep stored keys out of the UI and logs. Never ship local configuration, auth files, tokens, API captures or logs.
+- Edit shared UI sources in `desktop/` and Tauri-specific UI in `tauri-desktop/web/`. `tauri-desktop/prepare.mjs` generates `tauri-desktop/dist/`.
+- Pointer capture can drop mid-drag. Handle `pointermove`, `pointerup` and `pointercancel` on `window`. Losing capture alone does not end a drag.
+
+## Test the affected code
+
+| Directory | Command |
+| --- | --- |
+| `tauri-desktop/` (UI and bridge) | `node --test "web/*.test.cjs"` |
+| `tauri-desktop/` (native code) | `node prepare.mjs` then `cargo test --locked --bin quota-deck-tauri` |
+| `rust-core/` or `quota-app/` | `cargo test --locked --features providers` |
+| `quota-model/` or `rust-forecast/` | `cargo test --locked` |
+
+From the repository root, `pnpm test` runs the JavaScript tests in `test/`. Run `pnpm test:desktop` only when the change affects Electron.

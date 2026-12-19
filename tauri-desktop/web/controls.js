@@ -44,7 +44,8 @@ window.quotaControls = function (host) {
     group('interval','刷新间隔',radios('interval',Object.fromEntries([1,5,10,30].map(n=>[n,n+' 分钟'])),s.intervalMinutes,id=>interval(Number(id)))),
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
     group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
-      item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
+      ...host.early.actions(item,()=>shell('show')),
+      item('weeklyReport','用量历史与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
       group('provider-codex','OpenAI Codex',[
         {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
@@ -54,11 +55,19 @@ window.quotaControls = function (host) {
         const {id,name}=source
         const option=(key,label,fn,enabled)=>({...item(id+':'+key,label,fn,enabled),id:key})
         const view=displayFor(source)
+        const plots=host.plots.get(id)??[]
+        const hasCycle=plots.some(plot=>plot.naturalDay)
+        const natural=host.overrides.get(id)?.naturalDay===true || !hasCycle
+        const weekly=!natural && plots.some(plot=>plot.naturalDay && plot.end-plot.start===7*86400000)
+        const period=(key,label,active,enabled)=>({
+          ...option('period:'+key,label,()=>setDisplay(source,'naturalDay',key==='day'),enabled),
+          type:'radio',checked:active
+        })
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
-          option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
+          ...(source.loopback ? [] : [option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
             id,name,revision:source.revision??'',authorized:id==='glm'||(source.saved&&!source.needsReview)
-          }),!s.observer),
+          }),!s.observer)]),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:source.balanceOnly?[
             check(id+':balance','余额线',view.balance,()=>setDisplay(source,'balance',!view.balance),!s.observer),
@@ -66,7 +75,13 @@ window.quotaControls = function (host) {
               window.QdMoney.periodFor(host.overrides.get(id)?.moneyPeriod),period=>setDisplay(source,'moneyPeriod',period))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
           ]:[
-            ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
+            group('chartPeriod','图表周期',[
+              period('cycle','重置周期',!natural,hasCycle),
+              period('day','自然日',natural,true)
+            ]),
+            check(id+':daily',weekly?'按天分隔':'按天分隔（仅限周重置图）',
+              weekly && view.daily,()=>setDisplay(source,'daily',!view.daily),weekly),
+            ...[['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
           ])
@@ -100,7 +115,6 @@ window.quotaControls = function (host) {
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
     item('addSource','新增供应商',()=>open('@new')),
-    item('inherit','沿用原版显示设置',host.inherit),
     item('settings','设置…',()=>open()),
     ...notices.map(label=>({label,enabled:false})),
     item('hide','隐藏窗口',()=>shell('hide')),
