@@ -198,8 +198,8 @@
         const current = zone.value
         const ordered = sortedRegions(time.value,current,selected).slice(1).map(({zone:id,label})=>{
           const option = regionOptions.get(id)
-          const generic = places[id]?.[2]
-          const title = (generic ? city(id)+' · ' : '') + label
+          const name = city(id)
+          const title = label.startsWith(name) ? label : name+' · '+label
           if (option.text !== title) option.text = title
           return option
         })

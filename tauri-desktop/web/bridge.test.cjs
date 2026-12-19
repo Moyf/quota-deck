@@ -117,7 +117,8 @@ test('early reset editor adds and edits PST and preserves saved offsets',()=>{
     const visible=options.filter(o=>!o.hidden)
     assert.deepEqual(visible.slice(0,2).map(o=>o.text),['本机时区','PST（Tibo 时区）'])
     assert.ok(visible.length>10)
-    assert.ok(visible.some(o=>o.value==='America/Los_Angeles'))
+    assert.match(visible.find(o=>o.value==='America/Los_Angeles').text,/^洛杉矶/)
+    assert.match(visible.find(o=>o.value==='Asia/Shanghai').text,/^上海/)
     assert.ok(visible.slice(2).every(o=>o.value.includes('/')))
   }
   const save=()=>form.onsubmit({preventDefault(){}})
