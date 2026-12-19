@@ -145,7 +145,7 @@ test('account expiry clears report and cancels a delayed response or pending exp
   let reply
   const saved = []
   const window = {
-    reportPreferences:{week:1},scrollTo(){},
+    reportPreferences:{week:1,exportDialog:true},scrollTo(){},
     __TAURI__:{core:{invoke:(cmd,bytes,opts)=>{
       if (cmd==='weekly_report_data') return new Promise(resolve=>{reply=resolve})
       saved.push([cmd,opts.headers['x-qd-report-revision']])
@@ -160,19 +160,23 @@ test('account expiry clears report and cancels a delayed response or pending exp
   reply({revision:'1',sections:[section]})
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(control('#export').disabled,true)
+  assert.ok(!control('dialog').open)
   const load=window.loadReport({week:1})
   reply({revision:'2',sections:[section]})
   await load
   assert.equal(control('#export').disabled,false)
+  assert.ok(!control('dialog').open)
   control('#export').click()
   assert.equal(control('dialog').open,true)
   window.expireReport()
   assert.equal(control('dialog').open,false)
   await control('#csv').click()
   assert.equal(saved.length,0)
-  const next=window.loadReport({week:1})
+  const next=window.loadReport({week:1,exportDialog:true})
   reply({revision:'4',sections:[section]})
   await next
+  assert.equal(control('dialog').open,true)
+  assert.equal(saved.length,0)
   await control('#csv').click()
   assert.deepEqual(saved,[['save_weekly_csv','4']])
   assert.equal(control('#export').disabled,true)

@@ -21,6 +21,16 @@
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
 .settings .app-actions [data-key="inherit"] {margin-right:auto}
 .settings .provider-info .actions {justify-content:flex-end}
+.settings .codex-actions {display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.settings .codex-actions .action {min-width:calc(4em + 20px)}
+.settings .codex-actions .tibo-profile {
+  /* Override the 48px minimum for full-row [data-destination] links. */
+  display:grid;place-items:center;width:28px;height:28px;min-width:0;min-height:0;padding:0;box-sizing:border-box
+}
+.settings .tibo-profile::before {
+  content:"";width:16px;height:16px;background:currentColor;
+  clip-path:path(evenodd, "M0 1H5.2L9.1 6.2L13.6 1H15.5L10 7.3L16 15H10.8L6.6 9.5L1.9 15H0L5.7 8.4Z M2.7 2.3L11.5 13.7H13.3L4.5 2.3Z")
+}
 .settings dialog[data-kind="editor"] h3 {font-size:14px;margin:16px 0 8px}
 .settings dialog[data-kind="editor"] label:has(> input[type="checkbox"]) {
   display:flex;width:fit-content;min-height:24px;cursor:pointer;
@@ -163,7 +173,7 @@
 .window-meta.early span {font-size:var(--fit-size, inherit)}
 #early-editor {
   margin:auto;
-  width:min(330px,96vw);
+  width:min(380px,96vw);
   max-height:98vh;
   padding:14px;
   background:rgb(var(--tooltip-rgb));
@@ -182,7 +192,10 @@ body[data-theme='light'] #early-editor {color-scheme:light}
   min-width:0; border:1px solid var(--card-border-hover); border-radius:6px;
   font:inherit; padding:4px 8px; color:inherit; background:var(--chip)
 }
-#early-editor option {background:rgb(var(--tooltip-rgb))}
+#early-editor :is(optgroup,option) {background:rgb(var(--tooltip-rgb))}
+@media (max-width:365px) {
+  #early-editor select {font-size:12px;padding-inline:4px}
+}
 #early-editor button {cursor:pointer}
 #early-editor button[type=submit] {color:var(--early-time)}
 #early-editor button:disabled {opacity:.5;cursor:default}

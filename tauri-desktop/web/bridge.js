@@ -496,10 +496,10 @@
     persisted()
     emit()
   }
-  async function weeklyReport(){
+  async function weeklyReport(exportDialog=false){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{week:weeklyOffset||1,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+      await invoke('open_weekly_report',{week:weeklyOffset||1,exportDialog,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
     } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
@@ -523,7 +523,7 @@
     })
   }
   function nativeItems(model) {
-    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
+    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.children?.some(c=>c.settingsOnly)?
       {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
   }
   function publish(){
