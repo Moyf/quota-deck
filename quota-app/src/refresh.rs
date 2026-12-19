@@ -13,6 +13,7 @@ use std::{
 pub struct Snapshot {
     pub display: Value,
     pub dataset: Arc<Dataset>,
+    pub report_owner: Option<providers::Scope>,
 }
 
 pub async fn builtin(
@@ -20,7 +21,7 @@ pub async fn builtin(
     profile: Result<&Path, &'static str>,
     minutes: u64,
 ) -> Snapshot {
-    snapshot(providers::refresh(client, profile, minutes.clamp(1, 60)).await)
+    snapshot(providers::refresh_scoped(client, profile, minutes.clamp(1, 60)).await)
 }
 
 pub const FOLLOW_MS: u64 = 30_000;
@@ -51,7 +52,7 @@ pub async fn observe(
         }
         frame
     };
-    let mut result = snapshot(providers::observe(profile));
+    let mut result = snapshot(providers::observe_scoped(profile));
     let now = providers::clock();
     if let Some(glm) = crate::follow::glm(&frame, now) {
         result.display["providers"]["glm"] = glm;
@@ -76,13 +77,16 @@ pub async fn observe(
     (result, suppliers)
 }
 
-fn snapshot(mut display: Value) -> Snapshot {
+fn snapshot((mut display, owner): (Value, Option<providers::Scope>)) -> Snapshot {
+    // No scoped rows means there is no report to retain (logout, missing
+    // history key, denied authorization, or a fresh profile).
+    let report_owner = owner.filter(|_| display["history"].as_array().is_some_and(|r| !r.is_empty()));
     let dataset = Arc::new(Dataset::codex(&display));
     // Keep scoped observations native. No raw history in display or IPC data.
     if let Some(obj) = display.as_object_mut() {
         obj.remove("history");
     }
-    Snapshot { display, dataset }
+    Snapshot { display, dataset, report_owner }
 }
 
 pub async fn custom(

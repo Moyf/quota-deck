@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: node ../scripts/check-tauri-release.mjs
       - name: Test renderer and bridge
-        run: node --test web/bridge.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs
+        run: node --test web/bridge.test.cjs web/report.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs
       - name: Test macOS core and desktop
         if: runner.os == 'macOS'
         shell: bash

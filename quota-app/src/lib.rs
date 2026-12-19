@@ -8,6 +8,7 @@ pub mod collector;
 mod follow;
 pub mod supplier;
 mod natural;
+mod report;
 
 use chrono::{DateTime, Datelike, Local};
 use quota_deck_forecast::{
@@ -211,6 +212,15 @@ impl Dataset {
     }
 
     pub fn analyze(&self, at: u64, options: Options) -> Vec<Analysis> {
+        self.analyze_with_state(at, options, &mut None)
+    }
+
+    pub fn analyze_with_state(
+        &self,
+        at: u64,
+        options: Options,
+        early: &mut Option<forecast::EarlyDepletion>,
+    ) -> Vec<Analysis> {
         let weeks = options.weekly_offset.unwrap_or(u8::from(options.previous)).min(8);
         let facts = self.facts(options.previous, weeks, options.weighted.gap_factor);
         let interval = options.interval_minutes.clamp(1, 60);
@@ -221,19 +231,25 @@ impl Dataset {
                 .provider
                 .at
                 .is_some_and(|t| t > at || at.saturating_sub(t) > max_age);
+        if !live || options.mode != Mode::Adaptive {
+            *early = None;
+        }
+        // Browsing a past week must not change the live week's decision.
+        let mut historical = None;
         let mut guides = if live
             && options.mode != Mode::Off
             && facts
                 .iter()
                 .any(|f| !f.span.previous && f.capabilities.guidance == Guidance::Adaptive)
         {
-            forecast::calculate_observed(
+            forecast::calculate_with_state(
                 &self.input,
                 &self.provider,
                 options.mode,
                 at,
                 &Local,
                 options.weighted,
+                if weeks == 0 { early } else { &mut historical },
             )
             .unwrap_or_default()
         } else {

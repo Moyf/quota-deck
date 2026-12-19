@@ -538,3 +538,16 @@ mod macos;
 pub use macos::{read_only, record};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::record_glm;
+
+// Use a separate domain from history rows. Never expose the history key or row identifier.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn display_key(profile: &std::path::Path, workspace: &str, member: &str) -> Option<String> {
+    use ring::hmac;
+    #[cfg(windows)]
+    let key = windows::history_key(profile, None).ok()?;
+    #[cfg(target_os = "macos")]
+    let key = macos::key(profile, None).ok()?;
+    let msg = serde_json::json!(["quota-deck-display-v1", workspace, member]).to_string();
+    let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &*key), msg.as_bytes());
+    Some(format::hex(mac.as_ref()))
+}

@@ -2336,9 +2336,20 @@ async function runSmoke() {
   const tooltipAndRefresh = await win.webContents.executeJavaScript(`(() => {
     const line = document.querySelector('.credit-line')
     const tooltip = document.querySelector('#tooltip')
-    line.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    const count = line.querySelector('.value')
+    const hover = node => node.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    hover(line)
+    const gapHidden = tooltip.hidden
+    hover(line.querySelector('.name'))
+    const labelHidden = tooltip.hidden
+    hover(count)
     const shown = !tooltip.hidden && tooltip.textContent.includes('1 张')
-    line.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+    count.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: line }))
+    const hidden = tooltip.hidden
+    // Smoke windows can be hidden; exercise the same delegated focus handlers.
+    count.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    const focused = count.tabIndex === 0 && line.tabIndex === -1 && !tooltip.hidden && count.getAttribute('aria-describedby') === 'tooltip'
+    count.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
     const creditLine = line.textContent
     // 两侧同为灰色；虚线下划线只加在「余 N 张可用」上。
     const [creditLeft, creditRight] = [...line.children].map((node) => getComputedStyle(node))
@@ -2354,10 +2365,13 @@ async function runSmoke() {
     const buttonAnimation = getComputedStyle(refresh).animationName
     const iconAnimation = getComputedStyle(refresh.querySelector('.refresh-icon')).animationName
     document.body.classList.remove('locked', 'refreshing')
-    return { shown, creditLine, creditStyle, hidden: tooltip.hidden, visible, buttonAnimation, iconAnimation,
+    return { shown, gapHidden, labelHidden, focused, creditLine, creditStyle, hidden: hidden && tooltip.hidden, visible, buttonAnimation, iconAnimation,
       reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
       nativeTitles: document.querySelectorAll('[title]').length }
   })()`)
+  expect('credit expiry gap is inert', tooltipAndRefresh.gapHidden, true)
+  expect('credit expiry label is inert', tooltipAndRefresh.labelHidden, true)
+  expect('credit expiry keyboard focus', tooltipAndRefresh.focused, true)
   expect('credit expiry hover', tooltipAndRefresh.shown, true)
   expect('credit tooltip hides', tooltipAndRefresh.hidden, true)
   expect('refresh visible while locked', tooltipAndRefresh.visible, true)

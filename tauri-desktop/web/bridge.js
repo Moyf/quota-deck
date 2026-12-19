@@ -26,6 +26,7 @@
   try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} }
   catch { storageNotice='显示设置读取失败，本次使用默认设置' }
   const storedPreferences = saved.preferences ?? {}
+  const early = window.earlyReset.create(saved.earlyResets, () => { persisted(); emit() })
   const oldVisible = Array.isArray(storedPreferences.visible) ? storedPreferences.visible : ['codex']
   const useNewVisibilityDefaults = saved.visibilityDefaultsV2 !== true
   const wasOnlyBuiltInDefaults = oldVisible.length === 2 && oldVisible.includes('codex') && oldVisible.includes('glm')
@@ -53,7 +54,7 @@
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
-  const modes={off:'关闭',daily:'均分预测',advanced:'高级预测',adaptive:'自适应预测'}
+  const modes={adaptive:'自适应预测',off:'关闭',daily:'均分预测',advanced:'高级预测'}
   const old=saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
     state.preferences.showRecommended?'advanced':'off'
@@ -64,7 +65,7 @@
   state.preferences.showRecommended=mode!=='off'
   state.preferences.predictRate=mode!=='off'
   let weeklyOffset = 0 // Temporary arrow navigation always starts on this week.
-  let timer, pendingMove = false, chartVersion = 0, hasSnapshot = false
+  let timer, pendingMove = null, chartVersion = 0, hasSnapshot = false
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let sourceGeneration=0, reloadAfterRefresh=false
@@ -103,7 +104,7 @@
     extraPlots.delete(id)
     delete state.providers[id]
   }
-  async function refreshExtras() {
+  async function refreshExtras(manual) {
     const epoch=liveEpoch, generation=sourceGeneration
     let sources
     try { sources=await invoke('list_electron_sources') } catch { sources=null }
@@ -123,6 +124,7 @@
         try {
           const result = await invoke('refresh_extra_source', {
             id:source.id, revision:source.revision, intervalMinutes:state.intervalMinutes,
+            ...(source.loopback ? {manual} : {}),
             smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning()
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
@@ -175,6 +177,7 @@
     state.charts = []
     state.extraCharts = {}
     state.providers = {}
+    early.bind(null)
     state.historyNotice = null
     state.chartNotice = null
     state.fetchedAt = null
@@ -197,6 +200,7 @@
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
+      earlyResets:early.serialize(),
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       edgeReverse:state.edgeReverse,edgePower:state.edgePower,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
@@ -209,6 +213,7 @@
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
     const result=structuredClone(state)
+    result.earlyResetAt = early.current()?.at ?? null
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
     for(const source of knownSources) {
@@ -337,6 +342,7 @@
     try {
       if (state.disconnected) {
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
+        early.bind(state.demo ? '0'.repeat(64) : null,state.providers.codex?.data)
         state.charts = []
       } else {
         const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,automatic:automatic===true})
@@ -359,6 +365,7 @@
         }
         state.providers = { ...r.providers, ...Object.fromEntries(extraResults) }
         const data = r.providers.codex?.data
+        early.bind(r.displayKey,data)
         if (Array.isArray(data?.creditExpiries)) data.creditExpiries = data.creditExpiries.map(d => {
           const n=typeof d === 'string' ? Date.parse(d) : d
           return Number.isFinite(n) && n>0 && n<=8.64e15 ? n : null
@@ -376,7 +383,7 @@
         if (state.observer) {
           if(state.preferences.visible.includes(localId))state.providers[localId]={data:null,error:'仅在主采集窗口提供 Antigravity 额度'}
           await replotSuppliers()
-        } else await Promise.all([refreshExtras(),refreshLocal()])
+        } else await Promise.all([refreshExtras(automatic!==true),refreshLocal()])
       }
       // Replotting or displaying stale data does not advance its acquisition time.
       state.fetchedAt = Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
@@ -384,6 +391,7 @@
       if (state.observer) { extraResults.clear(); extraPlots.clear(); state.extraProviders=[] }
       forgetLocal()
       // Don't retain a previous account after an unsuccessful refresh.
+      early.bind(null)
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null
       state.historyNotice = null
@@ -454,40 +462,13 @@
   // Keep a short standard length intact when the power tube needs more room.
   const edgeMin = () => state.edgePower ? 112 : 80
   const edgeLength = () => Math.max(edgeMin(), state.edgeLength)
-  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
+  const requestDock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
+  const dock = action=>requestDock(action)
     .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
-  function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
-  function inheritDisplay(saved) {
-    const received = saved?.preferences
-    state.previewNextWeek = false
-    weeklyOffset = 0
-    if (!received || typeof received !== 'object') return
-    // An imported Electron layout never grants/revokes local collection.
-    if(Array.isArray(received.visible)){
-      received.visible=received.visible.filter(id=>id!==localId)
-      if(state.preferences.visible.includes(localId))received.visible.push(localId)
-    }
-    const order = received.order
-    const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
-    if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
-    state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
-    if(received.showRecommended===false)mode="off"
-    else if(received.predictRate===true)mode="advanced"
-    else if(mode==="off")mode="daily"
-    if (validLength(saved.edgeLength)) state.edgeLength=saved.edgeLength
-    if (typeof saved.edgeAutoHide==='boolean') {
-      state.edgeAutoHide=saved.edgeAutoHide
-      void dock('configure')
-    }
-    if (typeof saved.locked === 'boolean') state.locked = saved.locked
-    if (typeof saved.alwaysOnTop === 'boolean') {
-      state.alwaysOnTop = saved.alwaysOnTop
-      doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
-    }
-    if ([1,2,5,10,15,30,60].includes(saved.intervalMinutes)) state.intervalMinutes = saved.intervalMinutes
+  function lock(enabled) {
+    state.locked=enabled===true
+    if (state.locked) pendingMove=null
     persisted()
-    updatePlots()
-    schedule()
     emit()
   }
   // Only non-secret view preferences and display status cross to the settings WebView.
@@ -558,21 +539,17 @@
   async function weeklyReport(){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{intervalMinutes:state.intervalMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
-    } catch { state.historyNotice='无法打开上周用量';emit() }
+      await invoke('open_weekly_report',{week:weeklyOffset||1,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+    } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
-      weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
+      weeklyView,weeklyReport,displayOption,hasSnapshot,early,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
-      async inherit(){
-        try{inheritDisplay(await invoke('read_electron_display'))}
-        catch{send('notice','未找到可读的原版设置')}
-      },
       async test(source){
         try{
           await invoke('test_source',{id:source.id,revision:source.revision||''})
@@ -582,7 +559,7 @@
     })
   }
   function nativeItems(model) {
-    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
+    return model.items.filter(i=>!['balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
       {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
   }
   function publish(){
@@ -600,7 +577,9 @@
       if(Number.isFinite(w?.usedPercent)){
         value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
         const until=w.resetAt-Date.now()
-        if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
+        const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.current()?.at
+        if(earlyAt)value+='，'+window.earlyReset.text.countdown(earlyAt-Date.now())
+        else if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
         if(p.error)value+='（沿用旧数据）'
       }
       summary.push(name+' '+value)
@@ -668,16 +647,26 @@
       if(state.edgeAutoHide)await dock('configure')
     },
     expandDock(){void dock('expand')},
-    moveStart(){pendingMove=true},
+    moveStart(){pendingMove={armed:true, attempts:0, docked:state.edgeAutoHide}},
     resizeStart(edge){
+      pendingMove=null
       if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))
     },
     gestureStep(){
-      if(!pendingMove)return
-      pendingMove=false
-      doWindow(w=>state.edgeAutoHide?dock('drag'):w.startDragging())
+      const move=pendingMove
+      if(!move?.armed || state.locked || !appWindow || move.docked!==state.edgeAutoHide)return
+      move.armed=false
+      move.attempts++
+      // Only another held pointermove can retry. Never dispatch from a late
+      // Promise handler, on missing confirmation, or after a successful move.
+      const request=move.docked?requestDock('drag'):appWindow.startDragging()
+      void request.catch(()=>{
+        if(move!==pendingMove || state.locked || move.docked!==state.edgeAutoHide)return
+        if(move.attempts===1)move.armed=true
+        else if(move.docked){state.storageNotice='贴边窗口操作失败';emit()}
+      })
     },
-    gestureEnd(){pendingMove=false},
+    gestureEnd(){pendingMove=null},
   }
   // The Win32 sizing overlay consumes its own hover events, outside the DOM.
   void appWindow?.listen?.('quota-native-resize-hover', ({payload}) => {

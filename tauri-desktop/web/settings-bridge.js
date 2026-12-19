@@ -235,7 +235,17 @@
       if(edit)title.textContent='编辑供应商配置'
       const initial=edit?.draft
       const name=field('名称','供应商名称')
+      const local=field('本机 HTTP 接口（仅回环直连）','','checkbox')
+      local.checked=initial?.allowLocal===true
       const url=field('HTTPS 接口','https://example.org/usage')
+      const updateMode=()=>{
+        const title=local.checked?'接口地址':'HTTPS 接口'
+        if(url.parentElement)url.parentElement.firstChild.textContent=title
+        url.setAttribute('aria-label',title)
+        url.placeholder=local.checked?'http://127.0.0.1:8080/usage':'https://example.org/usage'
+      }
+      local.addEventListener('change',updateMode)
+      updateMode()
       name.value=initial?.name??''
       url.value=initial?.url??''
       const header=el('select')
@@ -277,6 +287,7 @@
       button(edit?'保存配置':'保存并核对',async()=>{
         const draft={name:name.value.trim(),url:url.value.trim(),header:header.value,
           primary:primary(),weekly:weekly(),monthly:monthly()}
+        if(local.checked)draft.allowLocal=true
         let sourceId=id
         if(edit)await invoke('edit_source',{id,revision:edit.revision,draft})
         else sourceId=(await invoke('add_source',{draft})).id
@@ -333,9 +344,11 @@
       if(rev!==generation)return
       review=checked
       setTarget(checked.source)
-      details.append(el('div','认证头  '+checked.header),el('div','DNS  '+checked.addresses.join(', ')))
-      status.textContent=checked.private?'含私有地址，请确认网络可信后再输入 Key。':'确认地址和认证头无误后，输入 Key 并授权。'
-      status.className=checked.private?'auth-warning':''
+      const local=checked.source.loopback===true
+      details.append(el('div','认证头  '+checked.header),el('div',(local?'本机直连  ':'DNS  ')+checked.addresses.join(', ')))
+      status.textContent=local?'请确认本机服务和端口，仅使用该服务的独立 Key。':
+        checked.private?'含私有地址，请确认网络可信后再输入 Key。':'确认地址和认证头无误后，输入 Key 并授权。'
+      status.className=local||checked.private?'auth-warning':''
       panel.dataset.reviewed='true'
       inspect.className='action'
       inspect.textContent='重新核对'

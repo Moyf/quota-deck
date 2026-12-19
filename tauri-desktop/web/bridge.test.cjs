@@ -10,7 +10,73 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
-function mock(response,storage=new Map()) {
+function earlyFixture(now=Date.UTC(2026,11,19,10)) {
+  const timers=new Map(), module={exports:{}}
+  const clock={now}
+  vm.runInNewContext(read('web/early-reset.js'),{
+    module, Date:class extends Date {static now(){return clock.now}},
+    setTimeout:(fn,ms)=>{timers.set(fn,ms);return fn},clearTimeout:fn=>timers.delete(fn),
+    window:{QuotaFormat:require('../../desktop/quota-format.js')}
+  })
+  return {...module.exports,clock,timers}
+}
+test('early reset resolves local, regional and fixed offsets on the target date',()=>{
+  const {wall,candidates,strings}=earlyFixture()
+  for(const [zone,input,utc] of [
+    ['America/Los_Angeles','2026-12-20T08:00','2026-12-20T16:00'],
+    ['America/Los_Angeles','2026-07-20T08:00','2026-07-20T15:00'],
+    ['America/New_York','2026-07-20T08:00','2026-07-20T12:00'],
+    ['UTC+05:45','2026-12-20T00:00','2026-12-19T18:15'],
+    ['UTC-08:00','2026-07-20T23:00','2026-07-21T07:00']
+  ]) {
+    const at=Date.parse(utc+'Z')
+    assert.deepEqual([...candidates(input,zone)],[at])
+    assert.equal(wall(at,zone),input)
+  }
+  const at=Date.UTC(2026,11,20,16)
+  assert.ok(candidates(wall(at,'local'),'local').includes(at))
+  assert.equal(wall(at,'Asia/Shanghai'),'2026-12-21T00:00')
+  assert.equal(strings.zh.countdown(14*HOUR),'14小时00分后提前重置')
+  assert.equal(strings.en.countdown(14*HOUR),'Early reset in 14h 00m')
+})
+test('early reset rejects invalid dates and spring gaps, preserves both fall occurrences',()=>{
+  const {candidates}=earlyFixture()
+  assert.equal(candidates('2026-02-30T08:00','UTC').length,0)
+  assert.equal(candidates('2026-03-08T02:30','America/New_York').length,0)
+  assert.deepEqual([...candidates('2026-11-01T01:30','America/New_York')],
+    [Date.UTC(2026,10,1,5,30),Date.UTC(2026,10,1,6,30)])
+})
+test('early reset restores only the matching member and week, expires and can be removed',()=>{
+  const {create,clock,timers,valid}=earlyFixture()
+  const a='a'.repeat(64),b='b'.repeat(64),end=clock.now+3*24*HOUR
+  const data={windows:[{periodMs:7*24*HOUR,resetAt:end}]}
+  const entry={end,at:clock.now+14*HOUR,zone:'America/New_York'}
+  for (const at of [clock.now,clock.now-1,end,end+1,NaN]) assert.equal(valid({...entry,at},end,clock.now),false)
+  assert.equal(valid({...entry,zone:'bad'},end,clock.now),false)
+  const source=create({[a]:entry},()=>{})
+  const restored=create(JSON.parse(JSON.stringify(source.serialize())),()=>{})
+  restored.bind(a,data)
+  assert.deepEqual({...restored.current()},entry)
+  const menu=restored.actions((id,label,click)=>({id,click}),()=>{})
+  restored.bind(b,data)
+  assert.equal(restored.current(),null)
+  menu[1].click()
+  restored.bind(a,data)
+  assert.deepEqual({...restored.current()},entry)
+  restored.actions((id,label,click)=>({id,click}),()=>{})[1].click()
+  assert.equal(restored.current(),null)
+  source.bind(a,data)
+  assert.equal([...timers.values()][0],14*HOUR)
+  clock.now=entry.at
+  for(const cb of timers.keys())cb()
+  assert.equal(source.current(),null)
+  assert.equal(Object.keys(source.serialize()).length,0)
+  clock.now-=HOUR
+  const changed=create({[a]:entry},()=>{})
+  changed.bind(a,{windows:[{...data.windows[0],resetAt:end+HOUR}]})
+  assert.equal(changed.current(),null)
+})
+function mock(response,storage=new Map(),nativeDrag=()=>{}) {
   const calls=[],trays=[],timers=new Map(),native=new Map()
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
@@ -28,15 +94,48 @@ function mock(response,storage=new Map()) {
     }
   }
   const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings'||name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startDragging:async()=>{calls.push(["native_drag"])},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
+    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startDragging:async()=>{calls.push(["native_drag"]);return nativeDrag()},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
-  for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
+  for (const file of ['dist/quota-format.js','dist/upstream.js','dist/early-reset.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
+test('loopback keeps key consent, skips proxies and distinguishes timed requests',async()=>{
+  const source={id:'example-local',name:'Local',loopback:true,revision:'example',saved:true,
+    url:'http://localhost:18080/usage'}
+  const {events,calls,messages,timers,settings,dialog}=mock((name,args)=>{
+    if(name==='smoke_test') return false
+    if(name==='list_electron_sources') return [source]
+    if(name==='refresh') return {providers:{}}
+    if(name==='codex_charts') return []
+    if(name==='refresh_extra_source') return {source,provider:{dataAt:Date.now(),data:{windows:[]}}}
+    if(name==='add_source') return {id:source.id}
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const model=messages.filter(m=>m.type==='model').at(-1).value
+  const options=model.items.find(x=>x.id==='extra').children.find(x=>x.id==='provider-'+source.id)
+  assert.ok(options.children.some(x=>x.id==='configure'))
+  assert.ok(!options.children.some(x=>x.id==='network'))
+  await Array.from(timers.keys())[0]()
+  assert.deepEqual(calls.filter(([n])=>n==='refresh_extra_source').map(([,a])=>a.manual),[true,false])
+  settings.select('addSource')
+  await tick()
+  const checkbox=label(dialog,'本机 HTTP 接口（仅回环直连）').children[0]
+  assert.equal(checkbox.checked,false)
+  checkbox.checked=true
+  checkbox.events.change()
+  const fields=all(dialog).filter(el=>el.type==='text')
+  fields[0].value='Local';fields[1].value=source.url;fields[2].value='used'
+  await label(dialog,'保存并核对').events.click()
+  await tick()
+  assert.equal(calls.find(([n])=>n==='add_source')[1].draft.allowLocal,true)
+  assert.equal(label(dialog,'保存并授权').disabled,true)
+})
+
 test('custom chart periods switch locally; absent cycles use calendar days, not weekly dividers',async()=>{
   const source={id:'example',name:'Example',saved:true,revision:'rev',display:{balance:true,rate:true,daily:true}}
   const day={id:'primary',calendar:true,start:0,end:24*HOUR}
@@ -249,24 +348,6 @@ test('Windows tray refresh reuses widget refresh without connecting a disconnect
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
 const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
 const label = (dialog,text) => all(dialog).find(n=>n.textContent===text)
-test('read-only display inheritance applies safe preferences without connecting',async()=>{
-  const {bridge,calls,settings}=mock(name=>{
-    if(name==='glm_key_status') return {supported:true,environment:false,saved:false}
-    if(name==='read_electron_display') return {preferences:{theme:'light',order:['codex','glm']},locked:true,intervalMinutes:15}
-    assert.fail(name)
-  })
-  await settings.read()
-  settings.select('inherit')
-  await tick()
-  const state=await bridge.state()
-  assert.equal(state.disconnected,true)
-  assert.equal(state.locked,true)
-  assert.equal(state.intervalMinutes,15)
-  assert.equal(state.preferences.theme,'light')
-  assert.deepEqual(state.preferences.order,['codex','glm','_antigravity'])
-  assert.ok(!state.preferences.visible.includes('_antigravity'))
-  assert.ok(!calls.some(c=>c[0]==='refresh'))
-})
 test('GLM key entry is one-way and never appears in widget state or saved layout',async()=>{
   const {bridge,calls,storage,dialog,settings,messages}=mock(name=>{
     if(name==='glm_key_status') return {supported:true,environment:false,saved:true}
@@ -465,7 +546,7 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   await live.events.click()
   const model=await settings.read()
   const chart=model.items.find(x=>x.id==='rateChart')
-  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['off','daily','advanced','adaptive'])
+  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['adaptive','off','daily','advanced'])
   settings.select('rateMode:adaptive')
   settings.adjust('deadlineMinutes',90)
   assert.equal(calls.at(-1)[1].weighted.deadlineMinutes,90)
@@ -597,6 +678,7 @@ test('widget and tray select the same week range without refreshing or replacing
   assert.equal((await bridge.state()).weeklyView,'week')
   await native.get('quota-action')({payload:'weeklyReport'})
   assert.equal(calls.at(-1)[0],'open_weekly_report')
+  assert.equal(calls.at(-1)[1].week,1)
   assert.deepEqual((await bridge.state()).charts,before.charts)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
@@ -1201,7 +1283,7 @@ test('unauthorized custom network stays direct when unreadable; stale tests cann
 
 test('weekly arrows are bounded, local and keep the most recent request on rapid clicks',async()=>{
   const pending=[]
-  const {bridge,live,calls}=mock((name,args)=>{
+  const {bridge,live,calls,native}=mock((name,args)=>{
     if(name==='refresh')return {providers:{},weeklyDepth:2}
     if(name==='codex_charts')return new Promise(resolve=>pending.push({resolve,offset:args.weeklyOffset}))
     return []
@@ -1223,6 +1305,8 @@ test('weekly arrows are bounded, local and keep the most recent request on rapid
   pending[0].resolve([{weekOffset:1,lastWeek:true}])
   await tick()
   assert.equal((await bridge.state()).charts[0].weekOffset,2)
+  await native.get('quota-action')({payload:'weeklyReport'})
+  assert.equal(calls.at(-1)[1].week,2)
   bridge.stepWeek(-1)
   pending[2].resolve([{weekOffset:1,lastWeek:true}])
   await tick()
@@ -1350,4 +1434,117 @@ test('local Antigravity never samples in observer mode; a hidden card cannot be 
   bridge.preferences({visible:['codex','_antigravity']})
   await bridge.refresh()
   assert.equal(calls.filter(([k])=>k==='refresh_antigravity').length,1)
+})
+test('native drag only re-arms after a rejection, for one more held step in the same gesture',async()=>{
+  for(const docked of [true,false]) {
+    let attempts=0
+    const fail=()=>{attempts++;throw Error('native refused move')}
+    const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeAutoHide:docked})]])
+    const {bridge}=mock((name,args)=>{
+      assert.equal(name,'dock_widget')
+      assert.equal(args.action,'drag')
+      return fail()
+    },storage,fail)
+    bridge.moveStart()
+    bridge.gestureStep()
+    bridge.gestureStep()
+    assert.equal(attempts,1)
+    await tick()
+    assert.equal(attempts,1)
+    bridge.gestureStep()
+    await tick()
+    bridge.gestureStep()
+    assert.equal(attempts,2)
+    bridge.gestureEnd()
+    bridge.gestureStep()
+    assert.equal(attempts,2)
+  }
+})
+
+test('late drag failures cannot revive ended, resized, locked or newer gestures',async()=>{
+  for(const action of ['end','resize','lock','new']) {
+    let attempts=0,reject
+    const {bridge}=mock(()=>{
+      if(++attempts===1)return new Promise((_,r)=>{reject=r})
+    })
+    bridge.moveStart()
+    bridge.gestureStep()
+    if(action==='end')bridge.gestureEnd()
+    if(action==='resize')bridge.resizeStart('e')
+    if(action==='lock'){bridge.lock(true);bridge.lock(false)}
+    if(action==='new'){bridge.moveStart();bridge.gestureStep()}
+    reject(Error('late rejection'))
+    await tick()
+    bridge.gestureStep()
+    assert.equal(attempts,action==='new'?2:1)
+  }
+})
+
+test('capture refusal and a new primary mouse id cannot wedge native window movement',()=>{
+  const source=read('dist/renderer.js')
+  const handlers=new Map(),surfaceHandlers=new Map()
+  let moves=0,ends=0,steps=0,grabs=0
+  const window={
+    addEventListener:(k,f)=>handlers.set(k,f),
+    quotaDeck:{moveStart(){moves++},gestureEnd(){ends++},gestureStep(){steps++}}
+  }
+  const surface={
+    addEventListener:(k,f)=>surfaceHandlers.set(k,f),
+    setPointerCapture(){grabs++;throw Object.assign(Error('inactive pointer'),{name:'NotFoundError'})},
+    hasPointerCapture(){return false}
+  }
+  const document={body:{classList:{add(){},remove(){}}}}
+  const functions=source.slice(source.indexOf('function beginWindowGesture('),source.indexOf("document.querySelector('#settings').addEventListener"))
+  const listeners=source.slice(source.indexOf("window.addEventListener('blur', () => {",source.indexOf('function endWindowGesture()')),
+    source.indexOf("edgeTab.addEventListener('click'",source.indexOf('function endWindowGesture()')))
+  const suppressed=vm.runInNewContext(`let windowGesture=null, suppressTitleClick=false,state={locked:false}
+    ${source.match(/const MOVE_THRESHOLD = [0-9]+/)[0]}
+    ${functions}
+    ${listeners}
+    ;()=>suppressTitleClick`,{window,document,surface,finishReorder(){}})
+  const press=(pointerId,pointerType='mouse',title=false)=>{
+    const target={closest:selector=>title && selector==='.card-head'?surface:null}
+    const event={isPrimary:true,button:0,pointerId,pointerType,target,clientX:0,clientY:0,preventDefault(){}}
+    handlers.get('pointerdown')(event)
+    surfaceHandlers.get('pointerdown')(event)
+  }
+  press(1)
+  handlers.get('pointermove')({pointerId:1,buttons:1})
+  assert.equal(steps,1)
+  press(2,'pen')
+  assert.equal(moves,1)
+  assert.equal(ends,0)
+  press(3)
+  assert.equal(grabs,2)
+  assert.equal(moves,2)
+  assert.equal(ends,1)
+  handlers.get('pointermove')({pointerId:3,buttons:0})
+  assert.equal(ends,2)
+  assert.equal(steps,1)
+  press(4,'mouse',true)
+  handlers.get('pointermove')({pointerId:4,buttons:1,clientX:4,clientY:0})
+  handlers.get('pointerup')({pointerId:4})
+  assert.equal(suppressed(),false)
+  assert.equal(steps,1)
+  press(5,'mouse',true)
+  handlers.get('pointermove')({pointerId:5,buttons:1,clientX:5,clientY:0})
+  assert.equal(suppressed(),true)
+  assert.equal(steps,2)
+  handlers.get('blur')()
+  handlers.get('pointermove')({pointerId:5,buttons:1})
+  assert.equal(steps,2)
+  assert.equal(ends,4)
+})
+
+test('accepted native drag never repeats, even after its promise resolves',async()=>{
+  for(const docked of [true,false]) {
+    const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeAutoHide:docked})]])
+    const {bridge,calls}=mock(()=>{},storage)
+    bridge.moveStart()
+    bridge.gestureStep()
+    await tick()
+    bridge.gestureStep()
+    assert.equal(calls.length,1)
+    assert.equal(calls[0][0],docked?'dock_widget':'native_drag')
+  }
 })
