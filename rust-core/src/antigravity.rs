@@ -588,7 +588,9 @@ mod tests {
 
     #[test]
     fn discovery_only_accepts_http_with_an_explicit_process_id() {
-        let root = std::env::temp_dir().join(format!(
+        // A Windows runner may supply an 8.3 TEMP alias. Use the resolved path so
+        // the fixture matches the final path verified on the open file handle.
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "qd-antigravity-test-{}-{}",
             std::process::id(),
             crate::providers::clock()
@@ -659,7 +661,9 @@ mod tests {
 
     #[test]
     fn discovery_without_daemon_dir_is_no_endpoint() {
-        let root = std::env::temp_dir().join(format!(
+        // A Windows runner may supply an 8.3 TEMP alias. Use the resolved path so
+        // the fixture matches the final path verified on the open file handle.
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "qd-antigravity-empty-{}-{}",
             std::process::id(),
             crate::providers::clock()
