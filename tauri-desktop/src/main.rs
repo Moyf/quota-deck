@@ -599,6 +599,8 @@ mod desktop {
                     app.manage(lease);
                 }
                 crate::updater::setup(app.handle(), is_smoke());
+                #[cfg(windows)]
+                app.manage(crate::settings::StartupWebview(tauri::webview_version().ok()));
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {
