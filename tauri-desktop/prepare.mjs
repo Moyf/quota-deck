@@ -10,7 +10,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','edge-power.js','edge-power.css','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
+for (const name of ['updater.js','updater.css','bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','edge-power.js','edge-power.css','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
@@ -47,7 +47,10 @@ for (const page of ['index','settings']) {
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n  <link rel="stylesheet" href="edge-power.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
   if (widget) await put('early-reset.js', await local('early-reset.js'))
+  html=replace(html,'</head>','  <link rel="stylesheet" href="updater.css">\n</head>')
+  if(!widget)html=replace(html,'      <span id="version"></span>\n    </div>',await local('updater.html'))
   const scripts=widget?['upstream.js','early-reset.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  scripts.splice(-1,0,'updater.js')
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -336,6 +339,8 @@ adapt("  // 倒计时居左、重置时间居右", `  if (meta.classList.contain
 adapt(" : format.formatDateTime(resetAt))\n  )", " : format.formatDateTime(resetAt))\n  )\n  window.earlyReset.draw(node, state, now)")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+settings=replace(settings,"document.querySelector('#github').href = model.repositoryUrl",
+  "document.querySelector('#github').href = model.repositoryUrl\n  window.quotaUpdater.render()")
 settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')

@@ -167,9 +167,16 @@
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
-    })); state.storageNotice=null }
-    catch { state.storageNotice='显示设置保存失败，重启后可能丢失更改' }
+    })); state.storageNotice=null; return true }
+    catch { state.storageNotice='显示设置保存失败，重启后可能丢失更改'; return false }
   }
+  // The updater needs a fresh confirmation from the owner of display settings.
+  // Never overwrite an unreadable profile with startup defaults just to upgrade.
+  void appWindow?.listen?.('updater-flush', ({payload:revision}) => {
+    const unreadable=storageNotice && state.storageNotice===storageNotice
+    const saved=!unreadable && !state.demo && persisted()
+    return invoke('updater_confirm_flush',{revision,saved}).catch(()=>{})
+  })?.catch(()=>{})
   function snapshot() {
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
@@ -193,11 +200,13 @@
     note.textContent = notices.join(' · ')
     // A page rendering failure must not turn a successful refresh into a
     // false login error or discard the native snapshot.
+    let rendered=listeners.size>0
     for (const listener of listeners) {
       try { listener(snapshot()) }
-      catch { note.hidden=false;note.textContent='挂件绘制失败，请切换图表或重新加载' }
+      catch { rendered=false;note.hidden=false;note.textContent='挂件绘制失败，请切换图表或重新加载' }
     }
     publish()
+    return rendered
   }
   function chart() {
     state.extraCharts = Object.fromEntries(state.extraProviders.map(s => {
@@ -419,6 +428,7 @@
     state.preferences=normalizePreferences(saved.preferences && !sourceGeneration && !hasSnapshot && !state.fetchedAt ?
       {...state.preferences,order:saved.preferences.order,visible:initialVisible,collapsed:saved.preferences.collapsed}:state.preferences,
       sources.map(x=>x.id))
+    return true
   }
   let openingSettings = null
   async function open(id){
@@ -640,10 +650,14 @@
       emit()
       return
     }
+    // A hidden portable upgrade probe may never receive animation frames.
+    const afterRender = document.hidden ? callback => setTimeout(callback,0) : requestAnimationFrame
     if(!smokeMode) {
       version=await window.__TAURI__.app?.getVersion?.().catch(()=>null) || version
-      await loadSources()
-      emit()
+      const loaded=await loadSources()
+      const rendered=emit()
+      if (loaded && rendered && document.getElementById('cards'))
+        afterRender(()=>void invoke('renderer_ready').catch(()=>{}))
       if(!liveEpoch&&state.disconnected)await toggleLive()
       return
     }
@@ -651,7 +665,7 @@
     state.preferences.visible = ['glm','codex']
     live.disabled = true
     await refresh()
-    requestAnimationFrame(() => {
+    afterRender(() => {
       if (document.getElementById('cards').children.length === 2)
         void invoke('renderer_ready').catch(()=>{})
     })

@@ -24,6 +24,8 @@ mod settings;
 mod shell;
 #[cfg(feature = "desktop")]
 mod window_layout;
+#[cfg(any(feature = "desktop", test))]
+mod updater;
 
 #[cfg(feature = "desktop")]
 mod desktop {
@@ -340,6 +342,10 @@ mod desktop {
         revision: String,
     ) -> Result<(), &'static str> {
         let url = service.website(&profile_dir(&app)?, &id, &revision)?;
+        open_website(url)
+    }
+
+    pub(crate) fn open_website(url: String) -> Result<(), &'static str> {
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::{
@@ -518,11 +524,18 @@ mod desktop {
     }
     #[tauri::command]
     fn smoke_test() -> bool {
+        is_smoke()
+    }
+    fn is_smoke() -> bool {
         std::env::args().any(|arg| arg == "--smoke-test")
     }
     #[tauri::command]
-    fn renderer_ready(app: tauri::AppHandle) {
-        if smoke_test() {
+    fn renderer_ready(window: tauri::WebviewWindow) {
+        if window.label() != "main" {
+            return;
+        }
+        let app = window.app_handle();
+        if is_smoke() {
             if let Some(path) = std::env::var_os("QUOTA_DECK_SMOKE_READY_FILE") {
                 let root = std::env::var_os("QUOTA_DECK_USER_DATA_DIR");
                 if root.as_ref().is_none_or(|root| {
@@ -534,6 +547,9 @@ mod desktop {
             }
             println!("QUOTA_DECK_RENDERER_READY {}", env!("CARGO_PKG_VERSION"));
             app.exit(0);
+        } else {
+            #[cfg(all(windows, feature = "portable"))]
+            crate::updater::portable::renderer_started();
         }
     }
 
@@ -543,13 +559,20 @@ mod desktop {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let mut file = std::fs::File::create_new(path)?;
+        #[cfg(all(windows, feature = "portable"))]
+        if std::env::var_os("QUOTA_DECK_PORTABLE_PROBE").is_some() {
+            file.write_all(
+                concat!("QUOTA_DECK_PORTABLE_READY ", env!("CARGO_PKG_VERSION")).as_bytes(),
+            )?;
+            return file.sync_all();
+        }
         file.write_all(concat!("QUOTA_DECK_RENDERER_READY ", env!("CARGO_PKG_VERSION")).as_bytes())?;
         file.sync_all()
     }
 
     pub fn run() {
         #[cfg(windows)]
-        let instance = if smoke_test() {
+        let instance = if is_smoke() {
             None
         } else {
             match crate::instance::Instance::start(crate::instance::NAME).expect("无法初始化窗口事件") {
@@ -557,10 +580,17 @@ mod desktop {
                 None => return,
             }
         };
-        let builder = tauri::Builder::default()
+        let mut context = tauri::generate_context!();
+        #[cfg(all(windows, feature = "portable"))]
+        if is_smoke() && std::env::var_os("QUOTA_DECK_PORTABLE_PROBE").is_some() {
+            for window in &mut context.config_mut().app.windows {
+                window.visible = false;
+            }
+        }
+        let builder = crate::updater::configure(&mut context)
             .setup(move |app| {
                 #[cfg(target_os = "macos")]
-                if !smoke_test() {
+                if !is_smoke() {
                     let profile = profile_dir(app.handle())?;
                     let Some(lease) = crate::mac_profile::acquire(&profile)? else {
                         app.handle().exit(0);
@@ -568,6 +598,7 @@ mod desktop {
                     };
                     app.manage(lease);
                 }
+                crate::updater::setup(app.handle(), is_smoke());
                 #[cfg(windows)]
                 app.manage(crate::settings::StartupWebview(tauri::webview_version().ok()));
                 super::shell::setup(app);
@@ -587,6 +618,14 @@ mod desktop {
                 suppliers: Mutex::default(),
             })
             .invoke_handler(tauri::generate_handler![
+                crate::updater::updater_state,
+                crate::updater::updater_check,
+                crate::updater::updater_confirm_flush,
+                crate::updater::updater_install,
+                crate::updater::updater_cancel,
+                crate::updater::updater_set_auto,
+                crate::updater::updater_skip,
+                crate::updater::updater_open_release,
                 refresh,
                 test_source,
                 codex_network,
@@ -626,14 +665,23 @@ mod desktop {
                 refresh_extra_source
             ]);
         #[cfg(not(target_os = "macos"))]
-        builder.run(tauri::generate_context!())
+        builder.run(context)
             .expect("start Quota Deck Rust");
         #[cfg(target_os = "macos")]
-        builder.build(tauri::generate_context!())
+        builder.build(context)
             .expect("start Quota Deck")
             .run(|app, event| match event {
                 tauri::RunEvent::Reopen { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
                     super::shell::show(app);
+                }
+                tauri::RunEvent::ExitRequested { code: None, api, .. } if crate::updater::installing(app) => {
+                    api.prevent_exit();
+                }
+                tauri::RunEvent::Exit if crate::updater::installing(app) => {
+                    // LaunchServices starts the new process before this one terminates.
+                    if let Some(instance) = app.try_state::<crate::mac_profile::Instance>() {
+                        instance.release_for_restart();
+                    }
                 }
                 tauri::RunEvent::ExitRequested { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
                     for label in ["main", "settings"] {
@@ -649,6 +697,8 @@ mod desktop {
 
 #[cfg(feature = "desktop")]
 fn main() {
+    #[cfg(all(windows, feature = "portable"))]
+    updater::portable::finish_restart();
     #[cfg(windows)]
     if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
         // Handle this before Tauri, the single-instance show path and any profile access.

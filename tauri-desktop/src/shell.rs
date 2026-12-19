@@ -23,12 +23,13 @@ fn path(app: &AppHandle, label: &str) -> Option<PathBuf> {
 
 pub(crate) fn save(window: &WebviewWindow) -> io::Result<()> {
     use std::io::Write;
-    let Some(path) = path(window.app_handle(), window.label()) else {
+    if smoke() {
         return Ok(());
-    };
-    let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) else {
-        return Ok(());
-    };
+    }
+    let path = path(window.app_handle(), window.label())
+        .ok_or_else(|| io::Error::other("窗口布局目录不可用"))?;
+    let position = window.outer_position().map_err(io::Error::other)?;
+    let size = window.inner_size().map_err(io::Error::other)?;
     let bounds = Rect {
         x: position.x,
         y: position.y,
@@ -45,11 +46,9 @@ pub(crate) fn save(window: &WebviewWindow) -> io::Result<()> {
         bounds.encode()
     };
     if Rect::decode(&bytes).is_none() {
-        return Ok(());
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
     let temp = path.with_extension(format!("next-{}", std::process::id()));
     let mut file = fs::OpenOptions::new()
@@ -120,6 +119,7 @@ pub(crate) fn restore(window: &WebviewWindow) {
 }
 
 pub(crate) fn quit(app: &AppHandle) {
+    if crate::updater::installing(app) { return; }
     for label in ["main", "settings"] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = save(&window);
@@ -293,6 +293,10 @@ pub fn setup(app: &mut App) {
             maintain(&observed);
         }
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if crate::updater::installing(observed.app_handle()) {
+                api.prevent_close();
+                return;
+            }
             let _ = save(&observed);
             if let Some(w) = observed.app_handle().get_webview_window("settings") {
                 let _ = w.close();
