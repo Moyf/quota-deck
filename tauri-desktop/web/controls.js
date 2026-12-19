@@ -109,7 +109,6 @@ window.quotaControls = function (host) {
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
     item('addSource','新增供应商',()=>open('@new')),
-    item('inherit','沿用原版显示设置',host.inherit),
     item('settings','设置…',()=>open()),
     ...notices.map(label=>({label,enabled:false})),
     item('hide','隐藏窗口',()=>shell('hide')),
