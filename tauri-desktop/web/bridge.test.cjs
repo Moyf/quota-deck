@@ -131,7 +131,7 @@ test('early reset editor adds and edits PST and preserves saved offsets',()=>{
   const at=Date.UTC(2026,6,20,16)
   assert.equal(output.textContent,'本地 '+wall(at,'local').replace('T',' '))
   save()
-  assert.deepEqual({...source.current()},{at,end,zone:'UTC-08:00'})
+  assert.deepEqual({...source.current()},{at,zone:'UTC-08:00'})
   open(source)
   assert.equal(zone.value,options[1].value)
   time.value='2026-07-20T09:00'
@@ -143,7 +143,12 @@ test('early reset editor adds and edits PST and preserves saved offsets',()=>{
   assert.equal(options.at(-1).value,entry.zone)
   assert.equal(time.value,'2026-07-20T21:45')
   save()
-  assert.deepEqual({...legacy.current()},entry)
+  assert.deepEqual({...legacy.current()},{at,zone:entry.zone})
+  open(legacy)
+  time.value='2026-07-30T08:00'
+  save()
+  assert.equal(legacy.current().at,Date.UTC(2026,6,30,2,15))
+  assert.equal(legacy.inWeek(),null)
 })
 test('early reset rejects invalid dates and spring gaps, preserves both fall occurrences',()=>{
   const {candidates}=earlyFixture()
@@ -152,35 +157,85 @@ test('early reset rejects invalid dates and spring gaps, preserves both fall occ
   assert.deepEqual([...candidates('2026-11-01T01:30','America/New_York')],
     [Date.UTC(2026,10,1,5,30),Date.UTC(2026,10,1,6,30)])
 })
-test('early reset restores only the matching member and week, expires and can be removed',()=>{
-  const {create,clock,timers,valid}=earlyFixture()
-  const a='a'.repeat(64),b='b'.repeat(64),end=clock.now+3*24*HOUR
-  const data={windows:[{periodMs:7*24*HOUR,resetAt:end}]}
-  const entry={end,at:clock.now+14*HOUR,zone:'America/New_York'}
-  for (const at of [clock.now,clock.now-1,end,end+1,NaN]) assert.equal(valid({...entry,at},end,clock.now),false)
-  assert.equal(valid({...entry,zone:'bad'},end,clock.now),false)
-  const source=create({[a]:entry},()=>{})
-  const restored=create(JSON.parse(JSON.stringify(source.serialize())),()=>{})
-  restored.bind(a,data)
-  assert.deepEqual({...restored.current()},entry)
-  const menu=restored.actions((id,label,click)=>({id,click}),()=>{})
-  restored.bind(b,data)
-  assert.equal(restored.current(),null)
-  menu[1].click()
-  restored.bind(a,data)
-  assert.deepEqual({...restored.current()},entry)
-  restored.actions((id,label,click)=>({id,click}),()=>{})[1].click()
-  assert.equal(restored.current(),null)
-  source.bind(a,data)
-  assert.equal([...timers.values()][0],14*HOUR)
-  clock.now=entry.at
-  for(const cb of timers.keys())cb()
+test('early reset keeps legacy announcements across deadline changes, disconnection and restart',()=>{
+  const {create,clock}=earlyFixture()
+  const id='a'.repeat(64),end=clock.now+3*24*HOUR
+  const entry={at:clock.now+2*24*HOUR,zone:'local'}
+  const week=resetAt=>({windows:[{periodMs:168*HOUR,resetAt}]})
+  const source=create({[id]:{...entry,end}},()=>{})
+  for (const deadline of [end,end+1000,end-1000,end+2*24*HOUR]) {
+    source.bind(id,week(deadline))
+    assert.deepEqual({...source.inWeek()},entry)
+  }
+  for (const data of [undefined,week(entry.at),week(entry.at-HOUR)]) {
+    source.bind(id,data)
+    assert.equal(source.inWeek(),null)
+    assert.deepEqual({...source.current()},entry)
+    const menu=source.actions((id,label,click,enabled)=>({id,enabled}),()=>{})
+    assert.equal(menu[0].enabled,true)
+    assert.equal(menu[1].id,'earlyRemove')
+  }
+  source.bind(null)
   assert.equal(source.current(),null)
+  const saved=JSON.parse(JSON.stringify(source.serialize()))
+  assert.deepEqual(saved[id],entry)
+  clock.now=entry.at-HOUR
+  const restored=create(saved,()=>{})
+  restored.bind(id,week(clock.now+168*HOUR))
+  assert.deepEqual({...restored.inWeek()},entry)
+})
+test('early reset edits stay scoped to the owner and allow removal outside the visible week',()=>{
+  const {create,clock,valid}=earlyFixture()
+  const a='a'.repeat(64),b='b'.repeat(64)
+  const entry={at:clock.now+9*24*HOUR,zone:'UTC'}
+  assert.equal(valid(entry,clock.now),true)
+  for (const at of [clock.now,clock.now-1,NaN,Infinity]) assert.equal(valid({...entry,at},clock.now),false)
+  assert.equal(valid({...entry,zone:'bad'},clock.now),false)
+  const source=create({[a]:entry},()=>{})
+  const menu=()=>source.actions((id,label,click,enabled)=>({id,click,enabled}),()=>{})
+  assert.equal(menu()[0].enabled,false)
+  source.bind(a,{windows:[{periodMs:168*HOUR,resetAt:clock.now+HOUR}]})
+  assert.equal(source.inWeek(),null)
+  const stale=menu()[1]
+  source.bind(b)
+  assert.equal(source.current(),null)
+  assert.equal(stale.click(),false)
+  source.bind(a)
+  assert.deepEqual({...source.current()},entry)
+  const remove=menu()[1]
+  source.bind(a,{windows:[{periodMs:168*HOUR,resetAt:clock.now+168*HOUR}]})
+  assert.equal(remove.click(),true)
+  assert.equal(source.current(),null)
+  assert.equal(source.serialize()[a],undefined)
+})
+test('early reset expires by announcement time even when inactive or beyond the browser timer limit',()=>{
+  const {create,clock,timers}=earlyFixture()
+  const a='a'.repeat(64),b='b'.repeat(64)
+  const soon={at:clock.now+HOUR,zone:'UTC'}
+  const later={at:clock.now+40*24*HOUR,zone:'America/New_York'}
+  let updates=0
+  const source=create({[a]:soon,[b]:later},()=>updates++)
+  source.bind(b)
+  function fire() {
+    assert.equal(timers.size,1)
+    const [callback,delay]=[...timers][0]
+    clock.now+=delay
+    callback()
+  }
+  assert.equal([...timers.values()][0],HOUR)
+  fire()
+  assert.equal(updates,1)
+  assert.equal(source.serialize()[a],undefined)
+  assert.equal([...timers.values()][0],0x7fffffff)
+  fire()
+  assert.equal(updates,1)
+  assert.equal(source.current().at,later.at)
+  fire()
+  assert.equal(clock.now,later.at)
+  assert.equal(updates,2)
+  assert.equal(source.current(),null)
+  assert.equal(timers.size,0)
   assert.equal(Object.keys(source.serialize()).length,0)
-  clock.now-=HOUR
-  const changed=create({[a]:entry},()=>{})
-  changed.bind(a,{windows:[{...data.windows[0],resetAt:end+HOUR}]})
-  assert.equal(changed.current(),null)
 })
 function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) {
   const calls=[],trays=[],timers=new Map(),native=new Map()
