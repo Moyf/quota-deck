@@ -437,6 +437,10 @@ mod desktop {
             data
         };
         data.display["weeklyDepth"] = json!(data.dataset.weekly_depth());
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(owner) = data.report_owner.as_ref().filter(|o| o.is_current()) {
+            data.display["displayKey"] = json!(owner.display_key());
+        }
         let changed = state.snapshot.install(data.dataset, data.report_owner)?;
         if changed {
             crate::weekly_report::expire_window(&app);

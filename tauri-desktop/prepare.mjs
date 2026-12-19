@@ -46,7 +46,8 @@ for (const page of ['index','settings']) {
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n  <link rel="stylesheet" href="edge-power.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
-  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  if (widget) await put('early-reset.js', await local('early-reset.js'))
+  const scripts=widget?['upstream.js','early-reset.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -220,6 +221,7 @@ adapt('上周暂无记录', '该周暂无记录')
 adapt('上周暂无连续有效采样', '该周暂无连续有效采样')
 adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const expiry = window.quotaCharts.credit(win, options, now)
+  if (options.codex && win.periodMs === 7 * format.DAY_MS) node.dataset.earlyWeek = '1'
   const deadline = expiry && state.weeklyView === 'untilExpiry' ? expiry : null
   if (expiry) node.dataset.nextCredit = expiry
   if (deadline) {
@@ -325,6 +327,13 @@ adapt("for (const type of ['pointerout', 'focusout']) {",
   "  tooltipPoint = { x: event.clientX, y: event.clientY }\n" +
   "  positionTooltip(tooltipTarget)\n" +
   "})\nfor (const type of ['pointerout', 'focusout']) {")
+adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.earlyReset.fit()')
+adapt("  // 倒计时居左、重置时间居右", `  if (meta.classList.contains('early')) {
+    meta.classList.remove('early')
+    delete meta.dataset.tooltip
+  }
+  // 倒计时居左、重置时间居右`)
+adapt(" : format.formatDateTime(resetAt))\n  )", " : format.formatDateTime(resetAt))\n  )\n  window.earlyReset.draw(node, state, now)")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
