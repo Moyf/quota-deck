@@ -6,10 +6,15 @@ window.quotaCharts = (() => {
   const scales = new Map()
   const format = window.QuotaFormat
 
-  function credit(win, options, now) {
-    if (!options.codex || !(options.credits > 0) || win.periodMs !== week ||
+  // "untilExpiry" remains the saved preference for the shortened week.
+  function weekCutoff(win, options, now, earlyAt) {
+    if (!options.codex || win.periodMs !== week || options.series?.lastWeek ||
         !(now >= win.resetAt - week && now < win.resetAt)) return null
-    return format.inPeriodResets(options.creditExpiries, win.resetAt, week, now)[0]?.at ?? null
+    const expiry = options.credits > 0
+      ? format.inPeriodResets(options.creditExpiries, win.resetAt, week, now)[0]?.at
+      : null
+    const early = Number.isSafeInteger(earlyAt) && now < earlyAt && earlyAt < win.resetAt
+    return early ? Math.min(earlyAt, expiry ?? win.resetAt) : expiry ?? null
   }
 
   function clipGuide(points, end) {
@@ -22,9 +27,9 @@ window.quotaCharts = (() => {
     return shown
   }
 
-  function until(series, end) {
+  function until(series, end, cutoffLabel = '券到期') {
     if (!series || !end || series.lastWeek || end >= series.end || end <= series.start) return series
-    const visible = { ...series, naturalEnd:series.end, end, coupon:true, daily:[], guide:clipGuide(series.guide, end) }
+    const visible = { ...series, naturalEnd:series.end, end, cutoffLabel, daily:[], guide:clipGuide(series.guide, end) }
     // Keep reset-based suggestions intact but do not label them as a coupon budget.
     if (end !== series.creditTarget && !(series.budget?.depletionAt <= end)) visible.budget = null
     const f = series.projection
@@ -95,7 +100,7 @@ window.quotaCharts = (() => {
     group.className = 'week-switch'
     group.setAttribute('role','group')
     group.setAttribute('aria-label','周额度时间范围')
-    for (const [key, label] of [['week','整周'],['untilExpiry','券前']]) {
+    for (const [key, label] of [['week','整周'],['untilExpiry','重置前']]) {
       const button = document.createElement('button')
       button.type = 'button'
       button.textContent = label
@@ -175,6 +180,7 @@ window.quotaCharts = (() => {
     const confirmed = new Map()
     for (const {kind, t, endedAt, plotAt = t} of series.cycleMarkers || []) {
       if (plotAt < series.start || plotAt > series.end) continue
+      if (kind === 'cycleStarted' && t === series.start) continue
       const label = {cycleEnded:'旧周期结束', cycleStarted:'新周期开始',
         cycleHandoff:'旧周期结束／新周期开始', cycleStartedEarly:'周期内重置／新周期开始'}[kind]
       if (!label) continue
@@ -240,5 +246,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {credit,until,axis,ticks,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()

@@ -10,11 +10,11 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
-function earlyFixture(now=Date.UTC(2026,11,19,10)) {
+function earlyFixture(now=Date.UTC(2026,11,19,10), globals={}) {
   const timers=new Map(), module={exports:{}}
   const clock={now}
   vm.runInNewContext(read('web/early-reset.js'),{
-    module, Date:class extends Date {static now(){return clock.now}},
+    ...globals, module, Date:class extends Date {static now(){return clock.now}},
     setTimeout:(fn,ms)=>{timers.set(fn,ms);return fn},clearTimeout:fn=>timers.delete(fn),
     window:{QuotaFormat:require('../../desktop/quota-format.js')}
   })
@@ -27,7 +27,8 @@ test('early reset resolves local, regional and fixed offsets on the target date'
     ['America/Los_Angeles','2026-07-20T08:00','2026-07-20T15:00'],
     ['America/New_York','2026-07-20T08:00','2026-07-20T12:00'],
     ['UTC+05:45','2026-12-20T00:00','2026-12-19T18:15'],
-    ['UTC-08:00','2026-07-20T23:00','2026-07-21T07:00']
+    ['UTC-08:00','2026-12-20T08:00','2026-12-20T16:00'],
+    ['UTC-08:00','2026-07-20T08:00','2026-07-20T16:00']
   ]) {
     const at=Date.parse(utc+'Z')
     assert.deepEqual([...candidates(input,zone)],[at])
@@ -38,6 +39,111 @@ test('early reset resolves local, regional and fixed offsets on the target date'
   assert.equal(wall(at,'Asia/Shanghai'),'2026-12-21T00:00')
   assert.equal(strings.zh.countdown(14*HOUR),'14小时00分后提前重置')
   assert.equal(strings.en.countdown(14*HOUR),'Early reset in 14h 00m')
+})
+test('early reset zone labels follow the entered date and the selected fall occurrence',()=>{
+  const {regionOption,candidates}=earlyFixture()
+  const zoneLabel=(...args)=>regionOption(...args).label
+  const winter='2026-12-20T08:00',summer='2026-07-20T08:00',pacific='America/Los_Angeles'
+  assert.equal(zoneLabel(pacific,winter),'太平洋标准时间（PST，UTC-8）')
+  assert.match(zoneLabel(pacific,summer),/（PDT，UTC-7）$/)
+  for (const [region,dec,jul] of [
+    ['America/New_York','EST，UTC-5','EDT，UTC-4'],
+    ['America/Chicago','CST，UTC-6','CDT，UTC-5'],
+    ['America/Denver','MST，UTC-7','MDT，UTC-6'],
+    ['Europe/London','GMT，UTC+0','BST，UTC+1'],
+    ['Europe/Berlin','CET，UTC+1','CEST，UTC+2'],
+    ['Asia/Shanghai','CST，UTC+8'],['Asia/Tokyo','JST，UTC+9'],['Asia/Kolkata','IST，UTC+5:30'],
+    ['Australia/Sydney','AEDT，UTC+11','AEST，UTC+10'],
+    ['Pacific/Auckland','NZDT，UTC+13','NZST，UTC+12'],
+    ['America/St_Johns','NST，UTC-3:30','NDT，UTC-2:30'],
+    ['Asia/Hong_Kong','HKT，UTC+8'],['Asia/Seoul','KST，UTC+9'],['Asia/Kathmandu','NPT，UTC+5:45']
+  ]) {
+    assert.ok(zoneLabel(region,winter).endsWith('（'+dec+'）'))
+    assert.ok(zoneLabel(region,summer).endsWith('（'+(jul || dec)+'）'))
+  }
+  const fold='2026-11-01T01:30'
+  const [first,second]=candidates(fold,pacific)
+  assert.match(zoneLabel(pacific,fold),/PDT \/ PST/)
+  assert.match(zoneLabel(pacific,fold,String(first)),/PDT，UTC-7/)
+  assert.match(zoneLabel(pacific,fold,second),/PST，UTC-8/)
+  assert.doesNotMatch(zoneLabel(pacific,'2026-03-08T02:30'),/PST|PDT/)
+  assert.match(zoneLabel('local',winter),/^本机时区/)
+})
+test('regional time zones keep local first and follow numeric offsets at the entered time',()=>{
+  const {sortedRegions,candidates}=earlyFixture()
+  function ordered(value,selected) {
+    const [local,...options]=sortedRegions(value,'America/Los_Angeles',selected)
+    assert.equal(local.zone,'local')
+    assert.equal(options[0].zone,'Pacific/Honolulu')
+    assert.equal(options.at(-1).zone,'Pacific/Auckland')
+    assert.ok(options.every((o,i)=>!i || o.minutes>=options[i-1].minutes))
+    return options
+  }
+  const winter=ordered('2026-12-20T08:00'), summer=ordered('2026-07-20T08:00')
+  assert.ok(winter.findIndex(o=>o.zone==='Asia/Kolkata')<winter.findIndex(o=>o.zone==='Asia/Kathmandu'))
+  assert.equal(winter.find(o=>o.zone==='America/Los_Angeles').minutes,-480)
+  assert.equal(summer.find(o=>o.zone==='America/Los_Angeles').minutes,-420)
+  ordered('2026-03-08T02:30')
+  const fold='2026-11-01T01:30'
+  const second=candidates(fold,'America/Los_Angeles')[1]
+  assert.equal(ordered(fold,second).find(o=>o.zone==='America/Los_Angeles').minutes,-480)
+})
+test('fixed offsets keep their UTC values and identify common aliases independently of DST',()=>{
+  const {fixedLabel}=earlyFixture()
+  assert.match(fixedLabel('UTC-08:00'),/PST/)
+  assert.match(fixedLabel('UTC-07:00'),/PDT/)
+  assert.match(fixedLabel('UTC+08:00'),/CST\(中\)/)
+  assert.match(fixedLabel('UTC-06:00'),/CST\(美\)/)
+  assert.match(fixedLabel('UTC+05:30'),/IST/)
+  assert.match(fixedLabel('UTC'),/GMT/)
+  assert.equal(fixedLabel('UTC+00:15'),'UTC+00:15')
+})
+test('early reset editor adds and edits PST and preserves saved offsets',()=>{
+  const options=[],output={},time={},fold={replaceChildren(){}}
+  const zone={children:options,insertBefore(o,b){options.splice(options.indexOf(o),1);options.splice(options.indexOf(b),0,o)},add:option=>options.push(option)}
+  for(const field of [zone,time,fold]) field.setAttribute=()=>{}
+  const form={elements:{zone,time,fold},querySelector:key=>key==='output'?output:{}}
+  const document={body:{append(){}},getElementById:()=>null,
+    createElement:()=>({querySelector:()=>form,addEventListener(){},showModal(){},close(){}})}
+  const now=Date.UTC(2026,6,19),end=now+72*HOUR,id='a'.repeat(64)
+  const {create,wall,strings}=earlyFixture(now,{document,Option:class {
+    constructor(text,value){Object.assign(this,{text,value})}
+  }})
+  assert.equal(strings.en.pst,'PST (Tibo time zone)')
+  function open(source){
+    options.length=0
+    source.bind(id,{windows:[{periodMs:168*HOUR,resetAt:end}]})
+    source.actions((key,label,click)=>click,()=>{})[0]()
+    const visible=options.filter(o=>!o.hidden)
+    assert.deepEqual(visible.slice(0,2).map(o=>o.text),['本机时区','PST（Tibo 时区）'])
+    assert.ok(visible.length>10)
+    assert.match(visible.find(o=>o.value==='America/Los_Angeles').text,/^洛杉矶/)
+    assert.match(visible.find(o=>o.value==='Asia/Shanghai').text,/^上海/)
+    assert.ok(visible.slice(2).every(o=>o.value.includes('/')))
+  }
+  const save=()=>form.onsubmit({preventDefault(){}})
+  const source=create({},()=>{})
+  open(source)
+  assert.equal(zone.value,'local')
+  zone.value=options[1].value
+  time.value='2026-07-20T08:00'
+  time.oninput()
+  const at=Date.UTC(2026,6,20,16)
+  assert.equal(output.textContent,'本地 '+wall(at,'local').replace('T',' '))
+  save()
+  assert.deepEqual({...source.current()},{at,end,zone:'UTC-08:00'})
+  open(source)
+  assert.equal(zone.value,options[1].value)
+  time.value='2026-07-20T09:00'
+  save()
+  assert.equal(source.current().at,at+HOUR)
+  const entry={at,end,zone:'UTC+05:45'}
+  const legacy=create({[id]:entry},()=>{})
+  open(legacy)
+  assert.equal(options.at(-1).value,entry.zone)
+  assert.equal(time.value,'2026-07-20T21:45')
+  save()
+  assert.deepEqual({...legacy.current()},entry)
 })
 test('early reset rejects invalid dates and spring gaps, preserves both fall occurrences',()=>{
   const {candidates}=earlyFixture()
@@ -687,6 +793,36 @@ test('custom editor preserves enabled windows, drops consent and confirms deleti
   assert.equal(messages.filter(m=>m.type==='changed'&&m.value==='new').length,2)
 })
 
+test('Codex settings group reset time and history actions into separate rows',()=>{
+  const source=read('dist/settings.js')
+  const part=name=>source.slice(source.indexOf('function '+name+'('),source.indexOf('\n}',source.indexOf('function '+name+'('))+2)
+  function element(tag,className,textContent){
+    return {textContent,dataset:{},children:[],append(...nodes){this.children.push(...nodes)},setAttribute(){},addEventListener(){}}
+  }
+  for(const active of [false,true]){
+    const panel=element(), chart={children:[]}
+    const children=['earlyEdit',...(active?['earlyRemove']:[]),'weeklyReport','weeklyExport']
+      .map(id=>({id,key:id,label:id==='weeklyExport'?'导出':id,enabled:true}))
+    vm.runInNewContext(part('action')+'\n'+part('charts')+'\ncharts(items)',{
+      items:{codex:{children},balanceChart:chart,rateChart:chart},chartPage:'display',
+      content:element(),group:title=>title==='OpenAI Codex'?panel:element(),element,
+      controls(){},choices(){},chartEnabled:()=>false
+    })
+    const profile=panel.children[0].children[1].children[0]
+    assert.equal(profile.dataset.destination,'tibo')
+    assert.match(profile.title,/@thsottiaux/)
+    assert.deepEqual(panel.children.map(row=>[row.children[0].textContent,
+      ...row.children[1].children.filter(button=>button!==profile).map(button=>[button.textContent,button.dataset.key])]),[
+      active?['提前重置',['修改时间','earlyEdit'],['移除时间','earlyRemove']]:['提前重置',['添加时间','earlyEdit']],
+      ['用量历史',['查看','weeklyReport'],['导出','weeklyExport']]
+    ])
+  }
+  const {settings,calls}=mock(()=>{})
+  settings.open('tibo')
+  assert.equal(calls.at(-1)[0],'widget_action')
+  assert.equal(calls.at(-1)[1].action,'tibo')
+})
+
 test('widget and tray select the same week range without refreshing or replacing week data',async()=>{
   const {bridge,live,calls,settings,native,storage}=mock((name,args)=>{
     if (name==='refresh') return {providers:{}}
@@ -702,6 +838,7 @@ test('widget and tray select the same week range without refreshing or replacing
   const menu=calls.at(-1)[1].items
   const choices=menu.find(i=>i.id==='codex').children.find(c=>c.id==='weeklyView')
   assert.equal(choices.children[0].checked,true)
+  assert.equal(choices.children[1].label,'重置前视图')
   await native.get('quota-action')({payload:'weeklyView:untilExpiry'})
   assert.equal((await bridge.state()).weeklyView,'untilExpiry')
   assert.equal(JSON.parse([...storage.values()][0]).weeklyView,'untilExpiry')
@@ -710,6 +847,11 @@ test('widget and tray select the same week range without refreshing or replacing
   await native.get('quota-action')({payload:'weeklyReport'})
   assert.equal(calls.at(-1)[0],'open_weekly_report')
   assert.equal(calls.at(-1)[1].week,1)
+  assert.equal(calls.at(-1)[1].exportDialog,false)
+  assert.ok(!menu.find(i=>i.id==='codex').children.some(c=>c.id==='weeklyExport'))
+  settings.select('weeklyExport')
+  assert.equal(calls.at(-1)[0],'open_weekly_report')
+  assert.equal(calls.at(-1)[1].exportDialog,true)
   assert.deepEqual((await bridge.state()).charts,before.charts)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
@@ -775,6 +917,39 @@ test('explicit tray connect reports configuration failures and clears notices on
   assert.equal((await bridge.state()).configNotice,null)
 })
 
+test('short week draws only actual events and keeps the countdown on its visible endpoint',()=>{
+  const renderer=read('dist/renderer.js')
+  const format=require('../../desktop/quota-format.js')
+  const el=(_tag,_cls,textContent)=>({textContent,dataset:{},style:{},append(){},setAttribute(){}})
+  const context={format,el,svgEl:el,updateTimeProgress(){},state:{earlyResetAt:10*HOUR},
+    window:{QuotaFormat:format,addEventListener(){}},document:{createElementNS:el}}
+  vm.createContext(context)
+  for(const file of ['dist/chart-view.js','dist/early-reset.js']) vm.runInContext(read(file),context)
+  vm.runInContext(renderer.slice(renderer.indexOf('function updateWindowMeta('),renderer.indexOf('function providerNote(')),context)
+  function draw(end,expiries) {
+    const meta={dataset:{},classList:{contains:()=>false,add(){}},
+      replaceChildren(a,b){this.firstChild=a;this.lastChild=b}}
+    const marks={replaceChildren(...items){this.items=items},append(item){this.items.push(item)}}
+    const node={dataset:{periodMs:168*HOUR,resetAt:168*HOUR,earlyWeek:1,viewEnd:end,
+        creditExpiries:JSON.stringify(expiries)},classList:{contains:()=>false},
+      querySelector:sel=>({'.window-meta':meta,'.bar-resets':marks})[sel]}
+    context.updateWindowMeta(node,6*HOUR)
+    return {countdown:meta.firstChild.textContent,markers:marks.items}
+  }
+  for(const credits of [[],[12*HOUR]]) {
+    const early=draw(10*HOUR,credits)
+    assert.match(early.countdown,/4小时00分后提前重置/)
+    assert.equal(early.markers.length,1)
+    assert.match(early.markers[0].dataset.tooltip,/提前重置/)
+    assert.equal(early.markers[0].style.left,'100%')
+  }
+  const credit=draw(8*HOUR,[8*HOUR])
+  assert.match(credit.countdown,/2小时00分后到期/)
+  assert.equal(credit.markers.length,1)
+  assert.match(credit.markers[0].dataset.tooltip,/重置券/)
+  assert.equal(draw(10*HOUR,[10*HOUR]).markers.length,2)
+})
+
 test('generated green forecast updates independently of the gold band',()=>{
   const renderer=read('dist/renderer.js')
   const start=renderer.indexOf('section.updateForecast = now =>')
@@ -783,12 +958,15 @@ test('generated green forecast updates independently of the gold band',()=>{
   const attrs={}
   const path={setAttribute:(k,v)=>attrs[k]=v,getAttribute:k=>attrs[k],removeAttribute:()=>{},dataset:{}}
   const section={}
-  vm.runInNewContext(renderer.slice(start,end),{section,diamond:{},forecast:path,guideHit:path,
-    series:{start:0,end:5*HOUR,coupon:true,projection:{start:HOUR,end:5*HOUR,remaining:10,depleted:false}},
+  const series={start:0,end:5*HOUR,cutoffLabel:'券到期',projection:{start:HOUR,end:5*HOUR,remaining:10,depleted:false}}
+  vm.runInNewContext(renderer.slice(start,end),{section,diamond:{},forecast:path,guideHit:path,series,
     px:t=>t,py:v=>v,latestBalance:[HOUR,30],format:{formatNumber:String},basis:'',
     prefs:()=>({tuning:{gapFactor:1.5}}),state:{intervalMinutes:5}})
   section.updateForecast(HOUR)
   assert.match(path.dataset.tooltip,/券到期时剩余 10%/)
+  series.cutoffLabel='提前重置'
+  section.updateForecast(HOUR)
+  assert.match(path.dataset.tooltip,/提前重置时剩余 10%/)
   assert.equal(attrs.d,'M'+HOUR+' 30 L'+5*HOUR+' 10')
 })
 

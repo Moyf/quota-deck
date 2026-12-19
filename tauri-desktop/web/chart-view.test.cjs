@@ -48,12 +48,28 @@ test('rate gaps have separate vertical markers and isolated readings stay dots',
 
 test('weekly header is conditional, and consumed or expired coupons never shorten the next cycle',()=>{
   const win={periodMs:week,resetAt:week}, options={codex:true,credits:2,creditExpiries:[week,14*hour,10*hour]}
-  assert.equal(charts.credit(win,options,6*hour),10*hour)
-  assert.equal(charts.credit(win,options,10*hour),14*hour)
-  assert.equal(charts.credit(win,options,14*hour),null)
-  assert.equal(charts.credit(win,{...options,credits:0},6*hour),null)
-  assert.equal(charts.credit({periodMs:5*hour,resetAt:11*hour},options,7*hour),null)
-  assert.equal(charts.credit(win,{...options,codex:false},6*hour),null)
+  assert.equal(charts.weekCutoff(win,options,6*hour),10*hour)
+  assert.equal(charts.weekCutoff(win,options,10*hour),14*hour)
+  assert.equal(charts.weekCutoff(win,options,14*hour),null)
+  assert.equal(charts.weekCutoff(win,{...options,credits:0},6*hour),null)
+  assert.equal(charts.weekCutoff({periodMs:5*hour,resetAt:11*hour},options,7*hour),null)
+  assert.equal(charts.weekCutoff(win,{...options,codex:false},6*hour),null)
+})
+test('reset view follows the earliest valid event and falls back to the natural week',()=>{
+  const win={periodMs:week,resetAt:week}, now=6*hour
+  const options={codex:true,credits:1,creditExpiries:[12*hour]}
+  const cutoff=charts.weekCutoff
+  assert.equal(cutoff(win,{codex:true},now,8*hour),8*hour)
+  assert.equal(cutoff(win,options,now,8*hour),8*hour)
+  assert.equal(cutoff(win,options,now,14*hour),12*hour)
+  assert.equal(cutoff(win,options,12*hour,14*hour),14*hour)
+  assert.equal(cutoff(win,options,8*hour,8*hour),12*hour)
+  assert.equal(cutoff(win,options,14*hour,14*hour),null)
+  assert.equal(cutoff(win,{codex:true},now,week),null)
+  assert.equal(cutoff(win,{...options,credits:0},now,14*hour),14*hour)
+  assert.equal(cutoff(win,{...options,codex:false},now,8*hour),null)
+  assert.equal(cutoff(win,{...options,series:{lastWeek:true}},now,8*hour),null)
+  assert.equal(cutoff({periodMs:5*hour,resetAt:9*hour},options,now,8*hour),null)
 })
 test('coupon view clips forecasts to the same endpoint without changing the underlying samples',()=>{
   const plot={start:0,end:week,projection:{start:6*hour,end:16*hour,remaining:0,depleted:true},
@@ -63,6 +79,12 @@ test('coupon view clips forecasts to the same endpoint without changing the unde
   const view=charts.until(plot,10*hour)
   assert.equal(view.start,0)
   assert.equal(view.end,10*hour)
+  assert.equal(view.cutoffLabel,'券到期')
+  const early=charts.until(plot,9*hour,'提前重置')
+  assert.equal(early.cutoffLabel,'提前重置')
+  assert.equal(early.guide.at(-1)[0],9*hour)
+  assert.equal(early.projection.end,9*hour)
+  assert.equal(early.naturalEnd,week)
   assert.deepEqual(structuredClone(view.guide.at(-1)),[10*hour,3])
   assert.equal(view.projection.remaining,18)
   assert.equal(view.projection.depleted,false)
@@ -110,6 +132,7 @@ test('weekly heading arrows flank the label and disable at the history limits',(
     append(...children){this.children.push(...children)},addEventListener(type,fn){this[type]=fn}})}
   const browser={quotaDeck:{stepWeek:step=>calls.push(step)}}
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser, document})
+  assert.equal(browser.quotaCharts.switcher('untilExpiry').children[1].textContent,'重置前')
   const nav=browser.quotaCharts.weekNav
   const win={periodMs:week,resetAt:week*4,label:'每周'}
   assert.equal(nav({...win,periodMs:5*hour},{codex:true},2),null)
@@ -132,6 +155,23 @@ test('weekly heading arrows flank the label and disable at the history limits',(
   assert.equal(forward.disabled,true)
   back.click()
   assert.deepEqual(calls,[1,-1,1,-1,-1,1])
+})
+
+test('only a plain cycle start exactly at the time axis origin loses its marker and hit target',()=>{
+  const start=Date.UTC(2026,11,15)
+  function render(kind,t,plotAt=t){
+    const nodes=[]
+    charts.balanceEvents({append:m=>nodes.push(m)}, {start,end:start+hour,resets:[],
+      cycleMarkers:[{kind,t,plotAt}]}, ()=>0, ()=>0,
+      ()=>({style:{},dataset:{},classList:new Set(),setAttribute(){}}))
+    return nodes
+  }
+  assert.equal(render('cycleStarted',start).length,0)
+  assert.equal(render('cycleStarted',start,start+1).length,0)
+  assert.match(render('cycleStarted',start+1,start)[0].dataset.tooltip,/新周期开始/)
+  for(const kind of ['cycleStartedEarly','cycleHandoff','cycleEnded']){
+    assert.equal(render(kind,start)[0].tabIndex,0)
+  }
 })
 
 test('confirmed cycle markers use official boundary time without inventing balance or double-drawing a shared boundary',()=>{

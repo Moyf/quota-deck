@@ -245,11 +245,13 @@ pub async fn open_weekly_report(
     weighted: WeightedOptions,
     light: bool,
     week: u8,
+    export_dialog: bool,
 ) -> Result<(), &'static str> {
     if window.label() != "main" {
         return Err("请从主窗口打开用量历史");
     }
-    let prefs = json!({"week":week.clamp(1,8),"light":light,"smoothMinutes":smooth_minutes.min(240),"weighted":weighted});
+    let prefs = json!({"week":week.clamp(1,8),"light":light,"smoothMinutes":smooth_minutes.min(240),
+        "weighted":weighted,"exportDialog":export_dialog});
     let pinned = window.is_always_on_top().unwrap_or(false);
     if let Some(report) = window.get_webview_window("report") {
         let _ = report.set_always_on_top(pinned);

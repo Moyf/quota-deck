@@ -369,7 +369,7 @@ function startReport() {
     status.textContent = '用量历史已失效，请重新打开。'
     sync()
   }
-  async function load(range) {
+  async function load(range, exportDialog = false) {
     const current = ++generation
     const {light,weighted,smoothMinutes} = preferences
     const byCycle = range==='cycles'
@@ -410,6 +410,7 @@ function startReport() {
       status.textContent = String(error)
     }
     sync()
+    if (exportDialog) showExport()
   }
   async function saveReport(format) {
     if (saving || !revision || !sections.length || !checks.some(c=>c.checked)) return
@@ -438,24 +439,26 @@ function startReport() {
       sync()
     }
   }
-  function page(n) {
+  function page(n, exportDialog = false) {
     week = Math.max(1,Math.min(8,n))
-    return load('week'+week)
+    return load('week'+week, exportDialog)
   }
   older.addEventListener('click',()=>page(week+1))
   newer.addEventListener('click',()=>page(week-1))
   for (const tab of tabs) tab.addEventListener('click',()=>tab.dataset.range==='week'?page(week):load(tab.dataset.range))
   for (const check of checks) check.addEventListener('change',sync)
-  open.addEventListener('click',()=>{
+  function showExport() {
+    if (open.disabled || dialog.open) return
     get('#export-range').textContent = caption+' · 全部 '+sections.length+' 个额度窗口'
     dialog.showModal()
-  })
+  }
+  open.addEventListener('click',showExport)
   get('#cancel').addEventListener('click',()=>dialog.close())
   save.addEventListener('click',()=>saveReport('PNG'))
   csvButton.addEventListener('click',()=>saveReport('CSV'))
   window.loadReport = options => {
     preferences = options
-    return page(options.week||1)
+    return page(options.week||1, options.exportDialog === true)
   }
   window.loadReport(window.reportPreferences)
 }

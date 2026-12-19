@@ -290,7 +290,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
         }
         "quit" => shell::quit(&app),
         #[cfg(any(windows, target_os = "macos"))]
-        "app" | "data" | "config" | "github" | "glm" => {
+        "app" | "data" | "config" | "github" | "glm" | "tibo" => {
             #[cfg(windows)]
             use windows_sys::Win32::UI::{
                 Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
@@ -298,6 +298,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
             let target = match action.as_str() {
                 "glm" => std::path::PathBuf::from("https://www.bigmodel.cn/"),
                 "github" => std::path::PathBuf::from("https://github.com/Moyf/quota-deck"),
+                "tibo" => std::path::PathBuf::from("https://x.com/thsottiaux"),
                 "app" => std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|p| p.to_owned()))
