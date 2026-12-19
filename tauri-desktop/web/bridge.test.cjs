@@ -10,11 +10,11 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
-function earlyFixture(now=Date.UTC(2026,11,19,10)) {
+function earlyFixture(now=Date.UTC(2026,11,19,10), globals={}) {
   const timers=new Map(), module={exports:{}}
   const clock={now}
   vm.runInNewContext(read('web/early-reset.js'),{
-    module, Date:class extends Date {static now(){return clock.now}},
+    ...globals, module, Date:class extends Date {static now(){return clock.now}},
     setTimeout:(fn,ms)=>{timers.set(fn,ms);return fn},clearTimeout:fn=>timers.delete(fn),
     window:{QuotaFormat:require('../../desktop/quota-format.js')}
   })
@@ -27,7 +27,8 @@ test('early reset resolves local, regional and fixed offsets on the target date'
     ['America/Los_Angeles','2026-07-20T08:00','2026-07-20T15:00'],
     ['America/New_York','2026-07-20T08:00','2026-07-20T12:00'],
     ['UTC+05:45','2026-12-20T00:00','2026-12-19T18:15'],
-    ['UTC-08:00','2026-07-20T23:00','2026-07-21T07:00']
+    ['UTC-08:00','2026-12-20T08:00','2026-12-20T16:00'],
+    ['UTC-08:00','2026-07-20T08:00','2026-07-20T16:00']
   ]) {
     const at=Date.parse(utc+'Z')
     assert.deepEqual([...candidates(input,zone)],[at])
@@ -96,6 +97,52 @@ test('fixed offsets keep their UTC values and identify common aliases independen
   assert.match(fixedLabel('UTC+05:30'),/IST/)
   assert.match(fixedLabel('UTC'),/GMT/)
   assert.equal(fixedLabel('UTC+00:15'),'UTC+00:15')
+})
+test('early reset editor adds and edits PST and preserves saved offsets',()=>{
+  const options=[],output={},time={},fold={replaceChildren(){}}
+  const zone={children:options,insertBefore(o,b){options.splice(options.indexOf(o),1);options.splice(options.indexOf(b),0,o)},add:option=>options.push(option)}
+  for(const field of [zone,time,fold]) field.setAttribute=()=>{}
+  const form={elements:{zone,time,fold},querySelector:key=>key==='output'?output:{}}
+  const document={body:{append(){}},getElementById:()=>null,
+    createElement:()=>({querySelector:()=>form,addEventListener(){},showModal(){},close(){}})}
+  const now=Date.UTC(2026,6,19),end=now+72*HOUR,id='a'.repeat(64)
+  const {create,wall,strings}=earlyFixture(now,{document,Option:class {
+    constructor(text,value){Object.assign(this,{text,value})}
+  }})
+  assert.equal(strings.en.pst,'PST (Tibo time zone)')
+  function open(source){
+    options.length=0
+    source.bind(id,{windows:[{periodMs:168*HOUR,resetAt:end}]})
+    source.actions((key,label,click)=>click,()=>{})[0]()
+    const visible=options.filter(o=>!o.hidden)
+    assert.deepEqual(visible.slice(0,2).map(o=>o.text),['本机时区','PST（Tibo 时区）'])
+    assert.ok(visible.length>10)
+    assert.ok(visible.some(o=>o.value==='America/Los_Angeles'))
+    assert.ok(visible.slice(2).every(o=>o.value.includes('/')))
+  }
+  const save=()=>form.onsubmit({preventDefault(){}})
+  const source=create({},()=>{})
+  open(source)
+  assert.equal(zone.value,'local')
+  zone.value=options[1].value
+  time.value='2026-07-20T08:00'
+  time.oninput()
+  const at=Date.UTC(2026,6,20,16)
+  assert.equal(output.textContent,'本地 '+wall(at,'local').replace('T',' '))
+  save()
+  assert.deepEqual({...source.current()},{at,end,zone:'UTC-08:00'})
+  open(source)
+  assert.equal(zone.value,options[1].value)
+  time.value='2026-07-20T09:00'
+  save()
+  assert.equal(source.current().at,at+HOUR)
+  const entry={at,end,zone:'UTC+05:45'}
+  const legacy=create({[id]:entry},()=>{})
+  open(legacy)
+  assert.equal(options.at(-1).value,entry.zone)
+  assert.equal(time.value,'2026-07-20T21:45')
+  save()
+  assert.deepEqual({...legacy.current()},entry)
 })
 test('early reset rejects invalid dates and spring gaps, preserves both fall occurrences',()=>{
   const {candidates}=earlyFixture()

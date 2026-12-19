@@ -157,6 +157,23 @@ test('weekly heading arrows flank the label and disable at the history limits',(
   assert.deepEqual(calls,[1,-1,1,-1,-1,1])
 })
 
+test('only a plain cycle start exactly at the time axis origin loses its marker and hit target',()=>{
+  const start=Date.UTC(2026,11,15)
+  function render(kind,t,plotAt=t){
+    const nodes=[]
+    charts.balanceEvents({append:m=>nodes.push(m)}, {start,end:start+hour,resets:[],
+      cycleMarkers:[{kind,t,plotAt}]}, ()=>0, ()=>0,
+      ()=>({style:{},dataset:{},classList:new Set(),setAttribute(){}}))
+    return nodes
+  }
+  assert.equal(render('cycleStarted',start).length,0)
+  assert.equal(render('cycleStarted',start,start+1).length,0)
+  assert.match(render('cycleStarted',start+1,start)[0].dataset.tooltip,/新周期开始/)
+  for(const kind of ['cycleStartedEarly','cycleHandoff','cycleEnded']){
+    assert.equal(render(kind,start)[0].tabIndex,0)
+  }
+})
+
 test('confirmed cycle markers use official boundary time without inventing balance or double-drawing a shared boundary',()=>{
   const start = new Date(2026,11,15,8).getTime(), next = start + 3*60000
   const markers = [], at = start - 500

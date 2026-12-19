@@ -180,6 +180,7 @@ window.quotaCharts = (() => {
     const confirmed = new Map()
     for (const {kind, t, endedAt, plotAt = t} of series.cycleMarkers || []) {
       if (plotAt < series.start || plotAt > series.end) continue
+      if (kind === 'cycleStarted' && t === series.start) continue
       const label = {cycleEnded:'旧周期结束', cycleStarted:'新周期开始',
         cycleHandoff:'旧周期结束／新周期开始', cycleStartedEarly:'周期内重置／新周期开始'}[kind]
       if (!label) continue

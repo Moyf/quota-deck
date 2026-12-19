@@ -62,7 +62,7 @@
     zh: {
       add:'添加提前重置', edit:'修改提前重置', remove:'移除提前重置', save:'保存', cancel:'取消',
       early:'提前重置', natural:'自然重置', local:'本地', time:'公告日期和时间', zone:'时区',
-      system:'本机时区', regional:'地区时区（自动调整夏令时）', fixed:'固定偏移（不随夏令时变化）',
+      pst:'PST（Tibo 时区）', system:'本机时区', regional:'地区时区（自动调整夏令时）', fixed:'固定偏移（不随夏令时变化）',
       gap:'此时间不存在，请检查夏令时或日期', fold:'此时间出现两次，请选择本地时间',
       invalid:'请选择自然重置前的未来时间', changed:'账号或周期已变，请重新打开菜单',
       countdown:ms => window.QuotaFormat.formatCountdown(ms) + '后提前重置'
@@ -70,7 +70,7 @@
     en: {
       add:'Add early reset', edit:'Edit early reset', remove:'Remove early reset', save:'Save', cancel:'Cancel',
       early:'Early reset', natural:'Scheduled reset', local:'Local', time:'Announcement date and time', zone:'Time zone',
-      system:'Local time zone', regional:'Regional time zones (auto DST)', fixed:'Fixed UTC offsets (no DST)',
+      pst:'PST (Tibo time zone)', system:'Local time zone', regional:'Regional time zones (auto DST)', fixed:'Fixed UTC offsets (no DST)',
       gap:'Invalid or skipped time', fold:'Repeated time. Choose local time',
       invalid:'Choose a future time before the scheduled reset', changed:'Account or cycle changed. Reopen the menu',
       countdown:ms => 'Early reset in ' + (ms >= day ? Math.floor(ms/day)+'d ' : '') +
@@ -174,18 +174,19 @@
     zone.setAttribute('aria-label',text.zone)
     time.setAttribute('aria-label',text.time)
     fold.setAttribute('aria-label',text.fold)
-    const regional = document.createElement('optgroup')
-    regional.label = text.regional
-    const fixed = document.createElement('optgroup')
-    fixed.label = text.fixed
-    const regionOptions = new Map(regions.map(id=>{
+    zone.add(new Option(text.system,'local'))
+    zone.add(new Option(text.pst,'UTC-08:00'))
+    const regionOptions = new Map(regions.slice(1).map(id=>{
       const option = new Option(city(id),id)
       option.title = city(id)
-      regional.append(option)
+      zone.add(option)
       return [id,option]
     }))
-    for (const id of offsets.keys()) fixed.append(new Option(fixedLabel(id),id))
-    zone.append(regional,fixed)
+    if (entry && offsets.has(entry.zone) && entry.zone !== 'UTC-08:00') {
+      const saved = new Option(fixedLabel(entry.zone),entry.zone)
+      saved.hidden = true
+      zone.add(saved)
+    }
     zone.value = entry?.zone || 'local'
     const tomorrow = new Date()
     tomorrow.setDate(tomorrow.getDate()+1)
@@ -195,15 +196,15 @@
     function update(selected) {
       if (time.value) {
         const current = zone.value
-        const ordered = sortedRegions(time.value,current,selected).map(({zone:id,label})=>{
+        const ordered = sortedRegions(time.value,current,selected).slice(1).map(({zone:id,label})=>{
           const option = regionOptions.get(id)
           const generic = places[id]?.[2]
-          const title = (generic ? generic+' · ' : '') + label
+          const title = (generic ? city(id)+' · ' : '') + label
           if (option.text !== title) option.text = title
           return option
         })
-        if (ordered.some((option,i)=>regional.children[i] !== option)) {
-          regional.replaceChildren(...ordered)
+        if (ordered.some((option,i)=>zone.children[i+2] !== option)) {
+          ordered.forEach((option,i)=>zone.insertBefore(option,zone.children[i+2]))
           zone.value = current
         }
       }

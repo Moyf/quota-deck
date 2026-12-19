@@ -21,7 +21,7 @@
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
 .settings .app-actions [data-key="inherit"] {margin-right:auto}
 .settings .provider-info .actions {justify-content:flex-end}
-.settings .codex-actions {display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.settings .codex-actions {display:flex;margin-inline-start:auto;align-items:center;gap:8px;justify-content:flex-end}
 .settings .codex-actions .action {min-width:calc(4em + 20px)}
 .settings .codex-actions .tibo-profile {
   /* Override the 48px minimum for full-row [data-destination] links. */
@@ -184,7 +184,7 @@
   font-size:14px;
 }
 body[data-theme='light'] #early-editor {color-scheme:light}
-#early-editor::backdrop {background:rgb(0 0 0 / .45)}
+#early-editor::backdrop {background:transparent}
 #early-editor form {display:grid; gap:8px; grid-template-columns:minmax(0,1fr)}
 #early-editor output {color:var(--muted);font-size:12px}
 #early-editor form div {display:flex;gap:8px;justify-content:flex-end}
