@@ -13,6 +13,7 @@
   try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} }
   catch { storageNotice='显示设置读取失败，本次使用默认设置' }
   const storedPreferences = saved.preferences ?? {}
+  const early = window.earlyReset.create(saved.earlyResets, () => { persisted(); emit() })
   const oldVisible = Array.isArray(storedPreferences.visible) ? storedPreferences.visible : ['codex']
   const useNewVisibilityDefaults = saved.visibilityDefaultsV2 !== true
   const wasOnlyBuiltInDefaults = oldVisible.length === 2 && oldVisible.includes('codex') && oldVisible.includes('glm')
@@ -137,6 +138,7 @@
     state.charts = []
     state.extraCharts = {}
     state.providers = {}
+    early.bind(null)
     state.historyNotice = null
     state.chartNotice = null
     state.fetchedAt = null
@@ -159,6 +161,7 @@
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
+      earlyResets:early.serialize(),
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       edgeReverse:state.edgeReverse,edgePower:state.edgePower,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
@@ -171,6 +174,7 @@
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
     const result=structuredClone(state)
+    result.earlyResetAt = early.current()?.at ?? null
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
     for(const source of knownSources) {
@@ -290,6 +294,7 @@
     try {
       if (state.disconnected) {
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
+        early.bind(state.demo ? '0'.repeat(64) : null,state.providers.codex?.data)
         state.charts = []
       } else {
         const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,automatic:automatic===true})
@@ -311,6 +316,7 @@
         }
         state.providers = { ...r.providers, ...Object.fromEntries(extraResults) }
         const data = r.providers.codex?.data
+        early.bind(r.displayKey,data)
         if (Array.isArray(data?.creditExpiries)) data.creditExpiries = data.creditExpiries.map(d => {
           const n=typeof d === 'string' ? Date.parse(d) : d
           return Number.isFinite(n) && n>0 && n<=8.64e15 ? n : null
@@ -333,6 +339,7 @@
     } catch {
       if (state.observer) { extraResults.clear(); extraPlots.clear(); state.extraProviders=[] }
       // Don't retain a previous account after an unsuccessful refresh.
+      early.bind(null)
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null
       state.historyNotice = null
@@ -393,35 +400,6 @@
     state.locked=enabled===true
     if (state.locked) pendingMove=null
     persisted()
-    emit()
-  }
-  function inheritDisplay(saved) {
-    const received = saved?.preferences
-    state.previewNextWeek = false
-    weeklyOffset = 0
-    if (!received || typeof received !== 'object') return
-    const order = received.order
-    const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
-    if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
-    state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
-    if(received.showRecommended===false)mode="off"
-    else if(received.predictRate===true)mode="advanced"
-    else if(mode==="off")mode="daily"
-    if (validLength(saved.edgeLength)) state.edgeLength=saved.edgeLength
-    if (typeof saved.edgeAutoHide==='boolean') {
-      state.edgeAutoHide=saved.edgeAutoHide
-      void dock('configure')
-    }
-    if (typeof saved.locked === 'boolean') state.locked = saved.locked
-    if (state.locked) pendingMove=null
-    if (typeof saved.alwaysOnTop === 'boolean') {
-      state.alwaysOnTop = saved.alwaysOnTop
-      doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
-    }
-    if ([1,2,5,10,15,30,60].includes(saved.intervalMinutes)) state.intervalMinutes = saved.intervalMinutes
-    persisted()
-    updatePlots()
-    schedule()
     emit()
   }
   // Only non-secret view preferences and display status cross to the settings WebView.
@@ -498,15 +476,11 @@
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
-      weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
+      weeklyView,weeklyReport,displayOption,hasSnapshot,early,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
-      async inherit(){
-        try{inheritDisplay(await invoke('read_electron_display'))}
-        catch{send('notice','未找到可读的原版设置')}
-      },
       async test(source){
         try{
           await invoke('test_source',{id:source.id,revision:source.revision||''})
@@ -516,7 +490,7 @@
     })
   }
   function nativeItems(model) {
-    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
+    return model.items.filter(i=>!['balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
       {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
   }
   function publish(){
@@ -534,7 +508,9 @@
       if(Number.isFinite(w?.usedPercent)){
         value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
         const until=w.resetAt-Date.now()
-        if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
+        const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.current()?.at
+        if(earlyAt)value+='，'+window.earlyReset.text.countdown(earlyAt-Date.now())
+        else if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
         if(p.error)value+='（沿用旧数据）'
       }
       summary.push(name+' '+value)

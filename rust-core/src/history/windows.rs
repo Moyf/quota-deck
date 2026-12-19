@@ -278,6 +278,15 @@ mod tests {
         .unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0]["provider"], "codex");
+        let display = crate::history::display_key(&profile, "test-workspace", "test-member").unwrap();
+        assert_eq!(display.len(), 64);
+        assert_eq!(
+            crate::history::display_key(&profile, "test-workspace", "test-member"),
+            Some(display.clone())
+        );
+        for (workspace, member) in [("other", "test-member"), ("test-workspace", "other")] {
+            assert_ne!(crate::history::display_key(&profile, workspace, member).unwrap(), display);
+        }
         assert!(fs::read_to_string(profile.join("quota-history.jsonl"))
             .unwrap()
             .starts_with(&original));
