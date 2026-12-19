@@ -12,6 +12,8 @@
   --level: var(--green);
   --green: #4ade80;
   --yellow: #eab308;
+  --early-time: #ffe34c;
+  --early-mark: #ff9f1a;
   --red: #ff6568;
   --foreground: #f4f4f5;
   --muted: rgb(244 244 245 / 0.64);
@@ -31,6 +33,8 @@ body[data-theme='light'] {
   --ink-rgb: 21 29 44;
   --green: #08673e;
   --yellow: #845100;
+  --early-time: #795000;
+  --early-mark: #c55b00;
   --red: #ac183d;
   --foreground: #151d2c;
   --muted: #354155;
@@ -551,14 +555,13 @@ body.refreshing .refresh-icon {
   white-space: nowrap;
   color: var(--muted);
 }
-.credit-line[data-tooltip] {
+.credit-line .value[data-tooltip] {
+  align-self: flex-start;
   cursor: help;
-}
-.credit-line[data-tooltip] .value {
   text-decoration: underline dotted;
   text-underline-offset: 3px;
 }
-.credit-line:focus-visible {
+.credit-line .value:focus-visible {
   outline: 1px solid var(--card-border-hover);
   outline-offset: 2px;
   border-radius: 4px;

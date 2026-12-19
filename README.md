@@ -13,6 +13,7 @@
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
 
 - Windows x64：运行 `Quota-Deck-*-windows-x64-setup.exe`（Tauri + WebView2）。安装包未进行 Authenticode 签名。
+  安装界面跟随 Windows 显示语言，支持英语、简体中文、繁体中文和日语；没有匹配的语言时使用英语。
 - macOS：Apple Silicon 选 `macos-arm64.dmg`，Intel 选 `macos-x64.dmg`。将 Quota Deck 拖入「应用程序」。两款均为 Tauri + WKWebView，只有临时签名、未公证。
 - 从 Electron 切换前，请先从托盘或菜单栏退出旧版，避免重复查询。Tauri 沿用本机 Codex 登录，独立保存历史和设置。首次使用时从本次采样开始画图，旧版数据原样保留。详见[数据目录与升级](docs/data-and-privacy.md#数据目录与升级)。需要回退时可下载 [v0.4.0](https://github.com/Moyf/quota-deck/releases/tag/v0.4.0)。
 
@@ -25,6 +26,12 @@ v0.5.5 及之前需先手动安装一次支持更新的正式版，之后可在�
 1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
 2. 如需同时显示 **GLM Coding Plan**，在「设置 → 供应商 → GLM Coding Plan → 配置 API」保存 Key。再从挂件右键菜单的「显示供应商」开启 GLM 卡片；如已设置环境变量 `GLM_API_KEY`，则优先使用其值。
 3. 点击右下角齿轮、右键小组件或按 `Shift+F10` 打开设置。在「通用」中调整主题、字号、卡片不透明度和刷新间隔。托盘右键菜单仍可用。
+
+### 提前重置
+
+右键挂件 → Codex →「添加提前重置」。按公告填写日期和时间，默认明天本地 08:00。选择地区时按目标日期处理夏令时，选固定 UTC 偏移时不随夏令时变化。检查本地时间预览后保存。若时间重复，请选择对应时刻。
+
+仅支持当前账号本周额度自然重置前的未来时间。黄色时间和橘黄菱形仅供估算，不影响实际额度、重置券或预测。券前视图只显示范围内的标记。可在同一菜单修改或移除，到期自动恢复。未获得账号分组或有效周额度时不可添加。
 
 ### 从命令行退出（Windows Tauri）
 
@@ -61,7 +68,7 @@ if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 
 ## 添加自定义供应商
 
-支持通过一次 **HTTPS GET** 返回 JSON、并使用固定认证请求头的额度接口，无需编写代码。
+自定义供应商通过 GET 请求读取 JSON，使用固定认证请求头。默认要求 HTTPS 域名。Tauri 版也可显式启用[本机 HTTP 接口](#本机-http-接口)。
 
 1. 在「设置 → 供应商」中选择「新增供应商」，填写名称、HTTPS 接口、认证方式和用量字段，按需添加周额度或月额度。选择「保存并核对」。
 2. 点击「核对地址」，确认接口、认证请求头和解析地址都符合预期，再输入 API Key，选择「保存并授权」。**不要把 Key 写进 JSON。**
@@ -90,6 +97,28 @@ if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 ```
 
 更多 JSON 字段示例见[旧版配置指南](examples/README.md)。Tauri 的授权和存储方式见[客户端说明](tauri-desktop/README.md#数据与授权)。
+
+### 本机 HTTP 接口
+
+在 Tauri 版「设置 → 供应商 → 新增供应商」中勾选「本机 HTTP 接口（仅回环直连）」。地址必须使用 `http://127.0.0.1:端口/路径` 或 `http://localhost:端口/路径`，端口范围为 1–65535。请使用服务专属的随机 Key，核对进程和端口后再授权。切勿使用外部服务的凭据。
+
+例如本机服务通过 `X-API-Key` 认证，返回 `{"usage":{"used":25,"total":100}}`。填写已用字段 `usage.used`、总量字段 `usage.total`。高级配置可将以下对象加入 Tauri 数据目录下 `extra-providers.json` 的 `providers` 数组。
+
+```json
+{
+  "id": "local-example",
+  "name": "本机示例",
+  "request": {"url": "http://127.0.0.1:18080/usage", "allowLocal": true},
+  "auth": {"env": "LOCAL_EXAMPLE_KEY", "header": "X-API-Key"},
+  "slots": [{
+    "id": "primary", "label": "用量",
+    "used": {"path": ["usage", "used"], "unit": "count"},
+    "limit": {"path": ["usage", "total"], "unit": "count"}
+  }]
+}
+```
+
+本机接口可选返回顶层 `sampledAtMs`（Unix 毫秒，须为正整数且不晚于本机时间）。读取缓存时沿用真实采集时间，重复时间戳不会增加图表样本。相对重置时间以采集时刻为准。采集失败且有上次快照时，须同时返回原采集时间和 `"stale": true`，挂件会标记旧数据。手动刷新会发送 `Cache-Control: no-cache`，具体更新频率由本机服务控制。
 
 ## 数据与隐私
 

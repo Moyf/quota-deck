@@ -46,9 +46,10 @@ for (const page of ['index','settings']) {
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n  <link rel="stylesheet" href="edge-power.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
+  if (widget) await put('early-reset.js', await local('early-reset.js'))
   html=replace(html,'</head>','  <link rel="stylesheet" href="updater.css">\n</head>')
   if(!widget)html=replace(html,'      <span id="version"></span>\n    </div>',await local('updater.html'))
-  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  const scripts=widget?['upstream.js','early-reset.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   scripts.splice(-1,0,'updater.js')
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
@@ -86,8 +87,16 @@ adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quo
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
   adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
+// WebView2 may already have lost the active pointer. Window listeners
+// still own movement and cleanup; capture is only an optimization.
+adapt('  target.setPointerCapture(event.pointerId)\n  windowGesture = {', `  try { target.setPointerCapture(event.pointerId) } catch (error) {
+    if (error?.name !== 'NotFoundError' && error?.name !== 'InvalidStateError') throw error
+  }
+  windowGesture = {
+    pointerType: event.pointerType,`)
 adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventListener('pointerdown', (event) => {
-  if (event.isPrimary && event.button === 0 && windowGesture?.pointerId === event.pointerId)
+  const newMousePress = event.pointerType === 'mouse' && windowGesture?.pointerType === 'mouse'
+  if (event.isPrimary && event.button === 0 && (newMousePress || windowGesture?.pointerId === event.pointerId))
     endWindowGesture()
 }, true)
 surface.addEventListener('pointerdown', (event) => {`)
@@ -99,7 +108,7 @@ renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`
     (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
   const predict = showRecommendation && codex
   const guidePoints = now => {
-    if (!showRecommendation || now < series.start || now >= (series.creditTarget ?? series.end)) return []
+    if (!showRecommendation || now < series.start || now >= (series.budget?.depletionAt ?? series.creditTarget ?? series.end)) return []
     if (codex) return series.guide
     return [[now,series.recommended[0]],[series.end,series.recommended[0]]]
   }
@@ -111,15 +120,16 @@ renderer=section(renderer,'      const index = (t - first)','      return format
       const rate = b > a ? x+(y-x)*(t-a)/(b-a) : y
 `)
 adapt("(series.rateProfile ? '' : '（均摊）')","(series.creditTarget ? '（券到期前）' : series.guide.length === 2 ? '（均摊）' : '')")
-adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
+adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.budget?.depletionAt ? '预计耗尽 · ' + format.formatDateTime(series.budget.depletionAt) : series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
 adapt("    svg.append(guide)\n    let displayedPoints", `    const band = series.budget && predict ? svgEl('path', '', {
       fill: '#dfad4d', 'fill-opacity': 0.08 + 0.16 * series.budget.pressure,
       'pointer-events': 'none', 'aria-hidden': 'true'
     }) : null
     if (band) {
       svg.append(band)
-      const target = series.creditTarget ? '券到期前' : '重置前'
-      caption.firstElementChild.textContent += ' · ' + target + '用 ' + format.formatNumber(series.budget.remaining) + '%'
+      caption.firstElementChild.textContent += ' · ' + (series.budget.depletionAt
+        ? '预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽'
+        : (series.creditTarget ? '券到期前' : '重置前') + '用 ' + format.formatNumber(series.budget.remaining) + '%')
     }
     svg.append(guide)
     let displayedPoints`)
@@ -130,8 +140,9 @@ adapt("      guideHit.setAttribute('d', guide.getAttribute('d'))", `      if (ba
           + ' H' + px(points[0][0]) + ' Z')
       }
       guideHit.setAttribute('d', guide.getAttribute('d'))`)
-adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + ' · 建议 ' + format.formatNumber(rate)
+adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + (series.budget.depletionAt ? ' · 预测 ' : ' · 建议 ') + format.formatNumber(rate)
         + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
+        + (series.budget.depletionAt ? '\\n预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽' : '')
       return format.formatDateTime(t) + ' · 预测速率 '`)
 adapt('series.forecastDurationMs','series.lookbackMs')
 adapt('Number.isFinite(series.forecastRate)','series.projection != null')
@@ -145,9 +156,17 @@ adapt("forecast.setAttribute('d', 'M' + px(now)", "forecast.setAttribute('d', 'M
 adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, now)\n  updateCardBody(card, provider, now)')
 adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.quotaLayout.render(state, now)')
 adapt("  hideTooltip()\n  window.quotaDeck.openSettings()", "  hideTooltip()\n  window.quotaDeck.contextMenu()")
+adapt("  const label = balance ? '余额' : '消耗'", "  const label = (balance ? '余额' : '消耗') + (series.calendar ? ' · 自然日' : '')")
 adapt('  const dailyMode = balance || !codex', '  const dailyMode = series.coupon || balance || !codex')
 adapt('  const max = balance ? 100 : runs.reduce', '  const peak = balance ? 100 : runs.reduce')
 adapt('  const scale = ', '  const max = balance ? 100 : window.quotaCharts.axis(series,peak)\n  const scale = ')
+// Keep the upstream measured paths. Draw gap boundaries separately so an
+// isolated point between two gaps doesn't get two strokes down to zero.
+renderer=section(renderer,'  if (!balance && runs.length > 1) {','  const path = []',`  if (!balance && runs.length > 1) {
+    const d = window.quotaCharts.rateGapEdges(runs, px, py)
+    if (d) svg.append(svgEl('path', 'chart-gap-edge', { d, 'vector-effect': 'non-scaling-stroke' }))
+  }
+`)
 adapt("    svg.append(guide)\n    let displayedPoints", `    if (series.coupon && series.budget && initialGuide.length) {
       const mean = py(series.budget.meanPerHour)
       svg.append(svgEl('path','chart-credit-mean',{
@@ -205,6 +224,7 @@ adapt('上周暂无记录', '该周暂无记录')
 adapt('上周暂无连续有效采样', '该周暂无连续有效采样')
 adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const expiry = window.quotaCharts.credit(win, options, now)
+  if (options.codex && win.periodMs === 7 * format.DAY_MS) node.dataset.earlyWeek = '1'
   const deadline = expiry && state.weeklyView === 'untilExpiry' ? expiry : null
   if (expiry) node.dataset.nextCredit = expiry
   if (deadline) {
@@ -213,8 +233,10 @@ adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   }
   const hourly = options.codex && win.periodMs === 5 * 3600000
   if (hourly) node.dataset.hourly = '1'`)
+adapt("daily: display.daily, chartKinds: display,",
+      "daily: state.extraProviders?.find(item => item.id === id)?.dailyWindowIds?.includes(win.id), chartKinds: display,")
 adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
-      "  const daily = hourly || Boolean(deadline) || (options.daily === true && win.periodMs === 7 * format.DAY_MS)")
+      "  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar && Boolean(win.resetAt) && win.periodMs === 7 * format.DAY_MS)")
 adapt("  node.append(head)\n  addHistoryCharts", "  if (expiry) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
 adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
       "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: expiries,")
@@ -308,6 +330,13 @@ adapt("for (const type of ['pointerout', 'focusout']) {",
   "  tooltipPoint = { x: event.clientX, y: event.clientY }\n" +
   "  positionTooltip(tooltipTarget)\n" +
   "})\nfor (const type of ['pointerout', 'focusout']) {")
+adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.earlyReset.fit()')
+adapt("  // 倒计时居左、重置时间居右", `  if (meta.classList.contains('early')) {
+    meta.classList.remove('early')
+    delete meta.dataset.tooltip
+  }
+  // 倒计时居左、重置时间居右`)
+adapt(" : format.formatDateTime(resetAt))\n  )", " : format.formatDateTime(resetAt))\n  )\n  window.earlyReset.draw(node, state, now)")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 settings=replace(settings,"document.querySelector('#github').href = model.repositoryUrl",
@@ -329,5 +358,4 @@ settings=replace(settings,'  if (config) heading.append(action(config))',`  cons
   toolbar.append(element('h2', '', '自定义供应商'), buttons)
   content.append(toolbar)`)
 settings=replace(settings,"refresh.querySelector('.row').append(refreshButton)", "refresh.previousElementSibling.append(refreshButton)")
-settings=replace(settings,"  actions.append(action(items.hide)", "  actions.append(action(items.inherit), action(items.hide)")
 await put('settings.js',settings)
