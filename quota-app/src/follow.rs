@@ -71,6 +71,9 @@ fn display(p: &Value, glm: bool, now: u64) -> Option<Value> {
             result["weeklyWindow"] = weekly;
         }
         result
+    } else if data.get("balances").is_some() {
+        // Money stays in the collecting instance, even for mixed/malformed frames.
+        return None;
     } else {
         let windows: Vec<_> = data["windows"]
             .as_array()?
@@ -199,6 +202,9 @@ pub(crate) fn extra(frame: &Value, meta: &Value, now: u64) -> Option<Value> {
         return None;
     }
     let mut p = display(&row["provider"], false, now)?;
+    if meta["balanceOnly"] == true {
+        return None;
+    }
     for w in p["data"]["windows"].as_array_mut()? {
         let slot = meta["viewSlots"]
             .as_array()?
@@ -380,8 +386,23 @@ mod tests {
         }}});
         let sample = display(&provider, true, 110).unwrap();
         assert!(sample["data"]["tokenWindow"].is_null());
-        assert_eq!(sample["data"]["weeklyWindow"],
-            json!({"usedPercent":32.0,"periodMs":604800000,"resetAt":200}));
+        assert_eq!(
+            sample["data"]["weeklyWindow"],
+            json!({"usedPercent":32.0,"periodMs":604800000,"resetAt":200})
+        );
+    }
+
+    #[test]
+    fn monetary_balances_do_not_enter_the_local_relay() {
+        let provider = json!({"dataAt":100,"data":{"balances":[{"amount":"10","currency":"CNY"}],"windows":[]}});
+        assert!(display(&provider, false, 110).is_none());
+        let mut mixed = provider.clone();
+        mixed["data"]["windows"] = json!([{"id":"a","usedPercent":30}]);
+        assert!(display(&mixed, false, 110).is_none());
+        let meta = json!({"id":"example","viewRevision":"rev","balanceOnly":true,"viewSlots":[{"id":"a","label":"Quota"}]});
+        mixed["data"].as_object_mut().unwrap().remove("balances");
+        let frame = json!({"extra":{"example":{"revision":"rev","provider":mixed}}});
+        assert!(extra(&frame, &meta, 110).is_none());
     }
 
     #[test]

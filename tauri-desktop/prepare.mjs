@@ -27,7 +27,7 @@ if (legacyWidget) {
 // navigates with arrows and starts on the current week, including on upgrade.
 preferences=replace(preferences,'    showLastWeek: false,\n','')
 preferences=replace(preferences,", 'showLastWeek'",'')
-await put('upstream.js',exportModule('QdPrefs',preferences)+exportModule('QdDemo',await read('demo.cjs')))
+await put('upstream.js',exportModule('QdPrefs',preferences)+exportModule('QdDemo',await read('demo.cjs'))+await local('money.js'))
 function replace(text,from,to) {
   if (!text.includes(from)) throw Error('Upstream integration point changed: '+from)
   return text.replaceAll(from,()=>to)
@@ -327,6 +327,23 @@ adapt("for (const type of ['pointerout', 'focusout']) {",
   "  tooltipPoint = { x: event.clientX, y: event.clientY }\n" +
   "  positionTooltip(tooltipTarget)\n" +
   "})\nfor (const type of ['pointerout', 'focusout']) {")
+
+adapt("  if (!window) return { text: '—', level: null }",
+  "  if (data?.balances?.length) return { text: data.balances.map(globalThis.QdMoney.amount).join(' · '), level: 'money' }\n  if (!window) return { text: '—', level: null }")
+adapt('  const note = providerNote(provider)', `  if (state.observer && state.extraProviders.some(s=>s.id===card.dataset.provider && s.balanceOnly)) {
+    body.append(el('div','note','余额仅在采集端显示'))
+    return
+  }
+  const note = providerNote(provider)`)
+const moneyAnchor = '  const data = provider?.data\n  if (!data) return\n  const id = card.dataset.provider'
+adapt(moneyAnchor,moneyAnchor+`
+  if (Array.isArray(data.balances)) {
+    window.QdMoney.render(body,data.balances,state.moneyViews?.[id],prefs().balanceChart,now,
+      {el,svgEl,formatDateTime:format.formatDateTime})
+    extraFooter(body,id,data)
+    return
+  }`)
+
 adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.earlyReset.fit()')
 adapt("  // 倒计时居左、重置时间居右", `  if (meta.classList.contains('early')) {
     meta.classList.remove('early')

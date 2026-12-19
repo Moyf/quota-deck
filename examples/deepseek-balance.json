@@ -1,0 +1,8 @@
+{
+  "id": "deepseek",
+  "name": "DeepSeek",
+  "adapter": "deepseek-balance",
+  "auth": { "env": "DEEPSEEK_API_KEY", "header": "Authorization", "prefix": "Bearer " },
+  "request": { "url": "https://api.deepseek.com/user/balance", "allowPrivate": false },
+  "display": { "balance": true }
+}

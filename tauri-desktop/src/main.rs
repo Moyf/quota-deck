@@ -419,6 +419,7 @@ mod desktop {
                 cache.record(&item.meta, &item.provider, minutes);
                 cards.push(
                     json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
+                    "balanceOnly":item.meta["balanceOnly"],
                     "hasWebsite":item.meta["hasWebsite"],"revision":item.meta["revision"],
                     "provider":item.provider}),
                 );
