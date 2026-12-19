@@ -31,7 +31,7 @@ window.quotaControls = function (host) {
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
-  const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
+  const notices=[s.settingsNotice,s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
   for(const [id,label] of [['glm','GLM'],['codex','Codex']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
