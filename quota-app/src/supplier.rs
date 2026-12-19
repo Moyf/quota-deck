@@ -40,7 +40,10 @@ impl Suppliers {
         samples: Option<&mut [Value]>,
     ) -> Option<Arc<Dataset>> {
         let id = source["id"].as_str()?;
-        self.history.record(source, provider, interval.clamp(1, 60));
+        // Keep a fallback even if the history file becomes unavailable.
+        if provider["stale"] != true {
+            self.history.record(source, provider, interval.clamp(1, 60));
+        }
         self.datasets.remove(id);
         let rows = match samples {
             Some(rows) => {

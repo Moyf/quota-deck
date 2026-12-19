@@ -1,7 +1,7 @@
 //! A normal HTTPS proxy resolves the domain itself, ignoring reqwest's
 //! .resolve() override. CONNECT to the reviewed numeric address instead;
 //! TLS verification, SNI and Host still use the original supplier domain.
-use super::{private, providers, Endpoint};
+use super::{private, providers, Endpoint, Failure};
 use hyper::{client::conn::http1, Request};
 use hyper_util::{
     client::legacy::connect::{proxy::Tunnel, HttpConnector},
@@ -25,19 +25,19 @@ pub(super) async fn get(
     end: &Endpoint,
     header: &str,
     key: HeaderValue,
-) -> Result<Value, &'static str> {
+) -> Result<Value, Failure> {
     // Never hand a private address to a proxy, including mixed DNS sets.
     if end.addresses.iter().copied().any(private) {
-        return Err(PRIVATE);
+        return Err(Failure::Stop(PRIVATE));
     }
     tokio::time::timeout(Duration::from_secs(12), async {
-        let host = end.url.host_str().ok_or(TLS)?;
-        let server = ServerName::try_from(host.to_owned()).map_err(|_| TLS)?;
+        let host = end.url.host_str().ok_or(Failure::Stop(TLS))?;
+        let server = ServerName::try_from(host.to_owned()).map_err(|_| Failure::Stop(TLS))?;
         let target = format!("https://{}:443/", end.addresses[0])
             .parse()
-            .map_err(|_| FAILED)?;
-        let mut tunnel = Tunnel::new(proxy.parse().map_err(|_| FAILED)?, HttpConnector::new());
-        let socket = tunnel.call(target).await.map_err(|_| FAILED)?;
+            .map_err(|_| Failure::Retry(FAILED))?;
+        let mut tunnel = Tunnel::new(proxy.parse().map_err(|_| Failure::Retry(FAILED))?, HttpConnector::new());
+        let socket = tunnel.call(target).await.map_err(|_| Failure::Retry(FAILED))?;
 
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls = ClientConfig::builder()
@@ -46,22 +46,22 @@ pub(super) async fn get(
         let secure = TlsConnector::from(Arc::new(tls))
             .connect(server, socket.into_inner())
             .await
-            .map_err(|_| TLS)?;
+            .map_err(|_| Failure::Stop(TLS))?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(secure))
             .await
-            .map_err(|_| TLS)?;
+            .map_err(|_| Failure::Stop(TLS))?;
         let request = Request::get(end.url.path())
             .header("Host", host)
             .header(header, key)
             .header("Accept", "application/json")
             .header("Accept-Encoding", "identity")
             .body(reqwest::Body::default())
-            .map_err(|_| TLS)?;
+            .map_err(|_| Failure::Stop(TLS))?;
 
         // Drive exactly one request. A timeout or cancellation drops the
         // tunnel too; no detached socket, redirect, retry or direct fallback.
         let response = async {
-            let response = sender.send_request(request).await.map_err(|_| TLS)?;
+            let response = sender.send_request(request).await.map_err(|_| Failure::Stop(TLS))?;
             providers::tunnel_json(response.map(reqwest::Body::wrap).into()).await
         };
         tokio::pin!(response);
@@ -71,7 +71,7 @@ pub(super) async fn get(
         }
     })
     .await
-    .map_err(|_| "代理连接超时")?
+    .map_err(|_| Failure::Retry("代理连接超时"))?
 }
 
 #[cfg(test)]
@@ -95,7 +95,7 @@ mod tests {
 
         assert_eq!(
             get(&proxy, &end, "X-API-Key", token.clone()).await,
-            Err(PRIVATE)
+            Err(Failure::Stop(PRIVATE))
         );
         end.addresses.pop();
 
@@ -128,7 +128,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(result, Err(TLS));
+        assert_eq!(result, Err(Failure::Stop(TLS)));
     }
 
     #[tokio::test]

@@ -297,11 +297,9 @@ mod desktop {
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
         let profile = profile_dir(&app)?;
-        let result = if manual == Some(true) {
-            service.refresh_manual(&profile, &id, &revision).await
-        } else {
-            quota_app::refresh::custom(&service, &profile, &id, &revision).await
-        };
+        let result = service
+            .collect(&profile, &id, &revision, interval_minutes, manual == Some(true))
+            .await;
         match &result {
             Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
             Err(_) => lease.forget(&id),
