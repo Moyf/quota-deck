@@ -19,7 +19,6 @@
   background:color-mix(in srgb,var(--green) 88%,var(--foreground));
 }
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
-.settings .app-actions [data-key="inherit"] {margin-right:auto}
 .settings .provider-info .actions {justify-content:flex-end}
 .settings .codex-actions {display:flex;margin-inline-start:auto;align-items:center;gap:8px;justify-content:flex-end}
 .settings .codex-actions .action {min-width:calc(4em + 20px)}

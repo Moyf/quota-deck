@@ -19,8 +19,6 @@ mod mac_profile;
 #[cfg(feature = "desktop")]
 mod resize_hover;
 #[cfg(feature = "desktop")]
-mod legacy_layout;
-#[cfg(feature = "desktop")]
 mod settings;
 #[cfg(feature = "desktop")]
 mod shell;
@@ -29,13 +27,13 @@ mod window_layout;
 
 #[cfg(feature = "desktop")]
 mod desktop {
-    use crate::{charts, legacy_layout};
+    use crate::charts;
     use quota_app::{Options, supplier::Suppliers};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
         credentials,
         extra_service::ExtraService,
-        providers::{self, env_glm, read_bounded},
+        providers::{self, env_glm},
     };
     use serde_json::{Value, json};
     use std::sync::Mutex;
@@ -116,14 +114,6 @@ mod desktop {
         )
         .map_err(|_| "请选择独立于 Electron 的 Tauri 数据目录")?;
         Ok(profile)
-    }
-    #[tauri::command]
-    fn read_electron_display(app: tauri::AppHandle) -> Result<Value, &'static str> {
-        let electron = app.path().data_dir()
-            .map_err(|_| "找不到旧版数据目录")?.join("quota-deck-community");
-        let bytes = read_bounded(&electron.join("layout.json"), 64 * 1024)
-            .map_err(|_| "找不到可读的旧版显示设置")?;
-        legacy_layout::for_display(&bytes).ok_or("旧版显示设置格式无效")
     }
     #[tauri::command]
     fn list_electron_sources(
@@ -626,7 +616,6 @@ mod desktop {
                 glm_key_status,
                 save_glm_key,
                 clear_glm_key,
-                read_electron_display,
                 list_electron_sources,
                 inspect_extra_source,
                 authorize_extra_source,

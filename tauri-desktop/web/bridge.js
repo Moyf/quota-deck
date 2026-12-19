@@ -402,35 +402,6 @@
     persisted()
     emit()
   }
-  function inheritDisplay(saved) {
-    const received = saved?.preferences
-    state.previewNextWeek = false
-    weeklyOffset = 0
-    if (!received || typeof received !== 'object') return
-    const order = received.order
-    const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
-    if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
-    state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
-    if(received.showRecommended===false)mode="off"
-    else if(received.predictRate===true)mode="advanced"
-    else if(mode==="off")mode="daily"
-    if (validLength(saved.edgeLength)) state.edgeLength=saved.edgeLength
-    if (typeof saved.edgeAutoHide==='boolean') {
-      state.edgeAutoHide=saved.edgeAutoHide
-      void dock('configure')
-    }
-    if (typeof saved.locked === 'boolean') state.locked = saved.locked
-    if (state.locked) pendingMove=null
-    if (typeof saved.alwaysOnTop === 'boolean') {
-      state.alwaysOnTop = saved.alwaysOnTop
-      doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
-    }
-    if ([1,2,5,10,15,30,60].includes(saved.intervalMinutes)) state.intervalMinutes = saved.intervalMinutes
-    persisted()
-    updatePlots()
-    schedule()
-    emit()
-  }
   // Only non-secret view preferences and display status cross to the settings WebView.
   const send=(type,value)=>channel?.postMessage({type,value})
   const shell=action=>invoke('widget_action',{action}).catch(()=>send('notice','操作未完成，请检查本机权限'))
@@ -510,10 +481,6 @@
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
-      async inherit(){
-        try{inheritDisplay(await invoke('read_electron_display'))}
-        catch{send('notice','未找到可读的原版设置')}
-      },
       async test(source){
         try{
           await invoke('test_source',{id:source.id,revision:source.revision||''})
@@ -523,7 +490,7 @@
     })
   }
   function nativeItems(model) {
-    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.children?.some(c=>c.settingsOnly)?
+    return model.items.filter(i=>!['balanceChart','rateChart'].includes(i.id)).map(item=>item.children?.some(c=>c.settingsOnly)?
       {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
   }
   function publish(){
