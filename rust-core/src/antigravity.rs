@@ -598,6 +598,8 @@ mod tests {
         let daemon = root.join("antigravity").join("daemon");
         std::fs::create_dir_all(&daemon).unwrap();
         let write = |name: &str, value: Value| {
+            #[cfg(windows)]
+            peer::create_fixture(&daemon.join(name));
             std::fs::write(daemon.join(name), value.to_string()).unwrap();
         };
         // No installation at all.
@@ -643,6 +645,8 @@ mod tests {
         );
         let root2 = root.join("antigravity-ide");
         std::fs::create_dir_all(root2.join("daemon")).unwrap();
+        #[cfg(windows)]
+        peer::create_fixture(&root2.join("daemon").join("hub_58000.json"));
         std::fs::write(
             root2.join("daemon").join("hub_58000.json"),
             json!({"pid":3,"httpPort":58000,"csrfToken":"tok-c"}).to_string(),

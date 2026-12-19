@@ -27,6 +27,8 @@ fn allowed_image(image: &str, mac: bool) -> bool {
 
 #[cfg(windows)]
 pub(super) use win::{valid_file, verified};
+#[cfg(all(windows, test))]
+pub(super) use win::create_fixture;
 #[cfg(windows)]
 mod win {
     use super::allowed_image;
@@ -76,6 +78,32 @@ mod win {
             Some((*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid)
         }
     }
+    // An elevated Windows runner may assign files to the Administrators
+    // group. Give only newly created test registries the expected user SID.
+    #[cfg(test)]
+    pub(crate) fn create_fixture(path: &std::path::Path) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Security::{
+            Authorization::{SetSecurityInfo, SE_FILE_OBJECT},
+            OWNER_SECURITY_INFORMATION,
+        };
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .access_mode(0x40000000 | 0x00080000) // GENERIC_WRITE | WRITE_OWNER
+            .open(path)
+            .unwrap();
+        let mut buf = [0; 64];
+        // SAFETY: the handle and the SID buffer stay live throughout the call.
+        unsafe {
+            let sid = user(GetCurrentProcess(), &mut buf).unwrap();
+            assert_eq!(SetSecurityInfo(
+                file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                sid, null_mut(), null_mut(), null_mut(),
+            ), 0);
+        }
+    }
+
     pub(crate) fn valid_file(file: &std::fs::File, path: &std::path::Path) -> bool {
         use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
         use windows_sys::Win32::{

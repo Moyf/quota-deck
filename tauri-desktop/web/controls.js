@@ -32,7 +32,7 @@ window.quotaControls = function (host) {
       id==='_antigravity'&&!p.visible.includes(id)?{kind:'idle',text:'开启后读取本机客户端额度'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
-  const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
+  const notices=[s.settingsNotice,s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
   for(const [id,label] of [['glm','GLM'],['codex','Codex'],['_antigravity','Antigravity']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
