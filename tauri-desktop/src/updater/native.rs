@@ -438,6 +438,8 @@ fn commit(app: &AppHandle, update: Update, bytes: Vec<u8>, saved: bool) -> Outco
             Ok(())
         },
         || {
+            #[cfg(target_os = "macos")]
+            macos::preflight()?;
             #[cfg(all(windows, feature = "portable"))]
             return super::portable::install(&bytes, &update.version);
             #[cfg(not(all(windows, feature = "portable")))]
@@ -471,6 +473,8 @@ pub(crate) async fn updater_install(window: WebviewWindow, version: String) -> O
         return Ok(with(app, |s| s.snapshot()));
     };
     let download = async {
+        #[cfg(target_os = "macos")]
+        macos::preflight()?;
         let data = fetch(
             update.download_url.as_str(),
             PACKAGE_LIMIT,
