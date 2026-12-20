@@ -2,7 +2,10 @@
 //! the forecast engine: local midnight is an axis boundary, not a quota reset.
 use super::*;
 use chrono::{NaiveDate, TimeZone};
-use quota_model::{history::Sample, observation::integer};
+use quota_model::{
+    history::{Sample, RESET_TOLERANCE_MS},
+    observation::integer,
+};
 
 pub(super) struct Reading {
     id: String,
@@ -100,7 +103,7 @@ impl Dataset {
                                 > (row.interval as f64 * gap_factor) as u64
                             || match (p.reset, row.reset) {
                                 (Some(a), Some(b)) => {
-                                    a.abs_diff(b) > 1000
+                                    a.abs_diff(b) > RESET_TOLERANCE_MS
                                         || (p.sample.time < a && a <= row.sample.time)
                                 }
                                 (None, None) => false,

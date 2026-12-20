@@ -44,6 +44,8 @@ pub struct History {
 }
 
 pub const WEEK: u64 = 168 * 3_600_000;
+/// Inclusive jitter allowance for provider-reported absolute reset times.
+pub const RESET_TOLERANCE_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -140,7 +142,7 @@ pub fn analyze_with_gap(
             old.plan == p.plan
                 && p.time > old.time
                 && p.time - old.time <= limit
-                && p.reset.abs_diff(old.reset) <= 1_000
+                && p.reset.abs_diff(old.reset) <= RESET_TOLERANCE_MS
                 && p.used >= old.used
         });
         if !continuous {
@@ -184,7 +186,7 @@ pub(crate) fn cycle_change(old: &Observation, p: &Observation) -> Option<Balance
         || old.period != p.period
         || old.id != p.id
         || old.time >= p.time
-        || p.reset <= old.reset.saturating_add(1_000)
+        || p.reset <= old.reset.saturating_add(RESET_TOLERANCE_MS)
     {
         return None;
     }
@@ -192,9 +194,12 @@ pub(crate) fn cycle_change(old: &Observation, p: &Observation) -> Option<Balance
     if !(old.time..=p.time).contains(&start) {
         return None;
     }
-    if old.time <= old.reset && old.reset <= p.time && start.abs_diff(old.reset) <= 1_000 {
+    if old.time <= old.reset
+        && old.reset <= p.time
+        && start.abs_diff(old.reset) <= RESET_TOLERANCE_MS
+    {
         Some(BalanceEvent::Scheduled { due: old.reset })
-    } else if start.saturating_add(1_000) < old.reset {
+    } else if start.saturating_add(RESET_TOLERANCE_MS) < old.reset {
         (old.used > 0.).then_some(BalanceEvent::EarlyCycle)
     } else {
         Some(BalanceEvent::NewCycle)
@@ -207,7 +212,7 @@ fn classify_break(
     gap: bool,
     both_visible: bool,
 ) -> Option<BreakKind> {
-    let same = p.reset.abs_diff(old.reset) <= 1_000;
+    let same = p.reset.abs_diff(old.reset) <= RESET_TOLERANCE_MS;
     let event = if let Some(change) = cycle_change(old, p) {
         change
     } else if p.used < old.used && both_visible {
@@ -311,8 +316,8 @@ mod tests {
             classify(60_000, WEEK - 90_000, 5),
             event(BalanceEvent::EarlyCycle, false)
         );
-        assert_eq!(classify(60_000, 5_000, 27), None);
-        assert_eq!(classify(60_000, 5_000, 0), event(BalanceEvent::Rise, false));
+        assert_eq!(classify(60_000, 5_001, 27), None);
+        assert_eq!(classify(60_000, 5_001, 0), event(BalanceEvent::Rise, false));
         assert_eq!(classify(0, 0, 0), None);
     }
 }

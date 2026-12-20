@@ -13,6 +13,8 @@ mod format {
     const MAX_LINE_BYTES: usize = 1024 * 1024;
     const WEEK_MS: u64 = crate::WEEK;
     const HISTORY_MS: u64 = 8 * WEEK_MS;
+    // Keep the input filter aligned with quota_model::history::RESET_TOLERANCE_MS.
+    const RESET_TOLERANCE_MS: u64 = 5_000;
     // One scoped row per minute for eight weeks, still bounded by MAX_TAIL_BYTES.
     const ROW_LIMIT: usize = 56 * 24 * 60 + 1;
 
@@ -69,8 +71,8 @@ mod format {
             };
             if !(0.0..=100.0).contains(&used)
                 || !(1..=WEEK_MS).contains(&period)
-                || ts < reset.saturating_sub(period + 1000)
-                || ts > reset.saturating_add(1000)
+                || ts < reset.saturating_sub(period + RESET_TOLERANCE_MS)
+                || ts > reset.saturating_add(RESET_TOLERANCE_MS)
             {
                 continue;
             }

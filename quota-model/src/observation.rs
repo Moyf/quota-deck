@@ -1,6 +1,6 @@
 //! One input boundary for measured history and all forecast engines.
 //! A batch belongs to one account or one approved custom source revision.
-use crate::history::WEEK;
+use crate::history::{RESET_TOLERANCE_MS, WEEK};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +149,8 @@ impl Observations {
                 }) else {
                     continue;
                 };
-                if time < reset.saturating_sub(period.saturating_add(1000))
-                    || time > reset.saturating_add(1000)
+                if time < reset.saturating_sub(period.saturating_add(RESET_TOLERANCE_MS))
+                    || time > reset.saturating_add(RESET_TOLERANCE_MS)
                     || out[base..]
                         .iter()
                         .any(|(o, _): &(Observation, Option<usize>)| o.id == id)

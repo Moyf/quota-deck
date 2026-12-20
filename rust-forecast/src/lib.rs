@@ -5,6 +5,7 @@ pub mod balance;
 mod pace;
 mod weekly;
 mod weighted;
+use quota_model::history::RESET_TOLERANCE_MS;
 use quota_model::observation::{LiveQuota, Observations};
 
 /// Flat recommendation, in percentage points per hour.
@@ -30,7 +31,6 @@ pub use weighted::WeightedOptions;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
-const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 1_000;
 const BIN: i64 = HOUR / 4;
 // Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
@@ -178,7 +178,7 @@ fn consumption<'a>(
             || dt <= 0
             || dt as f64 > s.interval as f64 * gap_factor.clamp(1., 5.)
             || s.remaining > p.remaining
-            || (s.window.reset - p.window.reset).abs() > 1000
+            || s.window.reset.abs_diff(p.window.reset) > RESET_TOLERANCE_MS
         {
             continue;
         }
@@ -582,7 +582,7 @@ pub fn calculate_with_state<T: TimeZone>(
             let recent = rows.iter().rev().find(|s| {
                 s.window.id == win.id
                     && s.window.period == win.period
-                    && s.window.reset == win.reset
+                    && s.window.reset.abs_diff(win.reset) <= RESET_TOLERANCE_MS
                     && (start..=now).contains(&s.t)
             });
             // Successful live replies are sufficient for a flat budget guide
@@ -636,7 +636,7 @@ pub fn calculate_with_state<T: TimeZone>(
                                 && p.plan == provider.plan
                                 && p.target == target
                                 && remaining <= p.remaining
-                                && p.reset.abs_diff(value.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS
+                                && p.reset.abs_diff(value.reset) <= RESET_TOLERANCE_MS
                         });
                         let projection = adaptive::projection(
                             tz,

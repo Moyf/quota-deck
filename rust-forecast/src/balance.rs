@@ -1,6 +1,6 @@
 //! Balance projections are read-only. Backfilled geometry never enters a forecast.
 
-use quota_model::{Meter, observation::Observations};
+use quota_model::{Meter, history::RESET_TOLERANCE_MS, observation::Observations};
 use serde_json::Value;
 
 const HOUR: u64 = 3_600_000;
@@ -110,7 +110,7 @@ pub fn infer_from(input: &Observations, meter: &Meter, first: (f32, f32)) -> Opt
             let dt = b.0.checked_sub(a.0)?;
             if dt == 0
                 || dt > b.3.saturating_add(b.3 / 2)
-                || a.2.abs_diff(b.2) > 1_000
+                || a.2.abs_diff(b.2) > RESET_TOLERANCE_MS
                 || b.1 <= a.1
             {
                 return None;
@@ -170,8 +170,7 @@ pub fn forecast_tuned(
         .window(id, period)
         .filter(|p| {
             (start..=end).contains(&p.time)
-                && (!short || p.reset == end)
-                && (period != WEEK || p.reset.abs_diff(end) <= 1000)
+                && (!(short || period == WEEK) || p.reset.abs_diff(end) <= RESET_TOLERANCE_MS)
         })
         .map(|p| BalanceSample {
             time: p.time,
@@ -517,11 +516,11 @@ mod tests {
             serde_json::json!({"history": rows})
         };
         assert!(
-            balance_forecast(&snapshot(1_000, HOUR), &meter, now, 5)
+            balance_forecast(&snapshot(5_000, HOUR), &meter, now, 5)
                 .unwrap()
                 .preliminary
         );
-        assert!(balance_forecast(&snapshot(1_001, HOUR), &meter, now, 5).is_none());
+        assert!(balance_forecast(&snapshot(5_001, HOUR), &meter, now, 5).is_none());
         assert!(balance_forecast(&snapshot(0, 300_000), &meter, now, 5).is_none());
     }
 }

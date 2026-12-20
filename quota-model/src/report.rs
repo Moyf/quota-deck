@@ -2,7 +2,7 @@
 //! needed only for allocating consumption over time and drawing curves.
 use crate::{
     Meter,
-    history::{BalanceEvent, Sample, Span, WEEK, cycle_change},
+    history::{BalanceEvent, RESET_TOLERANCE_MS, Sample, Span, WEEK, cycle_change},
     observation::{Observation, Observations},
 };
 
@@ -145,7 +145,9 @@ pub fn usage_report(
         });
         let continuous = adjacent
             && !reset
-            && same.is_some_and(|q| p.used >= q.used && p.reset.abs_diff(q.reset) <= 1_000);
+            && same.is_some_and(|q| {
+                p.used >= q.used && p.reset.abs_diff(q.reset) <= RESET_TOLERANCE_MS
+            });
         if report.cycles.is_empty() || same.is_none() || reset {
             report.cycles.push(Cycle {
                 window_start: p.reset.saturating_sub(period),

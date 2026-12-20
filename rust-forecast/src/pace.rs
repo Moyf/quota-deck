@@ -1,6 +1,6 @@
 //! Keep the current session separate from the clock-time habit model.
 //! Input is scoped to one plan/window and sorted up to the forecast origin.
-use super::{HOUR, Sample, WeightedOptions, Window, adaptive::pressure};
+use super::{HOUR, RESET_TOLERANCE_MS, Sample, WeightedOptions, Window, adaptive::pressure};
 
 #[derive(Default)]
 struct Spend {
@@ -34,7 +34,7 @@ impl Pace {
         }
         // Never transfer momentum across a reset, a refill, a gap, or an expired credit.
         if !valid
-            || b.window.reset.abs_diff(win.reset) > 1000
+            || b.window.reset.abs_diff(win.reset) > RESET_TOLERANCE_MS
             || a.credit_deadline.is_some_and(|end| end <= now)
         {
             *self = Self::default();
@@ -81,7 +81,7 @@ pub(super) fn valid_pair(a: Sample, b: Sample, gap: f64) -> bool {
         && !a.capped
         && !b.capped
         && b.remaining <= a.remaining
-        && a.window.reset.abs_diff(b.window.reset) <= 1000
+        && a.window.reset.abs_diff(b.window.reset) <= RESET_TOLERANCE_MS
 }
 
 // One hour measured back from the deadline. Spread the allowance across
@@ -144,7 +144,7 @@ pub(super) fn rushes<'a>(
         }
         let until = (deadline - a.t).max(1);
         let target = deadline - (until - 1) / HOUR * HOUR;
-        if bucket.end != a.t || bucket.target.abs_diff(target) > 1000 {
+        if bucket.end != a.t || bucket.target.abs_diff(target) > RESET_TOLERANCE_MS {
             bucket.finish(win.period, &mut out);
             bucket = Bucket {
                 start: a.t,

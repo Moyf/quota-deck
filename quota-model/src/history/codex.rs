@@ -1,5 +1,5 @@
 //! Retrospective chart boundaries, independent of measured usage and live timers.
-use super::{BalanceEvent, Break, BreakKind, Sample, Span, sample};
+use super::{BalanceEvent, Break, BreakKind, RESET_TOLERANCE_MS, Sample, Span, sample};
 use crate::observation::{Observation, Observations};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,10 +29,6 @@ pub struct CodexBalance {
 fn same_scope(a: &Observation, b: &Observation) -> bool {
     a.plan == b.plan && a.period == b.period
 }
-
-// Reuse the existing #30 deadline-comparison tolerance for corroboration.
-// Poll cadence is only used to distinguish gaps in the measured line.
-const DEADLINE_TOLERANCE_MS: u64 = 1_000;
 
 #[derive(Default)]
 struct Boundaries {
@@ -68,10 +64,10 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             // the last confirmed poll. Never chain drift through candidates.
             let prior_covers_confirmation = old.time < window.reset
                 && old.reset.saturating_sub(old.period)
-                    <= confirmed_at.saturating_add(DEADLINE_TOLERANCE_MS);
+                    <= confirmed_at.saturating_add(RESET_TOLERANCE_MS);
             let prior_deadline = old.reset.max(window.reset);
             let changed_window = prior_covers_confirmation
-                && p.reset > prior_deadline.saturating_add(DEADLINE_TOLERANCE_MS)
+                && p.reset > prior_deadline.saturating_add(RESET_TOLERANCE_MS)
                 && p.reset.checked_sub(p.period).is_some_and(|start| {
                     (old.time..=p.time).contains(&start) && start < window.reset
                 });
@@ -79,7 +75,7 @@ fn confirm(points: &[&Observation]) -> Boundaries {
                 recovery = Some((old, i));
             }
         }
-        if active.is_some_and(|old| p.reset.abs_diff(old.reset) <= DEADLINE_TOLERANCE_MS) {
+        if active.is_some_and(|old| p.reset.abs_diff(old.reset) <= RESET_TOLERANCE_MS) {
             confirmed_at = p.time;
             candidate = None;
             if p.used > 0. {
@@ -88,7 +84,7 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             continue;
         }
         let Some(first) =
-            candidate.filter(|old| p.reset.abs_diff(old.reset) <= DEADLINE_TOLERANCE_MS)
+            candidate.filter(|old| p.reset.abs_diff(old.reset) <= RESET_TOLERANCE_MS)
         else {
             candidate = Some(p);
             has_usage = p.used > 0.;
@@ -109,9 +105,9 @@ fn confirm(points: &[&Observation]) -> Boundaries {
         let mut marker = CycleMarker::Started { at: start };
         if let Some(old) = active {
             if start >= old.reset
-                || (old.reset - start <= DEADLINE_TOLERANCE_MS && p.time >= old.reset)
+                || (old.reset - start <= RESET_TOLERANCE_MS && p.time >= old.reset)
             {
-                if start.abs_diff(old.reset) <= DEADLINE_TOLERANCE_MS {
+                if start.abs_diff(old.reset) <= RESET_TOLERANCE_MS {
                     marker = CycleMarker::Handoff {
                         started_at: start,
                         ended_at: old.reset,
@@ -125,10 +121,10 @@ fn confirm(points: &[&Observation]) -> Boundaries {
                 let recovered = points[*changed_at];
                 last_used.time <= start
                     && recovered.time <= first.time
-                    && first.reset > old.reset.saturating_add(DEADLINE_TOLERANCE_MS)
+                    && first.reset > old.reset.saturating_add(RESET_TOLERANCE_MS)
                     && (recovered.used == 0.
                         || (start <= recovered.time
-                            && recovered.reset.abs_diff(first.reset) <= DEADLINE_TOLERANCE_MS))
+                            && recovered.reset.abs_diff(first.reset) <= RESET_TOLERANCE_MS))
             }) {
                 // If full balance was observed before this inferred start,
                 // the earlier recovery and new start are distinct events.
@@ -188,7 +184,7 @@ pub(super) fn balance(
     normal_ends.sort_unstable();
     let marker_visible = |time| {
         (span.start..=span.end).contains(&time)
-            || (live_start && time < span.start && span.start - time <= DEADLINE_TOLERANCE_MS)
+            || (live_start && time < span.start && span.start - time <= RESET_TOLERANCE_MS)
     };
     let mut out = CodexBalance {
         cycles: boundaries

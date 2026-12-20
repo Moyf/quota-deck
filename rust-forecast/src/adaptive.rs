@@ -2,8 +2,8 @@
 //! Deadline pressure is determined once per refresh. It never grows just
 //! because a plotted point is farther to the right in the same forecast.
 use super::{
-    BIN, DAY, HOUR, Point, SAME_WINDOW_RESET_TOLERANCE_MS, Sample, WEEK, WeightedOptions, Window,
-    area, date, local_hour, ord, weekend, weighted,
+    BIN, DAY, HOUR, Point, RESET_TOLERANCE_MS, Sample, WEEK, WeightedOptions, Window, area, date,
+    local_hour, ord, weekend, weighted,
 };
 use chrono::TimeZone;
 use quota_model::observation::{CreditExpiry, LiveQuota};
@@ -87,8 +87,7 @@ fn weekly_evidence(
         .take_while(|p| p.t >= from)
         .filter(|p| p.window.id == win.id && p.window.period == win.period);
     let mut newer = current.next()?;
-    let matches_window =
-        |p: Sample<'_>| p.window.reset.abs_diff(win.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS;
+    let matches_window = |p: Sample<'_>| p.window.reset.abs_diff(win.reset) <= RESET_TOLERANCE_MS;
     if !matches_window(newer) || (now - newer.t) as f64 > newer.interval as f64 * gap {
         return None;
     }
