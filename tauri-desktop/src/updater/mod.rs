@@ -9,6 +9,8 @@ mod native;
 mod nsis;
 #[cfg(all(windows, feature = "portable"))]
 pub(crate) mod portable;
+#[cfg(all(windows, feature = "desktop", not(feature = "portable")))]
+mod windows_file;
 #[cfg(feature = "desktop")]
 pub(crate) use native::*;
 
