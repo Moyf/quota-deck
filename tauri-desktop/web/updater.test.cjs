@@ -103,3 +103,18 @@ test('portable About distinguishes the EXE and keeps installation opt-in',async(
   emit({revision:3,phase:'installing'})
   assert.match(ui('status').textContent,/替换程序/)
 })
+
+test('interrupted setup offers explicit repair without auto-install or skip',async()=>{
+  const {calls,ui,badge,press,emit}=await view({...available,currentVersion:'1.0.2',skippedVersion:'1.0.2'})
+  assert.equal(badge['update-dot'],true)
+  assert.match(ui('status').textContent,/安装未完成/)
+  assert.equal(ui('install').textContent,'修复安装')
+  assert.equal(ui('skip').hidden,true)
+  assert.deepEqual(calls,[['updater_state',undefined]])
+  await press('install')
+  assert.equal(calls[1][0],'updater_install')
+  assert.equal(calls[1][1].version,'1.0.2')
+  emit({revision:3,version:'1.0.3'})
+  assert.equal(ui('install').textContent,'立即更新')
+  assert.equal(ui('skip').hidden,false)
+})

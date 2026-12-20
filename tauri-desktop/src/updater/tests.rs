@@ -204,3 +204,29 @@ fn portable_and_installed_windows_updates_are_not_interchangeable() {
     assert!(validate(&m, &v, PORTABLE).is_err());
     assert!(validate(&m, &v, installed).is_ok());
 }
+
+#[test]
+fn repair_never_permits_a_downgrade_or_a_different_channel() {
+    let v = Version::new(1, 0, 0);
+    for spec in [
+        ("windows-x86_64", "windows-x64-setup.exe"),
+        PORTABLE,
+        ("darwin-x86_64", "macos-x64.app.tar.gz"),
+    ] {
+        let file = format!("Quota-Deck-1.0.0-{}", spec.1);
+        let mut raw = json!({"version":"1.0.0","platforms":{(spec.0):{"url":format!("{RELEASES}/download/v1.0.0/{file}"),"signature":"test"}}});
+        assert_eq!(validate_release(&raw, &v, spec, false), Ok(None));
+        assert_eq!(
+            validate_release(&raw, &Version::new(1, 0, 1), spec, true),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_release(&raw, &v, spec, true).unwrap().is_some(),
+            spec.0 == "windows-x86_64"
+        );
+        if spec.0 == "windows-x86_64" {
+            raw["platforms"][spec.0]["url"] = json!("https://example.invalid/setup.exe");
+            assert!(validate_release(&raw, &v, spec, true).is_err());
+        }
+    }
+}

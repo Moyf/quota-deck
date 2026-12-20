@@ -79,3 +79,38 @@ pub(super) fn repair_needed(app: &tauri::AppHandle) -> bool {
 pub(super) fn permits(app: &tauri::AppHandle, target: &str) -> bool {
     Registration::read(app).is_some_and(|r| r.permits(&app.package_info().version, target))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_requires_this_install_and_the_interrupted_target() {
+        let current = Version::new(2, 0, 0);
+        let mut r = Registration {
+            version: Version::new(1, 0, 0),
+            pending: Some("2.0.0".into()),
+        };
+        assert!(!r.interrupted(&r.version));
+        assert!(r.permits(&r.version, "2.0.0"));
+        assert!(r.permits(&current, "2.0.0"));
+        assert!(r.permits(&current, "2.0.1"));
+        assert!(!r.permits(&current, "1.0.0"));
+        assert!(r.interrupted(&current));
+        r.version = current.clone();
+        assert!(r.interrupted(&current));
+        r.version = Version::new(3, 0, 0);
+        assert!(!r.interrupted(&current));
+        r.version = current.clone();
+        r.pending = None;
+        assert!(!r.interrupted(&current));
+        assert!(!r.permits(&current, "2.0.0"));
+        assert!(r.permits(&current, "2.0.1"));
+        r.version = Version::new(1, 0, 0);
+        assert!(!r.permits(&current, "2.0.1"));
+        let exe = Path::new(r"C:\test app\widget.exe");
+        assert!(matches_location(exe, "widget.exe", r#""C:\test app""#));
+        assert!(!matches_location(exe, "widget.exe", r#""C:\other""#));
+        assert!(!matches_location(exe, "other.exe", r#""C:\test app""#));
+    }
+}
