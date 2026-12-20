@@ -5,7 +5,7 @@ use crate::{
     credentials,
     custom_source::{self, Source},
     providers::{
-        self,
+        self, Failure,
         network::{ExtraRoute, Route},
     },
 };
@@ -22,6 +22,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 mod draft;
+mod history;
 mod tunnel;
 pub use draft::{AuthHeader, SlotDraft, SupplierDraft};
 
@@ -112,13 +113,13 @@ struct Endpoint {
     addresses: Vec<Ipv4Addr>,
     fingerprint: [u8; 32],
 }
-async fn endpoint(s: &Source<'_>) -> Result<Endpoint, &'static str> {
-    let mut url = reqwest::Url::parse(s.url).map_err(|_| "供应商地址无效")?;
+async fn endpoint(s: &Source<'_>) -> Result<Endpoint, Failure> {
+    let mut url = reqwest::Url::parse(s.url).map_err(|_| Failure::Stop("供应商地址无效"))?;
     if s.loopback {
         // The literal host and explicit port were checked before parsing.
         // Pin localhost to IPv4 without using DNS, proxies or the hosts file.
         url.set_host(Some("127.0.0.1"))
-            .map_err(|_| "本机地址无效")?;
+            .map_err(|_| Failure::Stop("本机地址无效"))?;
         let addresses = vec![Ipv4Addr::LOCALHOST];
         return Ok(Endpoint {
             url,
@@ -129,7 +130,7 @@ async fn endpoint(s: &Source<'_>) -> Result<Endpoint, &'static str> {
     let host = url
         .host_str()
         .filter(|h| h.contains('.') && h.parse::<IpAddr>().is_err())
-        .ok_or("供应商只支持 HTTPS 域名")?;
+        .ok_or(Failure::Stop("供应商只支持 HTTPS 域名"))?;
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
@@ -137,22 +138,22 @@ async fn endpoint(s: &Source<'_>) -> Result<Endpoint, &'static str> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err("供应商地址无效");
+        return Err(Failure::Stop("供应商地址无效"));
     }
     let dns = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::net::lookup_host((host, 443)),
     )
     .await
-    .map_err(|_| "供应商 DNS 超时")?
-    .map_err(|_| "供应商 DNS 查询失败")?;
+    .map_err(|_| Failure::Retry("供应商 DNS 超时"))?
+    .map_err(|_| Failure::Retry("供应商 DNS 查询失败"))?;
     let addresses = checked_ips(
         dns.filter_map(|a| match a.ip() {
             IpAddr::V4(i) => Some(i),
             _ => None,
         }),
         s.allow_private,
-    )?;
+    ).map_err(Failure::Stop)?;
     let fingerprint = fingerprint(&addresses);
     Ok(Endpoint {
         url,
@@ -171,6 +172,7 @@ fn credential<'a>(record: &'a [u8], rev: &[u8; 32], dns: Option<&[u8; 32]>) -> O
 #[derive(Default)]
 pub struct ExtraService {
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    history: history::History,
 }
 impl ExtraService {
     fn lock(&self, id: &str) -> Result<Arc<AsyncMutex<()>>, &'static str> {
@@ -238,7 +240,7 @@ impl ExtraService {
     pub async fn inspect(&self, profile: &Path, id: &str) -> Result<Value, &'static str> {
         let value = config(profile)?;
         let s = source(&value, id)?;
-        let end = endpoint(&s).await?;
+        let end = endpoint(&s).await.map_err(|e| e.message())?;
         if !current(profile, id, &s.revision) {
             return Err(REAUTHORIZE);
         }
@@ -270,7 +272,7 @@ impl ExtraService {
         if s.revision != revision {
             return Err(REAUTHORIZE);
         }
-        let end = endpoint(&s).await?;
+        let end = endpoint(&s).await.map_err(|e| e.message())?;
         if hex(&end.fingerprint) != binding || !current(profile, id, revision) {
             return Err(REAUTHORIZE);
         }
@@ -278,12 +280,15 @@ impl ExtraService {
         row.extend_from_slice(&rev);
         row.extend_from_slice(&end.fingerprint);
         row.extend_from_slice(trimmed.as_bytes());
-        credentials::set_blob(&name, &row).map_err(|_| "无法将 Key 保存到系统凭据存储")
+        credentials::set_blob(&name, &row).map_err(|_| "无法将 Key 保存到系统凭据存储")?;
+        self.history.forget(id);
+        Ok(())
     }
     pub async fn revoke(&self, id: &str) -> Result<(), &'static str> {
         let name = target(id)?;
         let l = self.lock(id)?;
         let _guard = l.lock().await;
+        self.history.forget(id);
         credentials::clear(&name).map_err(|_| "无法清除已保存的供应商凭据")
     }
     fn network_route(profile: &Path, id: &str, revision: &str) -> Result<ExtraRoute, &'static str> {
@@ -329,7 +334,7 @@ impl ExtraService {
     ) -> Result<(), &'static str> {
         // Only return success or a static error. Never cache, adopt a new DNS
         // set, revoke a credential, or save a route during a network probe.
-        self.query(profile, id, revision, Some(draft), false)
+        self.query(profile, id, revision, Some(draft), None)
             .await
             .map(|_| ())
     }
@@ -340,16 +345,18 @@ impl ExtraService {
         id: &str,
         revision: &str,
     ) -> Result<Value, &'static str> {
-        self.query(profile, id, revision, None, false).await
+        self.query(profile, id, revision, None, None).await
     }
 
-    pub async fn refresh_manual(
+    pub async fn collect(
         &self,
         profile: &Path,
         id: &str,
         revision: &str,
+        minutes: u64,
+        manual: bool,
     ) -> Result<Value, &'static str> {
-        self.query(profile, id, revision, None, true).await
+        self.query(profile, id, revision, None, Some((minutes, manual))).await
     }
 
     async fn query(
@@ -358,7 +365,7 @@ impl ExtraService {
         id: &str,
         revision: &str,
         draft: Option<&Value>,
-        manual: bool,
+        collect: Option<(u64, bool)>,
     ) -> Result<Value, &'static str> {
         let name = target(id)?;
         let l = self.lock(id)?;
@@ -379,6 +386,7 @@ impl ExtraService {
         };
         let revoke_if_collecting = |err| {
             if draft.is_none() {
+                self.history.forget(id);
                 credentials::clear(&name).map_err(|_| err)?;
             }
             Ok::<(), &'static str>(())
@@ -390,18 +398,32 @@ impl ExtraService {
             revoke_if_collecting("配置已变更且无法清除旧授权")?;
             return Err(REAUTHORIZE);
         }
+        let ensure_current = || {
+            if !current(profile, id, revision) {
+                if !same_request(profile, id, &rev) {
+                    revoke_if_collecting("配置已变更且无法清除旧授权")?;
+                }
+                return Err("配置已更新，本次结果不再使用");
+            }
+            Ok(())
+        };
+        let finish = |reply: Result<Value, Failure>| {
+            ensure_current()?;
+            let Some((minutes, _)) = collect else {
+                return reply.map_err(|e| e.message());
+            };
+            self.history.resolve(profile, &s, &row, minutes, reply)
+        };
         // Resolve every time; comparison and TLS pinning both use this snapshot.
-        let end = endpoint(&s).await?;
+        let end = match endpoint(&s).await {
+            Ok(end) => end,
+            Err(e) => return finish(Err(e)),
+        };
         let Some(key) = credential(&row, &rev, Some(&end.fingerprint)) else {
             revoke_if_collecting("网络已变更且无法清除旧授权")?;
             return Err(REAUTHORIZE);
         };
-        if !current(profile, id, revision) {
-            if !same_request(profile, id, &rev) {
-                revoke_if_collecting("配置已变更且无法清除旧授权")?;
-            }
-            return Err("配置已更新，本次结果不再使用");
-        }
+        ensure_current()?;
         let header = Zeroizing::new(format!("{}{key}", s.prefix));
         let mut header =
             reqwest::header::HeaderValue::from_str(&header).map_err(|_| "Key 格式无效")?;
@@ -427,10 +449,10 @@ impl ExtraService {
                     .build()
                     .map_err(|_| "供应商连接不可用")?
                     .get(end.url.clone());
-                if s.loopback && manual {
+                if s.loopback && collect.is_some_and(|(_, manual)| manual) {
                     request = request.header("Cache-Control", "no-cache");
                 }
-                providers::fetch_with_encoding_policy(
+                providers::fetch_json(
                     request
                         .header(s.header, header)
                         .header("Accept", "application/json")
@@ -440,21 +462,20 @@ impl ExtraService {
                 .await
             }
         };
-        if !current(profile, id, revision) {
-            if !same_request(profile, id, &rev) {
-                revoke_if_collecting("配置已变更且无法清除旧授权")?;
-            }
-            return Err("配置已更新，本次结果不再使用");
-        }
-        let response = response?;
+        finish(response.and_then(|response| {
+            Self::normalize(&s, &response, key).map_err(Failure::Stop)
+        }))
+    }
+
+    fn normalize(s: &Source<'_>, response: &Value, key: &str) -> Result<Value, &'static str> {
         let now = providers::clock();
         let (sampled_at, stale) = if s.loopback {
-            local_sample_time(&response, now)?
+            local_sample_time(response, now)?
         } else {
             (now, false)
         };
         // Relative resets belong to the measurement, not the time we read the cache.
-        let mut data = s.map(&response, sampled_at)?;
+        let mut data = s.map(response, sampled_at)?;
         // Only these labels originate in the untrusted response; never echo an
         // accidentally reflected credential in them. Leave fixed window IDs alone.
         let redact = |r: &mut Value| {
@@ -487,7 +508,7 @@ impl ExtraService {
         }
         let mut result = json!({"source":s.meta(),"provider":provider});
         if s.loopback {
-            if let Some(rows) = local_history(&response, &result["provider"]) {
+            if let Some(rows) = local_history(response, &result["provider"]) {
                 result["samples"] = Value::Array(rows);
             }
         }
@@ -511,6 +532,28 @@ fn local_sample_time(response: &Value, now: u64) -> Result<(u64, bool), &'static
     Ok((at, stale))
 }
 
+// A local history can be a regular rollup, independent of the desktop poll.
+// Require repeated evidence for one grid. An isolated gap cannot set the
+// schedule, and the partial interval to the live reading is never a vote.
+pub(crate) fn history_step(points: &[Value]) -> Option<u64> {
+    let gaps = points.windows(2).map(|pair| {
+        pair[1]["timestampMs"].as_u64()?.checked_sub(pair[0]["timestampMs"].as_u64()?)
+    });
+    let step = gaps.clone().min()??;
+    if !(60_000..=3_600_000).contains(&step) {
+        return None;
+    }
+    let mut regular = 0;
+    for gap in gaps {
+        let gap = gap?;
+        if gap % step != 0 {
+            return None;
+        }
+        regular += usize::from(gap == step);
+    }
+    (regular >= 4 && regular * 2 > points.len() - 1).then_some(step)
+}
+
 // Only numeric, in-cycle observations can enter the native chart cache.
 // Fall back to polling history if the optional series is malformed.
 fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
@@ -527,8 +570,6 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
     }
     let mut rows = Vec::with_capacity(points.len() + 1);
     let mut earliest = start;
-    // Elapsed time is not a sampling schedule. A missed poll must not
-    // widen its own gap threshold. None uses the app's configured interval.
     let interval = match response.get("sampleIntervalMs") {
         Some(v) => Some(v.as_u64().filter(|i| (1..=3_600_000).contains(i))?),
         None => None,
@@ -543,6 +584,13 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
         rows.push(json!({"timestampMs":time,"sampleIntervalMs":interval,
             "data":{"windows":[meter]}}));
     }
+    let interval = interval.or_else(|| {
+        let step = history_step(&rows)?;
+        for row in &mut rows {
+            row["sampleIntervalMs"] = json!(step);
+        }
+        Some(step)
+    });
     rows.push(json!({"timestampMs":now,"sampleIntervalMs":interval,
         "data":{"windows":[window]}}));
     Some(rows)
@@ -569,6 +617,28 @@ mod tests {
                     json!({"sampledAtMs":101})] {
             assert!(local_sample_time(&bad, 100).is_err());
         }
+    }
+
+    #[test]
+    fn imported_rollup_keeps_real_gaps_and_ignores_the_partial_live_interval() {
+        let step = 1_800_000u64;
+        let at = 8 * step + 60_000;
+        let provider = json!({"dataAt":at,"data":{"windows":[{"id":"primary",
+            "periodMs":10 * step,"resetAt":10 * step,"usedPercent":9}]}});
+        let mut response = json!({"usageHistory":[[0,0],[step,1],[2*step,2],[3*step,3],
+            [6*step,6],[7*step,7],[8*step,8]]});
+        let rows = local_history(&response, &provider).unwrap();
+        assert!(rows.iter().all(|r| r["sampleIntervalMs"] == step));
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[4]["timestampMs"], 6 * step);
+        response["sampleIntervalMs"] = json!(300_000);
+        let rows = local_history(&response, &provider).unwrap();
+        assert!(rows.iter().all(|r| r["sampleIntervalMs"] == 300_000));
+        assert_eq!(history_step(&rows[..2]), None);
+        response.as_object_mut().unwrap().remove("sampleIntervalMs");
+        response["usageHistory"][3][0] = json!(3 * step + 1);
+        let rows = local_history(&response, &provider).unwrap();
+        assert!(rows.iter().all(|r| r["sampleIntervalMs"].is_null()));
     }
 
     #[test]

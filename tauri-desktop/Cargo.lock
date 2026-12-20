@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "quota-deck-tauri"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "chrono",
  "libc",
@@ -2576,6 +2576,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-runtime",
  "windows-sys 0.61.2",
  "zeroize",
 ]
