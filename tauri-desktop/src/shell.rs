@@ -213,7 +213,9 @@ fn tray(app: &App) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
-    let tray = builder
+    // Tauri owns a registered handle. A second app-state reference would outlive
+    // tray cleanup and leave the icon in Explorer after the event loop exits.
+    builder
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show(app),
             "refresh" => {
@@ -239,8 +241,6 @@ fn tray(app: &App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    // Store the handle; dropping the last reference removes the tray icon.
-    app.manage(tray);
     Ok(())
 }
 
@@ -283,7 +283,8 @@ pub fn setup(app: &mut App) {
         }
     });
     #[cfg(any(windows, target_os = "macos"))]
-    let can_hide = tray(app).is_ok();
+    // Package checks run beside real sessions and must not register a tray icon.
+    let can_hide = !smoke() && tray(app).is_ok();
     #[cfg(not(any(windows, target_os = "macos")))]
     let can_hide = false;
     let observed = window.clone();
