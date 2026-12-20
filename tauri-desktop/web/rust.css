@@ -219,6 +219,15 @@ body[data-theme=light] .target-pace {color:#936115}
 .chart-gap-edge {stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
 .chart-recommended {stroke-opacity:.85;stroke-linejoin:round}
 .provider-card.dragging {position:relative;z-index:5;will-change:transform}
+
+.money-window .window-head, .money-window .chart-caption, .money-window .chart-dates {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.money-amount { font-variant-numeric: tabular-nums; }
+.money-window .money-point { stroke-width: 5px; }
+.money-window .chart-value, .money-window .chart-dates { color: var(--muted); }
+
 /* Confirmed cycle boundaries live on the time axis, not on the balance line. */
 .chart-reset.event-cycle::after {
   background: transparent;
