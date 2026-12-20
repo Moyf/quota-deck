@@ -20,7 +20,18 @@
 }
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
 .settings .app-actions [data-key="inherit"] {margin-right:auto}
+.settings .row.actions [data-key="weeklyReport"] {margin-inline-start:auto}
 .settings .provider-info .actions {justify-content:flex-end}
+.settings .codex-actions {display:flex;margin-inline-start:auto;align-items:center;gap:8px;justify-content:flex-end}
+.settings .codex-actions .action {min-width:calc(4em + 20px)}
+.settings .codex-actions .tibo-profile {
+  /* Override the 48px minimum for full-row [data-destination] links. */
+  display:grid;place-items:center;width:28px;height:28px;min-width:0;min-height:0;padding:0;box-sizing:border-box
+}
+.settings .tibo-profile::before {
+  content:"";width:16px;height:16px;background:currentColor;
+  clip-path:path(evenodd, "M0 1H5.2L9.1 6.2L13.6 1H15.5L10 7.3L16 15H10.8L6.6 9.5L1.9 15H0L5.7 8.4Z M2.7 2.3L11.5 13.7H13.3L4.5 2.3Z")
+}
 .settings dialog[data-kind="editor"] h3 {font-size:14px;margin:16px 0 8px}
 .settings dialog[data-kind="editor"] label:has(> input[type="checkbox"]) {
   display:flex;width:fit-content;min-height:24px;cursor:pointer;
@@ -130,15 +141,15 @@
 .settings-notice {position:fixed;bottom:12px;left:5%;right:5%;text-align:center;background:rgb(var(--panel-rgb));padding:10px;border:1px solid var(--card-border);border-radius:10px}
 
 .week-nav {
-  display:inline-grid;grid-template-columns:1.35em minmax(2.85em,auto) 1.35em;
+  display:inline-grid;font-size:.78em;grid-template-columns:24px minmax(3em,auto) 24px;
   align-items:center;text-align:center;align-self:center;white-space:nowrap
 }
 .week-nav button {
-  display:grid;place-items:center;width:1.35em;height:1.35em;border:0;border-radius:4px;
+  display:grid;place-items:center;width:24px;height:24px;border:0;border-radius:4px;
   padding:0;background:transparent;color:inherit;font:inherit;cursor:pointer
 }
 .week-nav button::before {
-  content:'';width:.38em;height:.38em;border:solid currentColor;border-width:0 1.6px 1.6px 0
+  content:'';width:4px;height:4px;border:solid currentColor;border-width:0 1px 1px 0
 }
 .week-older::before {transform:translateX(12%) rotate(135deg)}
 .week-newer::before {transform:translateX(-12%) rotate(-45deg)}
@@ -146,6 +157,22 @@
 .week-nav button:enabled:hover {color:var(--foreground);background:rgb(var(--ink-rgb) / .1)}
 .week-nav button:focus-visible {outline:1px solid var(--green);outline-offset:-1px}
 .window-head:has(.week-nav) {align-items:center;flex-wrap:wrap;row-gap:3px}
+/* Equal side tracks keep the endpoint centered on the plot, even without navigation. */
+.window[data-early-week] .window-head {
+  display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+  align-items:center;gap:0;container-type:inline-size
+}
+.window-head .window-label {grid-area:1 / 1;justify-self:start}
+.window[data-early-week] .window-label:not(.week-nav) {font-size:1em;white-space:nowrap}
+.window-head .week-switch {grid-area:1 / 2;justify-self:center}
+.window[data-early-week] .window-percent {grid-area:1 / 3;justify-self:end}
+@container (max-width:calc(11em + 102px)) {
+  .window-head .week-switch {grid-area:2 / 1 / auto / -1}
+}
+@container (max-width:calc(17em + 102px)) {
+  .window-head:lang(en) .week-switch {grid-area:2 / 1 / auto / -1}
+  .window-head:lang(en) .week-switch button {white-space:normal;overflow-wrap:anywhere}
+}
 .window-last-week .week-nav {align-self:flex-start}
 .window-next-week .week-expiry-summary {color:var(--muted);font-size:.82em}
 .window-next-week .bar-row {margin-top:3px}
@@ -163,7 +190,7 @@
 .window-meta.early span {font-size:var(--fit-size, inherit)}
 #early-editor {
   margin:auto;
-  width:min(330px,96vw);
+  width:min(380px,96vw);
   max-height:98vh;
   padding:14px;
   background:rgb(var(--tooltip-rgb));
@@ -174,7 +201,7 @@
   font-size:14px;
 }
 body[data-theme='light'] #early-editor {color-scheme:light}
-#early-editor::backdrop {background:rgb(0 0 0 / .45)}
+#early-editor::backdrop {background:transparent}
 #early-editor form {display:grid; gap:8px; grid-template-columns:minmax(0,1fr)}
 #early-editor output {color:var(--muted);font-size:12px}
 #early-editor form div {display:flex;gap:8px;justify-content:flex-end}
@@ -182,7 +209,10 @@ body[data-theme='light'] #early-editor {color-scheme:light}
   min-width:0; border:1px solid var(--card-border-hover); border-radius:6px;
   font:inherit; padding:4px 8px; color:inherit; background:var(--chip)
 }
-#early-editor option {background:rgb(var(--tooltip-rgb))}
+#early-editor :is(optgroup,option) {background:rgb(var(--tooltip-rgb))}
+@media (max-width:365px) {
+  #early-editor select {font-size:12px;padding-inline:4px}
+}
 #early-editor button {cursor:pointer}
 #early-editor button[type=submit] {color:var(--early-time)}
 #early-editor button:disabled {opacity:.5;cursor:default}
@@ -212,4 +242,28 @@ body[data-theme=light] .target-pace {color:#936115}
   background: transparent;
   border: 1px solid currentColor;
   box-sizing: border-box;
+}
+
+/* Keep the gain stroke on its sample. The lower diamond is its solid head. */
+.chart-reset.event-pair {
+  width: 16px;
+  padding-block: 8px;
+  margin-top: -8px;
+  z-index: 2;
+}
+.chart-reset.event-pair::before { top: 8px; bottom: 8px; }
+.chart-reset.event-pair::after {
+  top: 9.5px;
+  left: calc(50% - 1.5px);
+  /* After the 45deg rotation, the ring sits 3px to the right of the solid. */
+  box-shadow:
+    0 0 0 1px rgb(var(--panel-rgb)),
+    2.121px -2.129px 0 -1px rgb(var(--panel-rgb)),
+    2.121px -2.129px currentColor,
+    2.121px -2.129px 0 1px rgb(var(--panel-rgb));
+}
+.chart-reset.event-pair:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: 1px;
+  border-radius: 4px;
 }

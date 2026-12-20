@@ -37,12 +37,13 @@
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
     edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
     weeklyDepth:0, previewNextWeek:false,
+    showWeekNav:saved.showWeekNav===true, showWeekEndpoint:saved.showWeekEndpoint===true,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
     intervalMinutes: Number.isInteger(saved.intervalMinutes) ? Math.max(1, Math.min(60, saved.intervalMinutes)) : 5,
     preferences: normalizePreferences({...storedPreferences,visible:initialVisible}), providers:{},
-    fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
+    fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null, settingsNotice:null,
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
@@ -169,6 +170,7 @@
       earlyResets:early.serialize(),
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       edgeReverse:state.edgeReverse,edgePower:state.edgePower,
+      showWeekNav:state.showWeekNav,showWeekEndpoint:state.showWeekEndpoint,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
@@ -179,7 +181,7 @@
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
     const result=structuredClone(state)
-    result.earlyResetAt = early.current()?.at ?? null
+    result.earlyResetAt = early.inWeek()?.at ?? null
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
     for(const source of knownSources) {
@@ -193,7 +195,7 @@
     return result
   }
   function emit() {
-    const notices=[state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
+    const notices=[state.settingsNotice,state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
     note.hidden = !notices.length
     note.textContent = notices.join(' · ')
     // A page rendering failure must not turn a successful refresh into a
@@ -408,35 +410,6 @@
     persisted()
     emit()
   }
-  function inheritDisplay(saved) {
-    const received = saved?.preferences
-    state.previewNextWeek = false
-    weeklyOffset = 0
-    if (!received || typeof received !== 'object') return
-    const order = received.order
-    const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
-    if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
-    state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
-    if(received.showRecommended===false)mode="off"
-    else if(received.predictRate===true)mode="advanced"
-    else if(mode==="off")mode="daily"
-    if (validLength(saved.edgeLength)) state.edgeLength=saved.edgeLength
-    if (typeof saved.edgeAutoHide==='boolean') {
-      state.edgeAutoHide=saved.edgeAutoHide
-      void dock('configure')
-    }
-    if (typeof saved.locked === 'boolean') state.locked = saved.locked
-    if (state.locked) pendingMove=null
-    if (typeof saved.alwaysOnTop === 'boolean') {
-      state.alwaysOnTop = saved.alwaysOnTop
-      doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
-    }
-    if ([1,2,5,10,15,30,60].includes(saved.intervalMinutes)) state.intervalMinutes = saved.intervalMinutes
-    persisted()
-    updatePlots()
-    schedule()
-    emit()
-  }
   // Only non-secret view preferences and display status cross to the settings WebView.
   const send=(type,value)=>channel?.postMessage({type,value})
   const shell=action=>invoke('widget_action',{action}).catch(()=>send('notice','操作未完成，请检查本机权限'))
@@ -455,11 +428,21 @@
       {...state.preferences,order:saved.preferences.order,visible:initialVisible,collapsed:saved.preferences.collapsed}:state.preferences,
       sources.map(x=>x.id))
   }
-  function open(id){
+  let openingSettings = null
+  async function open(id){
     pendingDialog=id||null
-    return invoke('open_settings').then(()=>{if(id)send('dialog',id)}).catch(()=>{
-      state.historyNotice='设置窗口无法打开';emit()
-    })
+    // Repeated clicks share one native creation request.
+    if(openingSettings)return openingSettings
+    openingSettings=invoke('open_settings').then(()=>{
+      if(state.settingsNotice){state.settingsNotice=null;emit()}
+      if(pendingDialog)send('dialog',pendingDialog)
+    },err=>{
+      pendingDialog=null
+      state.settingsNotice=typeof err?.settingsError==='string' && err.settingsError.trim()
+        ? err.settingsError : '无法打开设置：窗口请求失败，请重试或重启 Quota Deck'
+      emit()
+    }).finally(()=>{openingSettings=null})
+    return openingSettings
   }
   function setDisplay(source,key,value){
     const id=source.id
@@ -496,17 +479,26 @@
     emit()
   }
   function displayOption(key,value) {
-    if(!['balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
+    if(!['showWeekNav','showWeekEndpoint','balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
     const before=edgeLength()
     state[key]=value===true
+    if(key==='showWeekNav' && !state.showWeekNav) {
+      state.previewNextWeek=false
+      // Discard even a pending page request before hiding its return path.
+      if(weeklyOffset || state.charts.some(series=>series.lastWeek)) {
+        weeklyOffset=0
+        state.charts=state.charts.filter(series=>!series.lastWeek && !series.weekOffset)
+        void replot().then(emit)
+      }
+    }
     if(key==='edgeAutoHide'||(state.edgeAutoHide && before!==edgeLength()))void dock('configure')
     persisted()
     emit()
   }
-  async function weeklyReport(){
+  async function weeklyReport(exportDialog=false){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{week:weeklyOffset||1,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+      await invoke('open_weekly_report',{week:weeklyOffset||1,exportDialog,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
     } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
@@ -517,10 +509,6 @@
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
-      async inherit(){
-        try{inheritDisplay(await invoke('read_electron_display'))}
-        catch{send('notice','未找到可读的原版设置')}
-      },
       async test(source){
         try{
           await invoke('test_source',{id:source.id,revision:source.revision||''})
@@ -530,7 +518,7 @@
     })
   }
   function nativeItems(model) {
-    return model.items.filter(i=>!['inherit','balanceChart','rateChart'].includes(i.id)).map(item=>item.id==='window'?
+    return model.items.filter(i=>!['balanceChart','rateChart'].includes(i.id)).map(item=>item.children?.some(c=>c.settingsOnly)?
       {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
   }
   function publish(){
@@ -548,7 +536,7 @@
       if(Number.isFinite(w?.usedPercent)){
         value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
         const until=w.resetAt-Date.now()
-        const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.current()?.at
+        const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.inWeek()?.at
         if(earlyAt)value+='，'+window.earlyReset.text.countdown(earlyAt-Date.now())
         else if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
         if(p.error)value+='（沿用旧数据）'

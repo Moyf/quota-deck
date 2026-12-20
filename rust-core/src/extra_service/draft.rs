@@ -320,7 +320,9 @@ impl ExtraService {
                 list.remove(i);
             }
             Ok(Some(name))
-        })
+        })?;
+        self.history.forget(id);
+        Ok(())
     }
 }
 

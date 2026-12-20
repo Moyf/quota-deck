@@ -10,7 +10,7 @@ $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $oldDir = Join-Path $env:LOCALAPPDATA $old
 $newDir = Join-Path $env:LOCALAPPDATA $new
 $profileDir = Join-Path $env:LOCALAPPDATA 'io.github.moyf.quota-deck-rust\profile'
-$binary = 'quota-deck-tauri.exe'
+$binary = 'Quota Deck.exe'
 $links = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('DesktopDirectory'))
 $shell = New-Object -ComObject WScript.Shell
 
@@ -19,9 +19,9 @@ function Invoke-Setup([string]$File, [string]$Arguments = '/S') {
     if (!$p.WaitForExit(120000)) { $p.Kill($true); throw 'Installer timeout' }
     if ($p.ExitCode -ne 0) { throw "Installer exited $($p.ExitCode)" }
 }
-function Assert-Install([string]$Name, [string]$ExpectedVersion, [string]$Dir) {
+function Assert-Install([string]$Name, [string]$ExpectedVersion, [string]$Dir, [string]$binary = 'Quota Deck.exe') {
     $entry = Get-ItemProperty "$uninstall\$Name"
-    if ($entry.DisplayName -cne $Name -or $entry.DisplayVersion -ne $ExpectedVersion -or
+    if ($entry.DisplayName -cne $Name -or $entry.DisplayVersion -ne $ExpectedVersion -or $entry.MainBinaryName -cne $binary -or
         $entry.InstallLocation.Trim('"') -ne $Dir -or !(Test-Path "$Dir\$binary")) {
         throw "Wrong installation metadata: $Name $ExpectedVersion"
     }
@@ -48,7 +48,7 @@ if ((Get-FileHash $previous -Algorithm SHA256).Hash -ne '96e41f2f2fa6e6f931d31af
     throw 'Previous installer checksum mismatch'
 }
 Invoke-Setup $previous
-Assert-Install $old '0.5.1' $oldDir
+Assert-Install $old '0.5.1' $oldDir 'quota-deck-tauri.exe'
 New-Item -ItemType Directory $profileDir -Force | Out-Null
 $sentinels = @('quota-history.jsonl', 'codex-network.json')
 foreach ($file in $sentinels) { Set-Content "$profileDir\$file" '{}' -NoNewline }
@@ -104,3 +104,46 @@ Test-QuitCommand (Join-Path $oldDir $binary)
 # Avoid leaving a competing uninstall registration for the subsequent /D smoke.
 Invoke-Setup "$oldDir\uninstall.exe" "/S _?=$oldDir"
 if ((Test-Path "$uninstall\$new") -or (Test-Path "$oldDir\$binary")) { throw 'Removal failed' }
+
+# Simulate the previously registered executable and a separate Electron install.
+# The runner guard above is essential. Never synthesize these keys on a user's PC.
+$legacy = Join-Path $env:LOCALAPPDATA 'Programs\Quota Deck Tauri'
+$electron = Join-Path $env:LOCALAPPDATA 'Programs\Quota Deck'
+$manufacturer = 'HKCU:\Software\github\Quota Deck'
+foreach ($path in @($legacy, $electron, "$newDir\$binary", "$newDir\uninstall.exe")) {
+    if (Test-Path $path) { throw "Unexpected fixture destination: $path" }
+}
+New-Item -ItemType Directory $legacy, "$electron\resources" | Out-Null
+Set-Content "$electron\resources\app.asar" 'fixture'
+Set-Content "$electron\$binary" 'unchanged' -NoNewline
+Set-Content "$legacy\quota-deck-tauri.exe" 'previous'
+Set-Content "$legacy\uninstall.exe" 'previous'
+New-Item "$uninstall\$new" -Force | Out-Null
+New-Item $manufacturer -Force | Out-Null
+Set-Item $manufacturer -Value $legacy
+Set-ItemProperty "$uninstall\$new" MainBinaryName 'quota-deck-tauri.exe'
+Set-ItemProperty "$uninstall\$new" Publisher 'github'
+Set-ItemProperty "$uninstall\$new" InstallLocation ('"' + $legacy + '"')
+Set-ItemProperty "$uninstall\$new" UninstallString ('"' + $legacy + '\uninstall.exe"')
+foreach ($folder in $links) {
+    $shortcut = $shell.CreateShortcut("$folder\$new.lnk")
+    $shortcut.TargetPath = "$electron\$binary"
+    $shortcut.Save()
+}
+$conflict = Start-Process $Installer -ArgumentList "/S /D=$electron" -WindowStyle Hidden -Wait -PassThru
+if (!$conflict.ExitCode) { throw 'Accepted Electron installation directory' }
+Invoke-Setup $Installer
+$entry = Get-ItemProperty "$uninstall\$new"
+if ($entry.InstallLocation.Trim('"') -ne $newDir -or $entry.MainBinaryName -cne $binary -or
+    !(Test-Path "$newDir\$binary") -or (Get-Content "$electron\$binary" -Raw) -cne 'unchanged') {
+    throw 'Incorrect migration with Electron present'
+}
+$alternate = Join-Path $links[0] 'Quota Deck\Quota Deck.lnk'
+if ($shell.CreateShortcut($alternate).TargetPath -ne "$newDir\$binary") { throw 'Missing alternate shortcut' }
+Invoke-Setup "$newDir\uninstall.exe" "/S _?=$newDir"
+foreach ($folder in $links) {
+    if ($shell.CreateShortcut("$folder\$new.lnk").TargetPath -ne "$electron\$binary") {
+        throw 'Electron shortcut changed'
+    }
+}
+if (Test-Path $alternate) { throw 'Alternate shortcut left behind' }

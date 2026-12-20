@@ -138,6 +138,10 @@ impl Dataset {
             .and_then(|meter| meter.reset_at)
     }
 
+    pub fn stale_at(&self) -> Option<u64> {
+        self.provider.at.filter(|_| self.provider.stale)
+    }
+
     pub fn weekly_depth(&self) -> u8 {
         self.meters
             .iter()

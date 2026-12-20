@@ -58,30 +58,34 @@ impl Scope {
     }
 }
 
-struct CachedCodex {
-    scope: Scope,
-    provider: Value,
+pub(crate) struct Cached<S> {
+    pub(crate) scope: S,
+    pub(crate) provider: Value,
 }
 
+type CachedCodex = Cached<Scope>;
 static LAST_CODEX: Mutex<Option<CachedCodex>> = Mutex::new(None);
 
-fn stale_codex(
-    cache: &mut Option<CachedCodex>,
-    scope: Option<&Scope>,
+pub(crate) fn stale<S: PartialEq>(
+    cache: &mut Option<Cached<S>>,
+    scope: Option<&S>,
     error: &str,
 ) -> Option<Value> {
     if !scope.is_some_and(|scope| cache.as_ref().is_some_and(|last| last.scope == *scope)) {
         *cache = None;
         return None;
     }
-    let mut previous = cache.as_ref()?.provider.clone();
+    Some(mark_stale(cache.as_ref()?.provider.clone(), error))
+}
+
+pub(crate) fn mark_stale(mut previous: Value, error: &str) -> Value {
     previous["error"] = json!(format!("{error}；显示上次成功数据"));
     previous["stale"] = json!(true);
-    Some(previous)
+    previous
 }
 
 #[derive(Debug, PartialEq)]
-enum Failure {
+pub(crate) enum Failure {
     Retry(&'static str),
     Stale(&'static str),
     Cooldown(&'static str, u64),
@@ -89,7 +93,7 @@ enum Failure {
 }
 
 impl Failure {
-    fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         match *self {
             Self::Cooldown(message, _) => message,
             Self::Retry(message) | Self::Stale(message) | Self::Stop(message) => message,
@@ -236,7 +240,7 @@ pub async fn fetch_with_encoding_policy(
     fetch_json(req, identity_only).await.map_err(|e| e.message())
 }
 
-async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, Failure> {
+pub(crate) async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, Failure> {
     let resp = req.send().await.map_err(|e| {
         if e.is_timeout() || e.is_connect() || (e.is_request() && !e.is_builder()) {
             Failure::Retry("网络请求失败或超时")
@@ -247,8 +251,8 @@ async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, F
     checked_json(resp, identity_only).await
 }
 
-pub(crate) async fn tunnel_json(resp: reqwest::Response) -> Result<Value, &'static str> {
-    checked_json(resp, true).await.map_err(|e| e.message())
+pub(crate) async fn tunnel_json(resp: reqwest::Response) -> Result<Value, Failure> {
+    checked_json(resp, true).await
 }
 
 async fn checked_json(resp: reqwest::Response, identity_only: bool) -> Result<Value, Failure> {
@@ -536,7 +540,7 @@ fn recover_codex(
         }
         Err(e) => e.message(),
     };
-    let provider = stale_codex(&mut cache, scope.as_ref(), error)
+    let provider = stale(&mut cache, scope.as_ref(), error)
         .unwrap_or_else(|| sample(Err(error)));
 
     // A cold start can show scoped history, but it must not present a
@@ -585,7 +589,7 @@ mod tests {
     fn stale_keeps_old_sample_time_and_does_not_change_the_cached_success() {
         let mut cache = successful(scope("profile", "workspace", "member"));
         let identity = scope("profile", "workspace", "member");
-        let previous = stale_codex(&mut cache, Some(&identity), "网络请求失败或超时").unwrap();
+        let previous = stale(&mut cache, Some(&identity), "网络请求失败或超时").unwrap();
         assert_eq!(previous["dataAt"], 123456);
         assert_eq!(previous["stale"], true);
         assert!(previous["error"].as_str().unwrap().contains("上次成功"));
@@ -601,7 +605,7 @@ mod tests {
             Some(scope("other", "workspace", "member")),
         ] {
             let mut cache = successful(scope("profile", "workspace", "member"));
-            assert!(stale_codex(&mut cache, active.as_ref(), "网络请求失败或超时").is_none());
+            assert!(stale(&mut cache, active.as_ref(), "网络请求失败或超时").is_none());
             assert!(cache.is_none());
         }
     }

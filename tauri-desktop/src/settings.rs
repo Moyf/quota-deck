@@ -4,14 +4,104 @@ use quota_deck_rust::extra_service::{AuthHeader, ExtraService, SlotDraft, Suppli
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
-#[tauri::command]
-pub async fn open_settings(app: AppHandle) -> Result<(), &'static str> {
-    if let Some(w) = app.get_webview_window("settings") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        return w.set_focus().map_err(|_| "设置窗口不可用");
+#[cfg(windows)]
+pub(crate) struct StartupWebview(pub Option<String>);
+
+// Only send known descriptions, version numbers and numeric errors to the widget.
+// Raw platform messages may contain local profile paths or URLs.
+fn settings_error(stage: &str, err: tauri::Error) -> Value {
+    use tauri::Error::{self, Runtime};
+    use tauri_runtime::Error as Native;
+    let retry = "请重试，若仍失败请重启 Quota Deck";
+    let detail = match err {
+        Error::WindowLabelAlreadyExists(_) | Error::WebviewLabelAlreadyExists(_) => {
+            "设置窗口正在打开或关闭，请稍后重试".to_string()
+        }
+        Error::AssetNotFound(_) => "缺少设置页面文件，请重新安装 Quota Deck".to_string(),
+        Runtime(Native::WebviewRuntimeNotInstalled) if cfg!(windows) => {
+            "找不到 WebView2，请安装或修复 WebView2 运行时".to_string()
+        }
+        Runtime(Native::CreateWebview(inner)) => {
+            let engine = if cfg!(windows) { "WebView2" } else { "WebView" };
+            let mut reason = format!("{engine} 初始化失败");
+            if let Some(code) = inner
+                .to_string()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .find(|s| {
+                    s.len() == 10
+                        && s.starts_with("0x")
+                        && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                reason.push_str(&format!("（{code}）"));
+            }
+            format!("{reason}，请重启 Quota Deck 后重试")
+        }
+        Runtime(Native::CreateWindow) => format!("系统未能创建窗口，{retry}"),
+        Runtime(Native::WindowNotFound) => format!("窗口已关闭，{retry}"),
+        Runtime(
+            Native::FailedToSendMessage | Native::FailedToReceiveMessage | Native::EventLoopClosed,
+        ) => "窗口通信失败，请重启 Quota Deck".to_string(),
+        Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            "系统拒绝访问，请检查应用权限".to_string()
+        }
+        Error::Io(e) => e.raw_os_error().map_or_else(
+            || retry.to_string(),
+            |code| format!("系统错误 {code}，{retry}"),
+        ),
+        _ => retry.to_string(),
+    };
+    json!({"settingsError": format!("{stage}：{detail}")})
+}
+
+#[cfg(any(windows, test))]
+fn version_change(start: Option<&str>, now: Option<&str>) -> Option<String> {
+    let valid = |s: &&str| {
+        s.len() <= 32
+            && s.split('.').count() == 4
+            && s.split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let (a, b) = (start.filter(valid)?, now.filter(valid)?);
+    (a != b).then(|| format!("WebView2 版本已变化（{a} → {b}）"))
+}
+
+fn create_error(_app: &AppHandle, err: tauri::Error) -> Value {
+    #[cfg(windows)]
+    if matches!(
+        &err,
+        tauri::Error::Runtime(
+            tauri_runtime::Error::CreateWebview(_) | tauri_runtime::Error::CreateWindow
+        )
+    ) {
+        let startup = _app.state::<StartupWebview>();
+        if let Some(change) = version_change(
+            startup.0.as_deref(),
+            tauri::webview_version().ok().as_deref(),
+        ) {
+            return settings_error(&format!("设置窗口创建失败，{change}"), err);
+        }
     }
-    let main = app.get_webview_window("main").ok_or("主窗口不可用")?;
+    settings_error("设置窗口创建失败", err)
+}
+
+fn show_settings(w: &tauri::WebviewWindow) -> Result<(), Value> {
+    w.show()
+        .map_err(|e| settings_error("设置窗口显示失败", e))?;
+    w.set_focus()
+        .map_err(|e| settings_error("设置窗口已显示，但无法置前", e))
+}
+
+#[tauri::command]
+pub async fn open_settings(app: AppHandle) -> Result<(), Value> {
+    if let Some(w) = app.get_webview_window("settings") {
+        w.unminimize()
+            .map_err(|e| settings_error("设置窗口还原失败", e))?;
+        return show_settings(&w);
+    }
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| json!({"settingsError": "无法打开设置：找不到主窗口，请重启 Quota Deck"}))?;
     crate::dock::expand(&main);
     let popup =
         WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
@@ -24,9 +114,9 @@ pub async fn open_settings(app: AppHandle) -> Result<(), &'static str> {
             .maximizable(false)
             .skip_taskbar(true)
             .parent(&main)
-            .map_err(|_| "无法绑定主窗口")?
+            .map_err(|e| settings_error("设置窗口绑定主窗口失败", e))?
             .build()
-            .map_err(|_| "无法打开设置")?;
+            .map_err(|e| create_error(&app, e))?;
     if let (Ok(Some(m)), Ok(p), Ok(s)) = (
         main.current_monitor(),
         main.outer_position(),
@@ -56,9 +146,7 @@ pub async fn open_settings(app: AppHandle) -> Result<(), &'static str> {
             let _ = shell::save(&handle);
         }
     });
-    popup.show().map_err(|_| "无法显示设置")?;
-    let _ = popup.set_focus();
-    Ok(())
+    show_settings(&popup)
 }
 
 // The editor exchanges only the fields supported by the shared lossless draft.
@@ -202,7 +290,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
         }
         "quit" => shell::quit(&app),
         #[cfg(any(windows, target_os = "macos"))]
-        "app" | "data" | "config" | "github" | "glm" => {
+        "app" | "data" | "config" | "github" | "glm" | "tibo" => {
             #[cfg(windows)]
             use windows_sys::Win32::UI::{
                 Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
@@ -210,6 +298,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
             let target = match action.as_str() {
                 "glm" => std::path::PathBuf::from("https://www.bigmodel.cn/"),
                 "github" => std::path::PathBuf::from("https://github.com/Moyf/quota-deck"),
+                "tibo" => std::path::PathBuf::from("https://x.com/thsottiaux"),
                 "app" => std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|p| p.to_owned()))
@@ -336,6 +425,31 @@ pub async fn sync_tray(app: AppHandle, items: Vec<Value>, summary: String) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_errors_only_expose_safe_details() {
+        let inner = std::io::Error::other("WebView2 error: private-profile (0x8007139F)");
+        let err = tauri::Error::Runtime(tauri_runtime::Error::CreateWebview(Box::new(inner)));
+        let msg = settings_error("设置窗口创建失败", err);
+        let text = msg["settingsError"].as_str().unwrap();
+        assert!(text.contains("创建失败") && text.contains("0x8007139F") && text.contains("重启"));
+        assert!(!text.contains("private-profile"));
+        let e = tauri::Error::WindowLabelAlreadyExists("secret".into());
+        let msg = settings_error("设置窗口创建失败", e);
+        assert!(msg["settingsError"].as_str().unwrap().contains("稍后重试"));
+        assert!(!msg.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn version_change_requires_two_distinct_known_versions() {
+        let old = Some("158.0.1.0");
+        assert!(version_change(old, Some("159.0.2.0"))
+            .unwrap()
+            .contains("158.0.1.0 → 159.0.2.0"));
+        assert!(version_change(old, old).is_none());
+        assert!(version_change(None, old).is_none());
+        assert!(version_change(old, Some("invalid")).is_none());
+    }
 
     #[test]
     fn editor_round_trip_requires_explicit_window_removal() {

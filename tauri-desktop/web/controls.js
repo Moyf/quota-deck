@@ -5,6 +5,7 @@ window.quotaControls = function (host) {
   const { state:s, patch, displayFor, setDisplay, modes, setMode, open, shell, refresh, interval, top, lock }=host
   const { THEMES, CHART_HEIGHTS, DAILY_USAGE_MODES, FONT_SIZES, CARD_OPACITIES,
     TUNING_RANGES, APPEARANCE_RANGES, appearanceValues }=window.QdPrefs
+  const en = /^en/i.test(window.document?.documentElement?.lang)
   const actions=new Map()
   const item=(id,label,fn,enabled=true)=>{ if(enabled) actions.set(id,fn); return {key:id,id,label,enabled} }
   const group=(id,label,children)=>({id,label,children,enabled:true})
@@ -31,20 +32,26 @@ window.quotaControls = function (host) {
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
-  const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
+  const notices=[s.settingsNotice,s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
   for(const [id,label] of [['glm','GLM'],['codex','Codex']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
     notices.push(label+'：'+(error.length>48?error.slice(0,48)+'…':error))
   }
+  const reportEnabled=!s.disconnected&&!s.refreshing&&host.hasSnapshot
   const items=[
     s.disconnected?{...item('connect','连接',host.connect,!s.demo&&!s.refreshing),id:'refresh'}:
       item('refresh','立即刷新',refresh,!s.refreshing),
     group('interval','刷新间隔',radios('interval',Object.fromEntries([1,5,10,30].map(n=>[n,n+' 分钟'])),s.intervalMinutes,id=>interval(Number(id)))),
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
-    group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
+    group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),
+      group('weeklyView',en?'Week view endpoint':'周视图终点',radios('weeklyView',
+        en?{week:'End of week',untilExpiry:'Before reset credit expires'}:{week:'整周结束',untilExpiry:'重置券前'},s.weeklyView,host.weeklyView)),
+      check('showWeekNav',en?'Show week navigation':'显示周视图切换',s.showWeekNav,()=>host.displayOption('showWeekNav',!s.showWeekNav)),
+      check('showWeekEndpoint',en?'Show week endpoint':'显示周视图终点',s.showWeekEndpoint,()=>host.displayOption('showWeekEndpoint',!s.showWeekEndpoint)),
       ...host.early.actions(item,()=>shell('show')),
-      item('weeklyReport','用量历史与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
+      item('weeklyReport','用量历史与导出…',()=>host.weeklyReport(false),reportEnabled),
+      {...item('weeklyExport','导出',()=>host.weeklyReport(true),reportEnabled),settingsOnly:true}]),
     group('extra','额外供应商',[
       group('provider-codex','OpenAI Codex',[
         {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
@@ -111,7 +118,6 @@ window.quotaControls = function (host) {
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
     item('addSource','新增供应商',()=>open('@new')),
-    item('inherit','沿用原版显示设置',host.inherit),
     item('settings','设置…',()=>open()),
     ...notices.map(label=>({label,enabled:false})),
     item('hide','隐藏窗口',()=>shell('hide')),

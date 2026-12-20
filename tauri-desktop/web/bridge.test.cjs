@@ -10,11 +10,11 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
-function earlyFixture(now=Date.UTC(2026,11,19,10)) {
+function earlyFixture(now=Date.UTC(2026,11,19,10), globals={}) {
   const timers=new Map(), module={exports:{}}
   const clock={now}
   vm.runInNewContext(read('web/early-reset.js'),{
-    module, Date:class extends Date {static now(){return clock.now}},
+    ...globals, module, Date:class extends Date {static now(){return clock.now}},
     setTimeout:(fn,ms)=>{timers.set(fn,ms);return fn},clearTimeout:fn=>timers.delete(fn),
     window:{QuotaFormat:require('../../desktop/quota-format.js')}
   })
@@ -27,7 +27,8 @@ test('early reset resolves local, regional and fixed offsets on the target date'
     ['America/Los_Angeles','2026-07-20T08:00','2026-07-20T15:00'],
     ['America/New_York','2026-07-20T08:00','2026-07-20T12:00'],
     ['UTC+05:45','2026-12-20T00:00','2026-12-19T18:15'],
-    ['UTC-08:00','2026-07-20T23:00','2026-07-21T07:00']
+    ['UTC-08:00','2026-12-20T08:00','2026-12-20T16:00'],
+    ['UTC-08:00','2026-07-20T08:00','2026-07-20T16:00']
   ]) {
     const at=Date.parse(utc+'Z')
     assert.deepEqual([...candidates(input,zone)],[at])
@@ -39,6 +40,116 @@ test('early reset resolves local, regional and fixed offsets on the target date'
   assert.equal(strings.zh.countdown(14*HOUR),'14小时00分后提前重置')
   assert.equal(strings.en.countdown(14*HOUR),'Early reset in 14h 00m')
 })
+test('early reset zone labels follow the entered date and the selected fall occurrence',()=>{
+  const {regionOption,candidates}=earlyFixture()
+  const zoneLabel=(...args)=>regionOption(...args).label
+  const winter='2026-12-20T08:00',summer='2026-07-20T08:00',pacific='America/Los_Angeles'
+  assert.equal(zoneLabel(pacific,winter),'太平洋标准时间（PST，UTC-8）')
+  assert.match(zoneLabel(pacific,summer),/（PDT，UTC-7）$/)
+  for (const [region,dec,jul] of [
+    ['America/New_York','EST，UTC-5','EDT，UTC-4'],
+    ['America/Chicago','CST，UTC-6','CDT，UTC-5'],
+    ['America/Denver','MST，UTC-7','MDT，UTC-6'],
+    ['Europe/London','GMT，UTC+0','BST，UTC+1'],
+    ['Europe/Berlin','CET，UTC+1','CEST，UTC+2'],
+    ['Asia/Shanghai','CST，UTC+8'],['Asia/Tokyo','JST，UTC+9'],['Asia/Kolkata','IST，UTC+5:30'],
+    ['Australia/Sydney','AEDT，UTC+11','AEST，UTC+10'],
+    ['Pacific/Auckland','NZDT，UTC+13','NZST，UTC+12'],
+    ['America/St_Johns','NST，UTC-3:30','NDT，UTC-2:30'],
+    ['Asia/Hong_Kong','HKT，UTC+8'],['Asia/Seoul','KST，UTC+9'],['Asia/Kathmandu','NPT，UTC+5:45']
+  ]) {
+    assert.ok(zoneLabel(region,winter).endsWith('（'+dec+'）'))
+    assert.ok(zoneLabel(region,summer).endsWith('（'+(jul || dec)+'）'))
+  }
+  const fold='2026-11-01T01:30'
+  const [first,second]=candidates(fold,pacific)
+  assert.match(zoneLabel(pacific,fold),/PDT \/ PST/)
+  assert.match(zoneLabel(pacific,fold,String(first)),/PDT，UTC-7/)
+  assert.match(zoneLabel(pacific,fold,second),/PST，UTC-8/)
+  assert.doesNotMatch(zoneLabel(pacific,'2026-03-08T02:30'),/PST|PDT/)
+  assert.match(zoneLabel('local',winter),/^本机时区/)
+})
+test('regional time zones keep local first and follow numeric offsets at the entered time',()=>{
+  const {sortedRegions,candidates}=earlyFixture()
+  function ordered(value,selected) {
+    const [local,...options]=sortedRegions(value,'America/Los_Angeles',selected)
+    assert.equal(local.zone,'local')
+    assert.equal(options[0].zone,'Pacific/Honolulu')
+    assert.equal(options.at(-1).zone,'Pacific/Auckland')
+    assert.ok(options.every((o,i)=>!i || o.minutes>=options[i-1].minutes))
+    return options
+  }
+  const winter=ordered('2026-12-20T08:00'), summer=ordered('2026-07-20T08:00')
+  assert.ok(winter.findIndex(o=>o.zone==='Asia/Kolkata')<winter.findIndex(o=>o.zone==='Asia/Kathmandu'))
+  assert.equal(winter.find(o=>o.zone==='America/Los_Angeles').minutes,-480)
+  assert.equal(summer.find(o=>o.zone==='America/Los_Angeles').minutes,-420)
+  ordered('2026-03-08T02:30')
+  const fold='2026-11-01T01:30'
+  const second=candidates(fold,'America/Los_Angeles')[1]
+  assert.equal(ordered(fold,second).find(o=>o.zone==='America/Los_Angeles').minutes,-480)
+})
+test('fixed offsets keep their UTC values and identify common aliases independently of DST',()=>{
+  const {fixedLabel}=earlyFixture()
+  assert.match(fixedLabel('UTC-08:00'),/PST/)
+  assert.match(fixedLabel('UTC-07:00'),/PDT/)
+  assert.match(fixedLabel('UTC+08:00'),/CST\(中\)/)
+  assert.match(fixedLabel('UTC-06:00'),/CST\(美\)/)
+  assert.match(fixedLabel('UTC+05:30'),/IST/)
+  assert.match(fixedLabel('UTC'),/GMT/)
+  assert.equal(fixedLabel('UTC+00:15'),'UTC+00:15')
+})
+test('early reset editor adds and edits PST and preserves saved offsets',()=>{
+  const options=[],output={},time={},fold={replaceChildren(){}}
+  const zone={children:options,insertBefore(o,b){options.splice(options.indexOf(o),1);options.splice(options.indexOf(b),0,o)},add:option=>options.push(option)}
+  for(const field of [zone,time,fold]) field.setAttribute=()=>{}
+  const form={elements:{zone,time,fold},querySelector:key=>key==='output'?output:{}}
+  const document={body:{append(){}},getElementById:()=>null,
+    createElement:()=>({querySelector:()=>form,addEventListener(){},showModal(){},close(){}})}
+  const now=Date.UTC(2026,6,19),end=now+72*HOUR,id='a'.repeat(64)
+  const {create,wall,strings}=earlyFixture(now,{document,Option:class {
+    constructor(text,value){Object.assign(this,{text,value})}
+  }})
+  assert.equal(strings.en.pst,'PST (Tibo time zone)')
+  function open(source){
+    options.length=0
+    source.bind(id,{windows:[{periodMs:168*HOUR,resetAt:end}]})
+    source.actions((key,label,click)=>click,()=>{})[0]()
+    const visible=options.filter(o=>!o.hidden)
+    assert.deepEqual(visible.slice(0,2).map(o=>o.text),['本机时区','PST（Tibo 时区）'])
+    assert.ok(visible.length>10)
+    assert.match(visible.find(o=>o.value==='America/Los_Angeles').text,/^洛杉矶/)
+    assert.match(visible.find(o=>o.value==='Asia/Shanghai').text,/^上海/)
+    assert.ok(visible.slice(2).every(o=>o.value.includes('/')))
+  }
+  const save=()=>form.onsubmit({preventDefault(){}})
+  const source=create({},()=>{})
+  open(source)
+  assert.equal(zone.value,'local')
+  zone.value=options[1].value
+  time.value='2026-07-20T08:00'
+  time.oninput()
+  const at=Date.UTC(2026,6,20,16)
+  assert.equal(output.textContent,'本地 '+wall(at,'local').replace('T',' '))
+  save()
+  assert.deepEqual({...source.current()},{at,zone:'UTC-08:00'})
+  open(source)
+  assert.equal(zone.value,options[1].value)
+  time.value='2026-07-20T09:00'
+  save()
+  assert.equal(source.current().at,at+HOUR)
+  const entry={at,end,zone:'UTC+05:45'}
+  const legacy=create({[id]:entry},()=>{})
+  open(legacy)
+  assert.equal(options.at(-1).value,entry.zone)
+  assert.equal(time.value,'2026-07-20T21:45')
+  save()
+  assert.deepEqual({...legacy.current()},{at,zone:entry.zone})
+  open(legacy)
+  time.value='2026-07-30T08:00'
+  save()
+  assert.equal(legacy.current().at,Date.UTC(2026,6,30,2,15))
+  assert.equal(legacy.inWeek(),null)
+})
 test('early reset rejects invalid dates and spring gaps, preserves both fall occurrences',()=>{
   const {candidates}=earlyFixture()
   assert.equal(candidates('2026-02-30T08:00','UTC').length,0)
@@ -46,37 +157,87 @@ test('early reset rejects invalid dates and spring gaps, preserves both fall occ
   assert.deepEqual([...candidates('2026-11-01T01:30','America/New_York')],
     [Date.UTC(2026,10,1,5,30),Date.UTC(2026,10,1,6,30)])
 })
-test('early reset restores only the matching member and week, expires and can be removed',()=>{
-  const {create,clock,timers,valid}=earlyFixture()
-  const a='a'.repeat(64),b='b'.repeat(64),end=clock.now+3*24*HOUR
-  const data={windows:[{periodMs:7*24*HOUR,resetAt:end}]}
-  const entry={end,at:clock.now+14*HOUR,zone:'America/New_York'}
-  for (const at of [clock.now,clock.now-1,end,end+1,NaN]) assert.equal(valid({...entry,at},end,clock.now),false)
-  assert.equal(valid({...entry,zone:'bad'},end,clock.now),false)
-  const source=create({[a]:entry},()=>{})
-  const restored=create(JSON.parse(JSON.stringify(source.serialize())),()=>{})
-  restored.bind(a,data)
-  assert.deepEqual({...restored.current()},entry)
-  const menu=restored.actions((id,label,click)=>({id,click}),()=>{})
-  restored.bind(b,data)
-  assert.equal(restored.current(),null)
-  menu[1].click()
-  restored.bind(a,data)
-  assert.deepEqual({...restored.current()},entry)
-  restored.actions((id,label,click)=>({id,click}),()=>{})[1].click()
-  assert.equal(restored.current(),null)
-  source.bind(a,data)
-  assert.equal([...timers.values()][0],14*HOUR)
-  clock.now=entry.at
-  for(const cb of timers.keys())cb()
+test('early reset keeps legacy announcements across deadline changes, disconnection and restart',()=>{
+  const {create,clock}=earlyFixture()
+  const id='a'.repeat(64),end=clock.now+3*24*HOUR
+  const entry={at:clock.now+2*24*HOUR,zone:'local'}
+  const week=resetAt=>({windows:[{periodMs:168*HOUR,resetAt}]})
+  const source=create({[id]:{...entry,end}},()=>{})
+  for (const deadline of [end,end+1000,end-1000,end+2*24*HOUR]) {
+    source.bind(id,week(deadline))
+    assert.deepEqual({...source.inWeek()},entry)
+  }
+  for (const data of [undefined,week(entry.at),week(entry.at-HOUR)]) {
+    source.bind(id,data)
+    assert.equal(source.inWeek(),null)
+    assert.deepEqual({...source.current()},entry)
+    const menu=source.actions((id,label,click,enabled)=>({id,enabled}),()=>{})
+    assert.equal(menu[0].enabled,true)
+    assert.equal(menu[1].id,'earlyRemove')
+  }
+  source.bind(null)
   assert.equal(source.current(),null)
-  assert.equal(Object.keys(source.serialize()).length,0)
-  clock.now-=HOUR
-  const changed=create({[a]:entry},()=>{})
-  changed.bind(a,{windows:[{...data.windows[0],resetAt:end+HOUR}]})
-  assert.equal(changed.current(),null)
+  const saved=JSON.parse(JSON.stringify(source.serialize()))
+  assert.deepEqual(saved[id],entry)
+  clock.now=entry.at-HOUR
+  const restored=create(saved,()=>{})
+  restored.bind(id,week(clock.now+168*HOUR))
+  assert.deepEqual({...restored.inWeek()},entry)
 })
-function mock(response,storage=new Map(),nativeDrag=()=>{}) {
+test('early reset edits stay scoped to the owner and allow removal outside the visible week',()=>{
+  const {create,clock,valid}=earlyFixture()
+  const a='a'.repeat(64),b='b'.repeat(64)
+  const entry={at:clock.now+9*24*HOUR,zone:'UTC'}
+  assert.equal(valid(entry,clock.now),true)
+  for (const at of [clock.now,clock.now-1,NaN,Infinity]) assert.equal(valid({...entry,at},clock.now),false)
+  assert.equal(valid({...entry,zone:'bad'},clock.now),false)
+  const source=create({[a]:entry},()=>{})
+  const menu=()=>source.actions((id,label,click,enabled)=>({id,click,enabled}),()=>{})
+  assert.equal(menu()[0].enabled,false)
+  source.bind(a,{windows:[{periodMs:168*HOUR,resetAt:clock.now+HOUR}]})
+  assert.equal(source.inWeek(),null)
+  const stale=menu()[1]
+  source.bind(b)
+  assert.equal(source.current(),null)
+  assert.equal(stale.click(),false)
+  source.bind(a)
+  assert.deepEqual({...source.current()},entry)
+  const remove=menu()[1]
+  source.bind(a,{windows:[{periodMs:168*HOUR,resetAt:clock.now+168*HOUR}]})
+  assert.equal(remove.click(),true)
+  assert.equal(source.current(),null)
+  assert.equal(source.serialize()[a],undefined)
+})
+test('early reset expires by announcement time even when inactive or beyond the browser timer limit',()=>{
+  const {create,clock,timers}=earlyFixture()
+  const a='a'.repeat(64),b='b'.repeat(64)
+  const soon={at:clock.now+HOUR,zone:'UTC'}
+  const later={at:clock.now+40*24*HOUR,zone:'America/New_York'}
+  let updates=0
+  const source=create({[a]:soon,[b]:later},()=>updates++)
+  source.bind(b)
+  function fire() {
+    assert.equal(timers.size,1)
+    const [callback,delay]=[...timers][0]
+    clock.now+=delay
+    callback()
+  }
+  assert.equal([...timers.values()][0],HOUR)
+  fire()
+  assert.equal(updates,1)
+  assert.equal(source.serialize()[a],undefined)
+  assert.equal([...timers.values()][0],0x7fffffff)
+  fire()
+  assert.equal(updates,1)
+  assert.equal(source.current().at,later.at)
+  fire()
+  assert.equal(clock.now,later.at)
+  assert.equal(updates,2)
+  assert.equal(source.current(),null)
+  assert.equal(timers.size,0)
+  assert.equal(Object.keys(source.serialize()).length,0)
+})
+function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) {
   const calls=[],trays=[],timers=new Map(),native=new Map()
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
@@ -93,7 +254,7 @@ function mock(response,storage=new Map(),nativeDrag=()=>{}) {
       for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
     }
   }
-  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings'||name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
+  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return openSettings();if(name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startDragging:async()=>{calls.push(["native_drag"]);return nativeDrag()},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
@@ -103,6 +264,37 @@ function mock(response,storage=new Map(),nativeDrag=()=>{}) {
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/early-reset.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
   return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
+test('settings errors survive refresh independently and clear on successful retry',async()=>{
+  const message='设置窗口创建失败：WebView2 初始化失败（0x8007139F），请重启 Quota Deck 后重试'
+  let tries=0
+  const {bridge,surface,live,trays}=mock(name=>{
+    if(name==='refresh')return {providers:{},historyNotice:'历史不可用'}
+    if(name==='list_electron_sources')return []
+    assert.fail(name)
+  },undefined,undefined,()=>{
+    if(++tries===1)throw {settingsError:message}
+    if(tries===2)throw new Error('private path')
+  })
+  await live.events.click()
+  await Promise.all([bridge.openSettings(),bridge.openSettings()])
+  assert.equal(tries,1)
+  assert.equal((await bridge.state()).settingsNotice,message)
+  assert.equal((await bridge.state()).historyNotice,'历史不可用')
+  await bridge.refresh()
+  assert.ok(surface.children.some(n=>n.textContent?.includes(message)))
+  await tick()
+  assert.ok(trays.at(-1).items.some(i=>i.label===message))
+  await bridge.openSettings()
+  assert.match((await bridge.state()).settingsNotice,/窗口请求失败/)
+  assert.doesNotMatch((await bridge.state()).settingsNotice,/private/)
+  await bridge.openSettings()
+  assert.equal((await bridge.state()).settingsNotice,null)
+  assert.equal((await bridge.state()).historyNotice,'历史不可用')
+  assert.ok(!surface.children.some(n=>n.textContent?.includes('窗口请求失败')))
+  await tick()
+  assert.ok(!trays.at(-1).items.some(i=>i.label?.includes('窗口请求失败')))
+})
+
 test('loopback keeps key consent, skips proxies and distinguishes timed requests',async()=>{
   const source={id:'example-local',name:'Local',loopback:true,revision:'example',saved:true,
     url:'http://localhost:18080/usage'}
@@ -348,23 +540,6 @@ test('Windows tray refresh reuses widget refresh without connecting a disconnect
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
 const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
 const label = (dialog,text) => all(dialog).find(n=>n.textContent===text)
-test('read-only display inheritance applies safe preferences without connecting',async()=>{
-  const {bridge,calls,settings}=mock(name=>{
-    if(name==='glm_key_status') return {supported:true,environment:false,saved:false}
-    if(name==='read_electron_display') return {preferences:{theme:'light',order:['codex','glm']},locked:true,intervalMinutes:15}
-    assert.fail(name)
-  })
-  await settings.read()
-  settings.select('inherit')
-  await tick()
-  const state=await bridge.state()
-  assert.equal(state.disconnected,true)
-  assert.equal(state.locked,true)
-  assert.equal(state.intervalMinutes,15)
-  assert.equal(state.preferences.theme,'light')
-  assert.deepEqual(state.preferences.order,['codex','glm'])
-  assert.ok(!calls.some(c=>c[0]==='refresh'))
-})
 test('GLM key entry is one-way and never appears in widget state or saved layout',async()=>{
   const {bridge,calls,storage,dialog,settings,messages}=mock(name=>{
     if(name==='glm_key_status') return {supported:true,environment:false,saved:true}
@@ -673,6 +848,36 @@ test('custom editor preserves enabled windows, drops consent and confirms deleti
   assert.equal(messages.filter(m=>m.type==='changed'&&m.value==='new').length,2)
 })
 
+test('Codex settings group reset time and history actions into separate rows',()=>{
+  const source=read('dist/settings.js')
+  const part=name=>source.slice(source.indexOf('function '+name+'('),source.indexOf('\n}',source.indexOf('function '+name+'('))+2)
+  function element(tag,className,textContent){
+    return {textContent,dataset:{},children:[],append(...nodes){this.children.push(...nodes)},setAttribute(){},addEventListener(){}}
+  }
+  for(const active of [false,true]){
+    const panel=element(), chart={children:[]}
+    const children=['earlyEdit',...(active?['earlyRemove']:[]),'weeklyReport','weeklyExport']
+      .map(id=>({id,key:id,label:id==='weeklyExport'?'导出':id,enabled:true}))
+    vm.runInNewContext(part('action')+'\n'+part('charts')+'\ncharts(items)',{
+      items:{codex:{children},balanceChart:chart,rateChart:chart},chartPage:'display',
+      content:element(),group:title=>title==='OpenAI Codex'?panel:element(),element,
+      controls(){},choices(){},chartEnabled:()=>false
+    })
+    const profile=panel.children[0].children[1].children[0]
+    assert.equal(profile.dataset.destination,'tibo')
+    assert.match(profile.title,/@thsottiaux/)
+    assert.deepEqual(panel.children.map(row=>[row.children[0].textContent,
+      ...row.children[1].children.filter(button=>button!==profile).map(button=>[button.textContent,button.dataset.key])]),[
+      active?['提前重置',['修改时间','earlyEdit'],['移除时间','earlyRemove']]:['提前重置',['添加时间','earlyEdit']],
+      ['用量历史',['查看','weeklyReport'],['导出','weeklyExport']]
+    ])
+  }
+  const {settings,calls}=mock(()=>{})
+  settings.open('tibo')
+  assert.equal(calls.at(-1)[0],'widget_action')
+  assert.equal(calls.at(-1)[1].action,'tibo')
+})
+
 test('widget and tray select the same week range without refreshing or replacing week data',async()=>{
   const {bridge,live,calls,settings,native,storage}=mock((name,args)=>{
     if (name==='refresh') return {providers:{}}
@@ -687,6 +892,8 @@ test('widget and tray select the same week range without refreshing or replacing
   await bridge.contextMenu()
   const menu=calls.at(-1)[1].items
   const choices=menu.find(i=>i.id==='codex').children.find(c=>c.id==='weeklyView')
+  assert.equal(choices.label,'周视图终点')
+  assert.deepEqual(Array.from(choices.children,c=>c.label),['整周结束','重置券前'])
   assert.equal(choices.children[0].checked,true)
   await native.get('quota-action')({payload:'weeklyView:untilExpiry'})
   assert.equal((await bridge.state()).weeklyView,'untilExpiry')
@@ -696,6 +903,11 @@ test('widget and tray select the same week range without refreshing or replacing
   await native.get('quota-action')({payload:'weeklyReport'})
   assert.equal(calls.at(-1)[0],'open_weekly_report')
   assert.equal(calls.at(-1)[1].week,1)
+  assert.equal(calls.at(-1)[1].exportDialog,false)
+  assert.ok(!menu.find(i=>i.id==='codex').children.some(c=>c.id==='weeklyExport'))
+  settings.select('weeklyExport')
+  assert.equal(calls.at(-1)[0],'open_weekly_report')
+  assert.equal(calls.at(-1)[1].exportDialog,true)
   assert.deepEqual((await bridge.state()).charts,before.charts)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
@@ -761,6 +973,39 @@ test('explicit tray connect reports configuration failures and clears notices on
   assert.equal((await bridge.state()).configNotice,null)
 })
 
+test('short week draws only actual events and keeps the countdown on its visible endpoint',()=>{
+  const renderer=read('dist/renderer.js')
+  const format=require('../../desktop/quota-format.js')
+  const el=(_tag,_cls,textContent)=>({textContent,dataset:{},style:{},append(){},setAttribute(){}})
+  const context={format,el,svgEl:el,updateTimeProgress(){},state:{earlyResetAt:10*HOUR},
+    window:{QuotaFormat:format,addEventListener(){}},document:{createElementNS:el}}
+  vm.createContext(context)
+  for(const file of ['dist/chart-view.js','dist/early-reset.js']) vm.runInContext(read(file),context)
+  vm.runInContext(renderer.slice(renderer.indexOf('function updateWindowMeta('),renderer.indexOf('function providerNote(')),context)
+  function draw(end,expiries) {
+    const meta={dataset:{},classList:{contains:()=>false,add(){}},
+      replaceChildren(a,b){this.firstChild=a;this.lastChild=b}}
+    const marks={replaceChildren(...items){this.items=items},append(item){this.items.push(item)}}
+    const node={dataset:{periodMs:168*HOUR,resetAt:168*HOUR,earlyWeek:1,viewEnd:end,
+        creditExpiries:JSON.stringify(expiries)},classList:{contains:()=>false},
+      querySelector:sel=>({'.window-meta':meta,'.bar-resets':marks})[sel]}
+    context.updateWindowMeta(node,6*HOUR)
+    return {countdown:meta.firstChild.textContent,markers:marks.items}
+  }
+  for(const credits of [[],[12*HOUR]]) {
+    const early=draw(10*HOUR,credits)
+    assert.match(early.countdown,/4小时00分后提前重置/)
+    assert.equal(early.markers.length,1)
+    assert.match(early.markers[0].dataset.tooltip,/提前重置/)
+    assert.equal(early.markers[0].style.left,'100%')
+  }
+  const credit=draw(8*HOUR,[8*HOUR])
+  assert.match(credit.countdown,/2小时00分后到期/)
+  assert.equal(credit.markers.length,1)
+  assert.match(credit.markers[0].dataset.tooltip,/重置券/)
+  assert.equal(draw(10*HOUR,[10*HOUR]).markers.length,2)
+})
+
 test('generated green forecast updates independently of the gold band',()=>{
   const renderer=read('dist/renderer.js')
   const start=renderer.indexOf('section.updateForecast = now =>')
@@ -769,12 +1014,15 @@ test('generated green forecast updates independently of the gold band',()=>{
   const attrs={}
   const path={setAttribute:(k,v)=>attrs[k]=v,getAttribute:k=>attrs[k],removeAttribute:()=>{},dataset:{}}
   const section={}
-  vm.runInNewContext(renderer.slice(start,end),{section,diamond:{},forecast:path,guideHit:path,
-    series:{start:0,end:5*HOUR,coupon:true,projection:{start:HOUR,end:5*HOUR,remaining:10,depleted:false}},
+  const series={start:0,end:5*HOUR,cutoffLabel:'券到期',projection:{start:HOUR,end:5*HOUR,remaining:10,depleted:false}}
+  vm.runInNewContext(renderer.slice(start,end),{section,diamond:{},forecast:path,guideHit:path,series,
     px:t=>t,py:v=>v,latestBalance:[HOUR,30],format:{formatNumber:String},basis:'',
     prefs:()=>({tuning:{gapFactor:1.5}}),state:{intervalMinutes:5}})
   section.updateForecast(HOUR)
   assert.match(path.dataset.tooltip,/券到期时剩余 10%/)
+  series.cutoffLabel='提前重置'
+  section.updateForecast(HOUR)
+  assert.match(path.dataset.tooltip,/提前重置时剩余 10%/)
   assert.equal(attrs.d,'M'+HOUR+' 30 L'+5*HOUR+' 10')
 })
 
@@ -1298,6 +1546,61 @@ test('unauthorized custom network stays direct when unreadable; stale tests cann
   assert.equal(label(dialog,'internal failure'),undefined)
 })
 
+test('a hidden weekly navigator leaves a plain localized label and the original percent',()=>{
+  const renderer=read('dist/renderer.js')
+  const start=renderer.indexOf('  head.append(',renderer.indexOf('const percent = displayPercent(win.usedPercent)'))
+  const end=renderer.indexOf("  const bar = el('div', 'bar')",start)
+  assert.ok(start>=0 && end>start)
+  function heading(lang,weekly,weekNav=null) {
+    const children=[]
+    vm.runInNewContext(renderer.slice(start,end),{
+      head:{append:(...nodes)=>children.push(...nodes)},weekNav,percent:100,
+      node:{dataset:weekly?{earlyWeek:'1'}:{}},document:{documentElement:{lang}},
+      el:(tag,cls,text)=>({tag,cls,text}),win:{label:'5h'}
+    })
+    assert.equal(children[1].text,'100%')
+    return children[0]
+  }
+  for(const [lang,text] of [['zh-CN','本周'],['en-US','This week']]) {
+    assert.deepEqual(heading(lang,true),{tag:'span',cls:'window-label',text})
+    assert.equal(heading(lang,false).text,'5h')
+    const nav={}
+    assert.equal(heading(lang,true,nav),nav)
+  }
+})
+
+test('weekly controls persist independently and hiding navigation returns to this week',async()=>{
+  const {bridge,live,settings,storage,calls}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:2}
+    if(name==='codex_charts')return [{id:'week',weekOffset:args.weeklyOffset,lastWeek:args.weeklyOffset>0}]
+    return []
+  })
+  bridge.preferences({balanceChart:'medium'})
+  await live.events.click()
+  settings.select('weeklyView:untilExpiry')
+  for(const [toggle,nav,endpoint] of [[null,false,false],['showWeekEndpoint',false,true],
+    ['showWeekNav',true,true],['showWeekEndpoint',true,false],['showWeekNav',false,false]]) {
+    if(toggle)settings.select(toggle)
+    for(const api of [bridge,mock(()=>[],storage).bridge]) {
+      const s=await api.state()
+      assert.deepEqual([s.showWeekNav,s.showWeekEndpoint,s.weeklyView],[nav,endpoint,'untilExpiry'])
+    }
+  }
+  settings.select('showWeekNav')
+  bridge.stepWeek(-1)
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  settings.select('showWeekNav')
+  assert.equal((await bridge.state()).previewNextWeek,false)
+  settings.select('showWeekNav')
+  bridge.stepWeek(1)
+  await new Promise(setImmediate)
+  assert.equal((await bridge.state()).charts[0].weekOffset,1)
+  settings.select('showWeekNav')
+  await new Promise(setImmediate)
+  assert.equal((await bridge.state()).charts[0].weekOffset,0)
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+})
+
 test('weekly arrows are bounded, local and keep the most recent request on rapid clicks',async()=>{
   const pending=[]
   const {bridge,live,calls,native}=mock((name,args)=>{
@@ -1502,5 +1805,18 @@ test('accepted native drag never repeats, even after its promise resolves',async
     bridge.gestureStep()
     assert.equal(calls.length,1)
     assert.equal(calls[0][0],docked?'dock_widget':'native_drag')
+  }
+})
+
+test('timeline credit marker shares local expiry text with keyboard users',()=>{
+  const source=read('dist/renderer.js')
+  const code=source.slice(source.indexOf("const marker = svgEl('svg', 'bar-reset'"),source.indexOf('return marker',source.indexOf("const marker = svgEl('svg', 'bar-reset'")))
+  const format=require('../../desktop/quota-format.js')
+  for(const [preview,expected] of [[false,'02-06 04:03 临期重置券'],[true,'重置券 02-06 04:03 到期']]){
+    const marker={style:{},dataset:{},setAttribute(k,v){this[k]=v},append(){}}
+    vm.runInNewContext(code,{format,preview,at:new Date(2026,1,6,4,3).getTime(),percent:30,svgEl:()=>marker})
+    assert.equal(marker.dataset.tooltip,expected)
+    assert.equal(marker['aria-label'],expected)
+    assert.equal(marker.tabindex,'0')
   }
 })

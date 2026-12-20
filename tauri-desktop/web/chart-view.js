@@ -6,10 +6,15 @@ window.quotaCharts = (() => {
   const scales = new Map()
   const format = window.QuotaFormat
 
-  function credit(win, options, now) {
-    if (!options.codex || !(options.credits > 0) || win.periodMs !== week ||
+  // "untilExpiry" remains the saved preference for the shortened week.
+  function weekCutoff(win, options, now, earlyAt) {
+    if (!options.codex || win.periodMs !== week || options.series?.lastWeek ||
         !(now >= win.resetAt - week && now < win.resetAt)) return null
-    return format.inPeriodResets(options.creditExpiries, win.resetAt, week, now)[0]?.at ?? null
+    const expiry = options.credits > 0
+      ? format.inPeriodResets(options.creditExpiries, win.resetAt, week, now)[0]?.at
+      : null
+    const early = Number.isSafeInteger(earlyAt) && now < earlyAt && earlyAt < win.resetAt
+    return early ? Math.min(earlyAt, expiry ?? win.resetAt) : expiry ?? null
   }
 
   function clipGuide(points, end) {
@@ -22,9 +27,9 @@ window.quotaCharts = (() => {
     return shown
   }
 
-  function until(series, end) {
+  function until(series, end, cutoffLabel = '券到期') {
     if (!series || !end || series.lastWeek || end >= series.end || end <= series.start) return series
-    const visible = { ...series, naturalEnd:series.end, end, coupon:true, daily:[], guide:clipGuide(series.guide, end) }
+    const visible = { ...series, naturalEnd:series.end, end, cutoffLabel, daily:[], guide:clipGuide(series.guide, end) }
     // The displayed range may be shorter than the budget's own deadline.
     if (end !== (series.budget?.adviceDeadlineAt ?? series.creditTarget) && !(series.budget?.depletionAt <= end)) visible.budget = null
     const f = series.projection
@@ -60,6 +65,7 @@ window.quotaCharts = (() => {
     return result
   }
 
+  const en = /^en/i.test(window.document?.documentElement?.lang)
   function weekNav(win, options, depth, preview = false) {
     const series = options.series
     const weekly = options.codex && win.periodMs === week && Number.isFinite(win.resetAt)
@@ -68,7 +74,7 @@ window.quotaCharts = (() => {
     const nav = document.createElement('span')
     nav.className = 'week-nav window-label'
     nav.setAttribute('role', 'group')
-    nav.setAttribute('aria-label', '切换额度周次')
+    nav.setAttribute('aria-label', en ? 'Navigate weeks' : '切换额度周次')
     function arrow(delta, label, disabled) {
       const button = document.createElement('button')
       button.type = 'button'
@@ -79,12 +85,16 @@ window.quotaCharts = (() => {
       button.addEventListener('click', () => window.quotaDeck.stepWeek(delta))
       return button
     }
-    const label = !weekly ? (offset ? format.formatMonthDay(series.start) + ' 起' : '最近记录周') :
-      offset === -1 ? '下周' : offset === 0 ? '本周' : offset === 1 ? '上周' : offset + ' 周前'
+    const names = en ? ['Next week','This week','Last week'] : ['下周','本周','上周']
+    let label = names[offset + 1] ?? offset + (en ? 'w ago' : ' 周前')
+    if (!weekly) {
+      const date = offset && format.formatMonthDay(series.start)
+      label = en ? (date ? 'From ' + date : 'Latest week') : (date ? date + ' 起' : '最近记录周')
+    }
     nav.append(
-      arrow(1, offset === -1 ? '返回本周' : '查看前一周', offset >= depth),
+      arrow(1, en ? 'Previous week' : offset === -1 ? '返回本周' : '查看前一周', offset >= depth),
       label,
-      arrow(-1, !weekly ? '查看后一周' : offset === 1 ? '返回本周' : offset === 0 ? '查看下周' : '查看后一周',
+      arrow(-1, en ? 'Next week' : !weekly ? '查看后一周' : offset === 1 ? '返回本周' : offset === 0 ? '查看下周' : '查看后一周',
         offset === -1 || (!weekly && offset === 0))
     )
     return nav
@@ -94,8 +104,8 @@ window.quotaCharts = (() => {
     const group = document.createElement('div')
     group.className = 'week-switch'
     group.setAttribute('role','group')
-    group.setAttribute('aria-label','周额度时间范围')
-    for (const [key, label] of [['week','整周'],['untilExpiry','券前']]) {
+    group.setAttribute('aria-label',en ? 'Week view endpoint' : '周视图终点')
+    for (const [key, label] of [['week',en ? 'Full week' : '整周'],['untilExpiry',en ? 'Before reset' : '重置前']]) {
       const button = document.createElement('button')
       button.type = 'button'
       button.textContent = label
@@ -169,20 +179,55 @@ window.quotaCharts = (() => {
     return { x, y, width: Math.max(0, right - x), height: 97 - y }
   }
 
+  function pairBoundaries(plot, events) {
+    // Only consecutive events can describe the same recovery. Measure in the
+    // plot's CSS pixels, so the 12px hit boxes scale with the plot under zoom.
+    events.sort((a,b) => a.t - b.t || Number(a.type === 'start') - Number(b.type === 'start'))
+    const pairs = []
+    for (let i = 1; i < events.length; i++) {
+      const reset = events[i-1], start = events[i]
+      if (reset.type === 'reset' && start.type === 'start') pairs.push({reset, start, single:reset.marker.dataset.tooltip})
+    }
+    if (!pairs.length) return
+    const observer = new ResizeObserver(([{contentRect:{width,height}}]) => {
+      for (const {reset,start,single} of pairs) {
+        const marker = reset.marker
+        const close = Math.abs(reset.x - start.x) * width / 1000 < 12 &&
+          Math.abs(reset.y) * height / 100 < 10
+        if (Boolean(start.marker.hidden) === close) continue
+        const focused = start.marker === document.activeElement
+        start.marker.hidden = close
+        marker.classList.toggle('event-pair', close)
+        marker.dataset.tooltip = close ? single + '\n\n' + start.marker.dataset.tooltip : single
+        marker.setAttribute('aria-label', marker.dataset.tooltip)
+        if (focused) marker.focus({preventScroll:true})
+      }
+    })
+    observer.observe(plot)
+  }
+
   function balanceEvents(plot, series, px, py, el) {
-    const labels = {scheduled:'周期重置', earlyCycle:'提前进入新周期', newCycle:'进入新周期',
-      inCycleReset:'周期内重置', restored:'提前恢复满额', rise:'额度回升'}
+    const events = []
+    const english = /^en/i.test(window.document?.documentElement.lang)
+    const inferred = english ? 'New cycle starts (estimated)\nTiming begins after the first request' :
+      '启动新周期（推算）\n首次调用后开始计时'
+    const labels = english ? {scheduled:'Scheduled reset', earlyCycle:'Early cycle', newCycle:'New cycle',
+      inCycleReset:'Reset observed', restored:'Reset observed', rise:'Balance increase'} : {scheduled:'周期重置', earlyCycle:'提前进入新周期', newCycle:'进入新周期',
+      inCycleReset:'重置', restored:'重置', rise:'额度回升'}
     const confirmed = new Map()
     for (const {kind, t, endedAt, plotAt = t} of series.cycleMarkers || []) {
       if (plotAt < series.start || plotAt > series.end) continue
-      const label = {cycleEnded:'旧周期结束', cycleStarted:'新周期开始',
-        cycleHandoff:'旧周期结束／新周期开始', cycleStartedEarly:'周期内重置／新周期开始'}[kind]
+      if (kind === 'cycleStarted' && t === series.start) continue
+      const label = (english ? {cycleEnded:'Previous cycle ends', cycleStarted:inferred,
+        cycleHandoff:'Previous cycle ends / ' + inferred, cycleStartedEarly:'In-cycle reset / ' + inferred} :
+        {cycleEnded:'旧周期结束', cycleStarted:inferred,
+        cycleHandoff:'旧周期结束／' + inferred, cycleStartedEarly:'周期内重置／' + inferred})[kind]
       if (!label) continue
-      const marker = confirmed.get(t) || {plotAt, endedAt, labels:[]}
+      const marker = confirmed.get(t) || {plotAt, endedAt, kind, labels:[]}
       if (!marker.labels.includes(label)) marker.labels.push(label)
       confirmed.set(t, marker)
     }
-    for (const [t, {plotAt, endedAt, labels}] of confirmed) {
+    for (const [t, {plotAt, endedAt, kind, labels}] of confirmed) {
       // A boundary is not a balance sample. Keep it at the axis edge.
       const marker = el('span', 'chart-reset')
       marker.style.left = (px(plotAt) / 10) + '%'
@@ -194,37 +239,47 @@ window.quotaCharts = (() => {
         String(new Date(time).getSeconds()).padStart(2, '0') + '.' +
         String(new Date(time).getMilliseconds()).padStart(3, '0')
       marker.dataset.tooltip = endedAt !== undefined && endedAt !== t
-        ? precise(endedAt) + ' · 旧周期结束\n' + precise(t) + ' · 新周期开始'
-        : stamp(t) + ' · ' + labels.join('／')
+        ? precise(endedAt) + (english ? ' · Previous cycle ends\n' : ' · 旧周期结束\n') + precise(t) + ' ' + inferred
+        : stamp(t) + (kind === 'cycleStarted' ? ' ' : ' · ') + labels.join(english ? ' / ' : '／')
       marker.setAttribute('aria-label', marker.dataset.tooltip)
       marker.setAttribute('role', 'img')
       marker.tabIndex = 0
       plot.append(marker)
+      events.push({marker,t,x:px(plotAt),type:labels.length === 1 && kind === 'cycleStarted' ? 'start' : 'boundary'})
     }
     for (const event of series.resets) {
       const {kind, t, fromTime, from, to, gap, due} = event
       if (t < series.start || t > series.end) continue
-      const delta = to - from
+      const reset = kind === 'inCycleReset' || kind === 'restored'
+      const known = Number.isFinite(from) && Number.isFinite(to)
+      const delta = known ? to - from : 0
       const marker = el('span', 'chart-reset')
-      marker.style.left = (px(t) / 10) + '%'
-      marker.style.top = py(to) + '%'
+      const x = px(t), y = Number.isFinite(to) ? py(to) : 0
+      marker.style.left = (x / 10) + '%'
+      marker.style.top = y + '%'
       // Never draw a measured slope or vertical gain across missing observations.
-      marker.style.height = (gap ? 0 : Math.max(0, py(from) - py(to))) + '%'
+      marker.style.height = (gap || !known ? 0 : Math.max(0, py(from) - y)) + '%'
       if (gap) marker.classList.add('event-gap')
       if (kind === 'rise' && delta <= 1) marker.classList.add('event-small')
       const stamp = format.formatDateTime
-      const when = gap ? stamp(fromTime) + ' 至 ' + stamp(t) + ' 期间缺测' : stamp(t) + ' 观测到' + labels[kind]
+      const observed = english ? ' ' + labels[kind] : ' 观测到' + labels[kind]
+      const when = gap && Number.isFinite(fromTime)
+        ? stamp(fromTime) + (english ? ' to ' : ' 至 ') + stamp(t) + (english ? ' · Data gap' : ' 期间缺测')
+        : stamp(t) + observed
       const detail = gap ? labels[kind] + ' · ' : ''
-      const change = delta <= 0 ? '' : delta < 0.01 ? '（回升不足 0.01 个百分点）' :
-        '（+' + format.formatNumber(delta) + ' 个百分点）'
-      const schedule = kind === 'scheduled' ? '\n原定重置时间 ' + stamp(due) : ''
-      marker.dataset.tooltip = when + '\n' + detail + format.formatNumber(from) + '% → ' +
-        format.formatNumber(to) + '%' + change + schedule
+      const gain = delta < 0.01 ? '<0.01' : format.formatNumber(delta)
+      const change = delta <= 0 ? '' : english ? ' (+' + gain + '%)' : '（+' + gain + '%）'
+      const schedule = kind === 'scheduled' && Number.isFinite(due)
+        ? (english ? '\nScheduled for ' : '\n原定重置时间 ') + stamp(due) : ''
+      const percent = value => Number.isFinite(value) ? format.formatNumber(value) + '%' : '—'
+      marker.dataset.tooltip = when + '\n' + detail + percent(from) + ' → ' + percent(to) + change + schedule
+      events.push({marker,t,x,y,type:reset && !gap ? 'reset' : 'other'})
       marker.setAttribute('aria-label', marker.dataset.tooltip)
       marker.setAttribute('role', 'img')
       marker.tabIndex = 0
       plot.append(marker)
     }
+    pairBoundaries(plot, events)
   }
 
   function rateGapEdges(runs, px, py) {
@@ -240,5 +295,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {credit,until,axis,ticks,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()

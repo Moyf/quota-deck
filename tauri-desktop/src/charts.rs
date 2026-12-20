@@ -140,6 +140,9 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
 // Ship both measured views from the same immutable sampling snapshot. The host
 // can change one provider's axis without querying it again or dropping history.
 pub fn supplier(dataset: &Dataset, now: u64, options: Options) -> Vec<Value> {
+    // An offline view stays on the last measured day and cycle, including
+    // when midnight or a reset passes while the endpoint is unavailable.
+    let now = dataset.stale_at().unwrap_or(now).min(now);
     let mut cycles = series(dataset.analyze(now, options));
     let days = series(dataset.natural_day(now, options));
     days.into_iter()
@@ -292,6 +295,16 @@ mod tests {
         assert_eq!(out[1]["naturalDay"]["balance"], day["balance"]);
         let tomorrow = supplier(&dataset, now + 86_400_000, Default::default());
         assert_eq!(tomorrow[0]["balance"], json!([]));
+
+        let offline = Dataset::custom(
+            &json!({"dataAt":now,"data":data(4),"stale":true,"error":"offline"}),
+            &rows,
+        );
+        let past_reset = supplier(&offline, now + WEEK + 1, Default::default());
+        assert_eq!(past_reset[0]["balance"], day["balance"]);
+        assert_eq!(past_reset[1]["balance"], out[1]["balance"]);
+        assert_eq!(past_reset[1]["end"], now + WEEK);
+        assert!(past_reset[1]["recommended"].is_null());
     }
 
     #[test]

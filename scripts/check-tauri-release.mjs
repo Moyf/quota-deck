@@ -5,6 +5,7 @@ const root = JSON.parse(read('../package.json'))
 const tauri = JSON.parse(read('../tauri-desktop/tauri.conf.json'))
 const mac = JSON.parse(read('../tauri-desktop/tauri.macos.conf.json'))
 if (tauri.productName !== 'Quota Deck' || (mac.productName ?? tauri.productName) !== 'Quota Deck' ||
+    tauri.mainBinaryName !== tauri.productName || (mac.mainBinaryName ?? tauri.mainBinaryName) !== tauri.productName ||
     tauri.identifier !== 'io.github.moyf.quota-deck-rust' || (mac.identifier ?? tauri.identifier) !== tauri.identifier) {
   throw new Error('Unexpected product name or profile identifier')
 }

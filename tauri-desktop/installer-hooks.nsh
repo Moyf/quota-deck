@@ -65,6 +65,90 @@ Function QdCheckPath
   StrCpy $2 1
 FunctionEnd
 
+; The current uninstall key can still point to a directory picked by an
+; earlier installer. Relocate only the two known defaults, never custom /D.
+Var QdPrevious
+Var QdConflict
+
+!macro QdProtectLink folder
+  ${If} ${FileExists} "${folder}\Quota Deck.lnk"
+    !insertmacro IsShortcutTarget "${folder}\Quota Deck.lnk" "$INSTDIR\Quota Deck.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches != 1
+      !insertmacro IsShortcutTarget "${folder}\Quota Deck.lnk" "$QdPrevious\quota-deck-tauri.exe"
+      Pop $ShortcutTargetMatches
+      ${If} $ShortcutTargetMatches != 1
+      ${OrIf} $QdPrevious == ""
+        ${If} $NoShortcutMode != 1
+          StrCpy $QdConflict 1
+        ${EndIf}
+        StrCpy $NoShortcutMode 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro QdSelectDirectory
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" ""
+  ReadRegStr $1 HKCU "${UNINSTKEY}" "MainBinaryName"
+  ReadRegStr $2 HKCU "${UNINSTKEY}" "InstallLocation"
+  ReadRegStr $3 HKCU "${UNINSTKEY}" "Publisher"
+  ReadRegStr $4 HKCU "${UNINSTKEY}" "UninstallString"
+  ${If} $1 == ""
+  ${AndIf} $4 != ""
+    Abort "Unknown Quota Deck uninstaller"
+  ${EndIf}
+  ${If} $1 != ""
+    ${If} $1 != "quota-deck-tauri.exe"
+    ${AndIf} $1 != "Quota Deck.exe"
+      Abort "Unexpected Quota Deck installation"
+    ${EndIf}
+    ${If} $3 != "github"
+    ${OrIf} $2 != '"$0"'
+    ${OrIf} $4 != '"$0\uninstall.exe"'
+      Abort "Conflicting Quota Deck installation"
+    ${EndIf}
+    ${If} $1 == "quota-deck-tauri.exe"
+      StrCpy $QdPrevious $0
+      ${If} $INSTDIR == $0
+      ${AndIf} $CmdLineInstallDir == ""
+        ${If} $0 == "$LOCALAPPDATA\Programs\Quota Deck Tauri"
+        ${OrIf} $0 == "$LOCALAPPDATA\Quota Deck Tauri"
+          StrCpy $INSTDIR "$LOCALAPPDATA\Quota Deck"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${ElseIf} $QdLegacyDir == $INSTDIR
+    StrCpy $QdPrevious $QdLegacyDir
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\resources\app.asar"
+    Abort "Choose a directory outside the Electron installation"
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\Quota Deck.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\uninstall.exe"
+    ${If} $INSTDIR != $QdPrevious
+      ${If} $0 != $INSTDIR
+      ${OrIf} $1 != "Quota Deck.exe"
+        Abort "Quota Deck destination already occupied"
+      ${EndIf}
+    ${ElseIf} ${FileExists} "$INSTDIR\Quota Deck.exe"
+      Abort "Quota Deck destination already occupied"
+    ${EndIf}
+  ${EndIf}
+  ${If} $QdPrevious != ""
+  ${AndIf} ${FileExists} "$QdPrevious\quota-deck-tauri.exe"
+    ; Refuse to replace a running old binary, including in silent mode.
+    System::Call 'kernel32::CreateFileW(w "$QdPrevious\quota-deck-tauri.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r5'
+    ${If} $5 == -1
+      Abort "Please exit Quota Deck before upgrading"
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r5)'
+  ${EndIf}
+  !insertmacro QdProtectLink "$SMPROGRAMS"
+  !insertmacro QdProtectLink "$DESKTOP"
+  SetOutPath "$INSTDIR"
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; Silent installs have no GUI callback. SetOutPath already ran in Tauri.
   ${If} ${Silent}
@@ -73,12 +157,12 @@ FunctionEnd
     ${If} $CmdLineInstallDir != ""
       StrCpy $INSTDIR $R9
     ${EndIf}
-    SetOutPath "$INSTDIR"
   ${EndIf}
+  !insertmacro QdSelectDirectory
 !macroend
 
 !macro QdMigrateShortcut folder
-  !insertmacro IsShortcutTarget "${folder}\${QD_OLD}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro IsShortcutTarget "${folder}\${QD_OLD}.lnk" "$INSTDIR\quota-deck-tauri.exe"
   Pop $ShortcutTargetMatches
   ${If} $ShortcutTargetMatches = 1
     ${If} ${FileExists} "${folder}\${PRODUCTNAME}.lnk"
@@ -88,7 +172,9 @@ FunctionEnd
         Delete "${folder}\${QD_OLD}.lnk"
       ${EndIf}
     ${Else}
-      Rename "${folder}\${QD_OLD}.lnk" "${folder}\${PRODUCTNAME}.lnk"
+      CreateShortcut "${folder}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      IfErrors +2
+      Delete "${folder}\${QD_OLD}.lnk"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -96,6 +182,13 @@ FunctionEnd
 !macro NSIS_HOOK_POSTINSTALL
   ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
   ReadRegStr $1 HKCU "${UNINSTKEY}" "DisplayVersion"
+  ${If} $QdConflict == 1
+  ${AndIfNot} ${FileExists} "$SMPROGRAMS\Quota Deck\Quota Deck.lnk"
+    ; Never replace the Electron shortcuts. The app remains accessible
+    ; through its own Start menu folder.
+    CreateDirectory "$SMPROGRAMS\Quota Deck"
+    CreateShortcut "$SMPROGRAMS\Quota Deck\Quota Deck.lnk" "$INSTDIR\Quota Deck.exe"
+  ${EndIf}
   ${If} $INSTDIR == $QdLegacyDir
   ${AndIf} $0 == '"$INSTDIR"'
   ${AndIf} $1 == "${VERSION}"
@@ -103,8 +196,18 @@ FunctionEnd
   ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe"
     !insertmacro QdMigrateShortcut "$SMPROGRAMS"
     !insertmacro QdMigrateShortcut "$DESKTOP"
+    Delete "$INSTDIR\quota-deck-tauri.exe"
     DeleteRegKey HKCU "${QD_UNINSTALL}"
     DeleteRegValue HKCU "Software\github\${QD_OLD}" ""
     DeleteRegKey /ifempty HKCU "Software\github\${QD_OLD}"
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro IsShortcutTarget "$SMPROGRAMS\Quota Deck\Quota Deck.lnk" "$INSTDIR\Quota Deck.exe"
+  Pop $ShortcutTargetMatches
+  ${If} $ShortcutTargetMatches = 1
+    Delete "$SMPROGRAMS\Quota Deck\Quota Deck.lnk"
+    RMDir "$SMPROGRAMS\Quota Deck"
   ${EndIf}
 !macroend
