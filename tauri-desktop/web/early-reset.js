@@ -64,7 +64,7 @@
       early:'提前重置', natural:'自然重置', local:'本地', time:'公告日期和时间', zone:'时区',
       pst:'PST（Tibo 时区）', system:'本机时区', regional:'地区时区（自动调整夏令时）', fixed:'固定偏移（不随夏令时变化）',
       gap:'此时间不存在，请检查夏令时或日期', fold:'此时间出现两次，请选择本地时间',
-      invalid:'请选择自然重置前的未来时间', changed:'账号或周期已变，请重新打开菜单',
+      invalid:'请选择未来的时间', changed:'账号或设置已变，请重新打开菜单',
       countdown:ms => window.QuotaFormat.formatCountdown(ms) + '后提前重置'
     },
     en: {
@@ -72,7 +72,7 @@
       early:'Early reset', natural:'Scheduled reset', local:'Local', time:'Announcement date and time', zone:'Time zone',
       pst:'PST (Tibo time zone)', system:'Local time zone', regional:'Regional time zones (auto DST)', fixed:'Fixed UTC offsets (no DST)',
       gap:'Invalid or skipped time', fold:'Repeated time. Choose local time',
-      invalid:'Choose a future time before the scheduled reset', changed:'Account or cycle changed. Reopen the menu',
+      invalid:'Choose a future time', changed:'Account or setting changed. Reopen the menu',
       countdown:ms => 'Early reset in ' + (ms >= day ? Math.floor(ms/day)+'d ' : '') +
         Math.floor(ms/3600000)%24 + 'h ' + pad(Math.floor(ms/minute)%60) + 'm'
     }
@@ -154,12 +154,11 @@
     options.sort((a,b)=>a.minutes-b.minutes)
     return [local,...options]
   }
-  function valid(entry, end, now) {
-    return Number.isSafeInteger(end) && end-day*7 <= now && entry?.end === end &&
-      Number.isSafeInteger(entry.at) && entry.at > now && entry.at < end &&
+  function valid(entry, now) {
+    return Number.isSafeInteger(entry?.at) && entry.at > now && entry.at <= 8.64e15 &&
       (regions.includes(entry.zone) || offsets.has(entry.zone))
   }
-  function editor(entry, end, commit) {
+  function editor(entry, commit) {
     const dialog = document.createElement('dialog')
     dialog.id = 'early-editor'
     dialog.innerHTML = '<form><strong></strong><select name="zone"></select><input required type="datetime-local" name="time"><select name="fold" hidden></select><output aria-live="polite"></output><div><button type="button"></button><button type="submit"></button></div></form>'
@@ -220,8 +219,8 @@
         fold.value = selected ? String(selected) : ''
       }
       const at = fold.hidden ? times[0] : Number(fold.value)
-      const next = {at, zone:zone.value, end}
-      save.disabled = !valid(next,end,Date.now())
+      const next = {at, zone:zone.value}
+      save.disabled = !valid(next,Date.now())
       output.textContent = !times.length ? text.gap : !at ? text.fold :
         text.local+' '+local(at)+(save.disabled ? ' · '+text.invalid : '')
       return next
@@ -244,32 +243,40 @@
   }
 
   function create(saved, changed) {
+    // Legacy entries also contain the previous weekly deadline. Only the
+    // account/workspace key and the announcement itself survive a refresh.
     const records = new Map(Object.entries(saved || {}).filter(([id,v]) =>
-      /^[a-f0-9]{64}$/.test(id) && valid(v,v?.end,Date.now()))
-      .map(([id,{at,zone,end}]) => [id,{at,zone,end}]))
+      /^[a-f0-9]{64}$/.test(id) && valid(v,Date.now()))
+      .map(([id,{at,zone}]) => [id,{at,zone}]))
     let key, end, timer
-    const current = () => valid(records.get(key),end,Date.now()) ? records.get(key) : null
+    const current = () => valid(records.get(key),Date.now()) ? records.get(key) : null
+    function inWeek() {
+      const entry = current()
+      return entry && Number.isSafeInteger(end) && end-7*day <= Date.now() && entry.at < end ? entry : null
+    }
     function arm() {
       clearTimeout(timer)
-      const entry = current()
-      if (!entry) return
-      timer = setTimeout(() => {
-        if (current()) return arm()
-        records.delete(key)
-        changed()
-      },entry.at-Date.now())
+      let first = Infinity
+      for (const {at} of records.values()) first = Math.min(first,at)
+      if (!Number.isFinite(first)) return
+      // Long-range announcements can exceed the browser's signed 32-bit timer limit.
+      timer = setTimeout(()=>{
+        const now = Date.now(), size = records.size
+        for (const [id,entry] of records) if (entry.at <= now) records.delete(id)
+        arm()
+        if (records.size !== size) changed()
+      },Math.min(0x7fffffff,Math.max(0,first-Date.now())))
     }
+    arm()
     function bind(id, data) {
       key = typeof id === 'string' && /^[a-f0-9]{64}$/.test(id) ? id : null
       end = data?.windows?.find(w=>w.periodMs === 7*day)?.resetAt
-      if (Number.isSafeInteger(end) && !current()) records.delete(key)
-      arm()
     }
     function actions(item, show) {
-      const owner = key, cycle = end, entry = current()
-      const enabled = !!key && Number.isSafeInteger(end) && end > Date.now() && end-7*day <= Date.now()
+      const owner = key, entry = current()
       const commit = next => {
-        if (owner !== key || cycle !== end || current() !== entry) return false
+        if (!owner || owner !== key || current() !== entry) return false
+        if (next && !valid(next,Date.now())) return false
         if (next) records.set(key,next)
         else records.delete(key)
         arm()
@@ -278,12 +285,12 @@
       }
       const menu = [item('earlyEdit',(entry ? text.edit : text.add)+'…',()=>{
         show()
-        if (!document.getElementById('early-editor')) editor(entry,cycle,commit)
-      },enabled)]
+        if (!document.getElementById('early-editor')) editor(entry,commit)
+      },!!key)]
       if (entry) menu.push(item('earlyRemove',text.remove,()=>commit(null)))
       return menu
     }
-    return {bind, current, actions, serialize:()=>Object.fromEntries(
+    return {bind, current, inWeek, actions, serialize:()=>Object.fromEntries(
       [...records].filter(([,entry])=>entry.at > Date.now()))}
   }
 

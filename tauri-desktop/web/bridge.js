@@ -174,7 +174,7 @@
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
     const result=structuredClone(state)
-    result.earlyResetAt = early.current()?.at ?? null
+    result.earlyResetAt = early.inWeek()?.at ?? null
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
     for(const source of knownSources) {
@@ -518,7 +518,7 @@
       if(Number.isFinite(w?.usedPercent)){
         value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
         const until=w.resetAt-Date.now()
-        const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.current()?.at
+        const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.inWeek()?.at
         if(earlyAt)value+='，'+window.earlyReset.text.countdown(earlyAt-Date.now())
         else if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
         if(p.error)value+='（沿用旧数据）'
