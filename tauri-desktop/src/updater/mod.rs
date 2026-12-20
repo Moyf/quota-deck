@@ -3,6 +3,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use semver::Version;
 use serde_json::{json, Value};
 
+#[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
+mod macos;
 #[cfg(feature = "desktop")]
 mod native;
 #[cfg(all(windows, feature = "portable"))]
