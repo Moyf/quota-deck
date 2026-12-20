@@ -328,7 +328,7 @@ test('loopback keeps key consent, skips proxies and distinguishes timed requests
   assert.equal(label(dialog,'保存并授权').disabled,true)
 })
 
-test('custom chart periods switch locally; absent cycles use calendar days, not weekly dividers',async()=>{
+test('custom chart periods switch locally and support daily dividers on reset cycles',async()=>{
   const source={id:'example',name:'Example',saved:true,revision:'rev',display:{balance:true,rate:true,daily:true}}
   const day={id:'primary',calendar:true,start:0,end:24*HOUR}
   const missing={...day,id:'missing'}
@@ -355,7 +355,7 @@ test('custom chart periods switch locally; absent cycles use calendar days, not 
   assert.equal(JSON.parse(storage.get('quota-deck-rust-display-v1')).extraDisplay.example.naturalDay,true)
   const daily=(await options()).find(x=>x.id==='example:daily')
   assert.equal(daily.enabled,false)
-  assert.match(daily.label,/仅限周/)
+  assert.match(daily.label,/仅限重置周期/)
   settings.select('example:balance')
   settings.select('example:rate')
   assert.equal((await plots()).length,0)
@@ -365,8 +365,17 @@ test('custom chart periods switch locally; absent cycles use calendar days, not 
   settings.select('example:balance')
   assert.equal((await plots())[0].end,168*HOUR)
   assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,1)
+  charts=[{id:'monthly',start:0,end:31*24*HOUR,naturalDay:day},missing]
+  await bridge.refresh()
+  assert.equal(options().find(x=>x.id==='example:daily').enabled,true)
+  assert.deepEqual(await dailyWindows(),['monthly'])
+  settings.select('example:daily')
+  assert.deepEqual(await dailyWindows(),[])
+  settings.select('example:daily')
+  assert.deepEqual(await dailyWindows(),['monthly'])
   charts=[missing]
   await bridge.refresh()
+  assert.equal(options().find(x=>x.id==='example:daily').enabled,false)
   const periods=(await options()).find(x=>x.id==='chartPeriod').children
   assert.equal(periods[0].enabled,false)
   assert.equal(periods[1].checked,true)

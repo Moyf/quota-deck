@@ -140,6 +140,46 @@ test('weekly endpoint buttons use short labels and dispatch only changes',()=>{
   }
 })
 
+test('reset cycles use local midnight and shorten dates only beyond ten elapsed days',()=>{
+  const day=24*hour, end=new Date(2026,0,9,12).getTime()
+  const ten=charts.ticks(end,10*day,false)
+  assert.equal(ten.length,11)
+  assert.equal(ten.at(-1).label,'01-09')
+  assert.equal(charts.ticks(end,10*day+1,false).at(-1).label,'09')
+  const month=charts.ticks(end,31*day,false)
+  assert.equal(month.length,32)
+  assert.equal(month[0].start,end-31*day)
+  assert.equal(month.at(-1).end,end)
+  assert.ok(month.every(d=>/^\d{2}$/.test(d.label)))
+  assert.ok(month.slice(1).every((d,i)=>new Date(d.start).getHours()===0 && month[i].end===d.start))
+  assert.equal(month[month.findIndex(d=>d.label==='01')-1].label,'31')
+  assert.ok(charts.ticks(end,366*day,false).length>=366)
+})
+
+test('compact dates preserve today and avoid collisions at partial days and after a resize',()=>{
+  const browser={QuotaFormat:window.QuotaFormat}
+  let resize
+  class ResizeObserver { constructor(fn){resize=fn} observe(){} }
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),
+    {window:browser,ResizeObserver,getComputedStyle:()=>({fontSize:'10px'})})
+  let scale=1, compact=false
+  const children=[0,1,21,41,61].map((left,i)=>({
+    classList:{contains:()=>i===2},style:{},
+    getBoundingClientRect:()=>({left:left*scale,width:(i===0||i===4?1:20)*scale})
+  }))
+  const row={children,classList:{contains:()=>compact,add(){compact=true}},
+    getBoundingClientRect:()=>({width:62*scale,left:0,right:62*scale})}
+  const visible=()=>children.flatMap((day,i)=>day.style.visibility==='hidden'?[]:[i])
+  browser.quotaCharts.fitDates(row)
+  assert.deepEqual(visible(),[1,2,3])
+  scale=0.4
+  resize()
+  assert.deepEqual(visible(),[2])
+  scale=3
+  resize()
+  assert.deepEqual(visible(),[0,1,2,3,4])
+})
+
 test('weekly heading arrows flank the label and disable at the history limits',()=>{
   const calls=[]
   const document={createElement:()=>({dataset:{},children:[],setAttribute(){},

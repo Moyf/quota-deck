@@ -1,3 +1,13 @@
+.bar-days.compact-dates .bar-day {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
+  justify-content: center;
+  overflow: visible;
+  min-width: 0;
+}
+.bar-days.compact-dates .bar-day:first-child { justify-content: start; }
+.bar-days.compact-dates .bar-day:last-child { justify-content: end; }
+
 /* Both modes reserve the toolbar's real height, even while it fades out. */
 #cards {
   justify-content: flex-start;
