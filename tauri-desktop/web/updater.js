@@ -24,10 +24,11 @@
   function render() {
     const {phase,version,skippedVersion,currentVersion,autoCheck,date,notes,downloaded=0,total,error}=state||{}
     const available=phase==='available' && !!version
-    const skipped=available && version===skippedVersion
+    const repair=available && version===currentVersion
+    const skipped=available && !repair && version===skippedVersion
     const notify=available && !skipped
     badge.classList.toggle('update-dot',notify)
-    badge.setAttribute('aria-label',(gear?'设置':'关于')+(notify?'，有新版本':''))
+    badge.setAttribute('aria-label',(gear?'设置':'关于')+(repair?'，安装未完成':notify?'，有新版本':''))
     if(gear || !byId('updates'))return
 
     if(currentVersion)byId('version').textContent='版本 '+currentVersion+(state.portable?' · 免安装版':'')
@@ -46,7 +47,7 @@
     const title={
       checking:'正在检查更新…',
       current:'已是最新版本',
-      available:(skipped?'已跳过 ':'发现新版本 ') + version + (published?' · '+published:''),
+      available:repair?'安装未完成，重新下载并修复 '+version:(skipped?'已跳过 ':'发现新版本 ') + version + (published?' · '+published:''),
       downloading:'正在下载 '+version,
       installing:state?.portable?'正在验证并替换程序，完成后将自动重启…':'正在安装更新，完成后将自动重启…',
       error:'更新未完成'
@@ -70,7 +71,8 @@
     }
     showText('size',amount)
     control('install').hidden=!available
-    control('skip').hidden=!available || skipped
+    control('install').textContent=repair?'修复安装':'立即更新'
+    control('skip').hidden=!available || skipped || repair
     control('cancel').hidden=!downloading
     control('cancel').disabled=pending.has('cancel')
     control('release').hidden=installing || downloading || phase==='checking'

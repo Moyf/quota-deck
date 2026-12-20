@@ -5,8 +5,12 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "desktop")]
 mod native;
+#[cfg(all(windows, feature = "desktop", not(feature = "portable")))]
+mod nsis;
 #[cfg(all(windows, feature = "portable"))]
 pub(crate) mod portable;
+#[cfg(all(windows, feature = "desktop", not(feature = "portable")))]
+mod windows_file;
 #[cfg(feature = "desktop")]
 pub(crate) use native::*;
 
@@ -46,14 +50,26 @@ fn stable(v: &str) -> Option<Version> {
         .filter(|v| v.pre.is_empty() && v.build.is_empty())
 }
 
+#[cfg(test)]
 fn validate(
     raw: &Value,
     current: &Version,
     (platform, suffix): (&str, &str),
 ) -> Outcome<Option<String>> {
+    validate_release(raw, current, (platform, suffix), false)
+}
+
+fn validate_release(
+    raw: &Value,
+    current: &Version,
+    (platform, suffix): (&str, &str),
+    repair: bool,
+) -> Outcome<Option<String>> {
     let tag = raw["version"].as_str().ok_or(INVALID)?;
     let version = stable(tag.strip_prefix('v').unwrap_or(tag)).ok_or(INVALID)?;
-    if version.cmp_precedence(current).is_le() {
+    if version.cmp_precedence(current).is_le()
+        && !(repair && version == *current && platform == "windows-x86_64")
+    {
         return Ok(None);
     }
     let file = format!("Quota-Deck-{version}-{suffix}");
