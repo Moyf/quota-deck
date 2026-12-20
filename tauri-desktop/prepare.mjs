@@ -217,7 +217,7 @@ adapt('function windowBlock(win, now, options = {}) {', `function windowBlock(wi
     updateWindowMeta(node, now)
     return node
   }`)
-adapt("    el('span', 'window-label', win.label),", "    ...(weekNav ? [weekNav] : node.dataset.earlyWeek ? [] : [el('span', 'window-label', win.label)]),")
+adapt("    el('span', 'window-label', win.label),", "    weekNav ?? el('span', 'window-label', node.dataset.earlyWeek ? (/^en/i.test(document.documentElement.lang) ? 'This week' : '本周') : win.label),")
 adapt("node.append(el('div', 'window-label', win.label + ' · 上周'))",
       "node.append(weekNav ?? el('div', 'window-label', win.label + ' · 上周'))")
 adapt('上周暂无记录', '该周暂无记录')

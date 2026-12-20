@@ -1546,6 +1546,29 @@ test('unauthorized custom network stays direct when unreadable; stale tests cann
   assert.equal(label(dialog,'internal failure'),undefined)
 })
 
+test('a hidden weekly navigator leaves a plain localized label and the original percent',()=>{
+  const renderer=read('dist/renderer.js')
+  const start=renderer.indexOf('  head.append(',renderer.indexOf('const percent = displayPercent(win.usedPercent)'))
+  const end=renderer.indexOf("  const bar = el('div', 'bar')",start)
+  assert.ok(start>=0 && end>start)
+  function heading(lang,weekly,weekNav=null) {
+    const children=[]
+    vm.runInNewContext(renderer.slice(start,end),{
+      head:{append:(...nodes)=>children.push(...nodes)},weekNav,percent:100,
+      node:{dataset:weekly?{earlyWeek:'1'}:{}},document:{documentElement:{lang}},
+      el:(tag,cls,text)=>({tag,cls,text}),win:{label:'5h'}
+    })
+    assert.equal(children[1].text,'100%')
+    return children[0]
+  }
+  for(const [lang,text] of [['zh-CN','本周'],['en-US','This week']]) {
+    assert.deepEqual(heading(lang,true),{tag:'span',cls:'window-label',text})
+    assert.equal(heading(lang,false).text,'5h')
+    const nav={}
+    assert.equal(heading(lang,true,nav),nav)
+  }
+})
+
 test('weekly controls persist independently and hiding navigation returns to this week',async()=>{
   const {bridge,live,settings,storage,calls}=mock((name,args)=>{
     if(name==='refresh')return {providers:{},weeklyDepth:2}

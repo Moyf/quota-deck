@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "quota-deck-tauri"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "chrono",
  "libc",
