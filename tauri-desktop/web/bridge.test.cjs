@@ -892,8 +892,9 @@ test('widget and tray select the same week range without refreshing or replacing
   await bridge.contextMenu()
   const menu=calls.at(-1)[1].items
   const choices=menu.find(i=>i.id==='codex').children.find(c=>c.id==='weeklyView')
+  assert.equal(choices.label,'周视图终点')
+  assert.deepEqual(Array.from(choices.children,c=>c.label),['整周结束','重置券前'])
   assert.equal(choices.children[0].checked,true)
-  assert.equal(choices.children[1].label,'重置前视图')
   await native.get('quota-action')({payload:'weeklyView:untilExpiry'})
   assert.equal((await bridge.state()).weeklyView,'untilExpiry')
   assert.equal(JSON.parse([...storage.values()][0]).weeklyView,'untilExpiry')
@@ -1545,6 +1546,38 @@ test('unauthorized custom network stays direct when unreadable; stale tests cann
   assert.equal(label(dialog,'internal failure'),undefined)
 })
 
+test('weekly controls persist independently and hiding navigation returns to this week',async()=>{
+  const {bridge,live,settings,storage,calls}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{},weeklyDepth:2}
+    if(name==='codex_charts')return [{id:'week',weekOffset:args.weeklyOffset,lastWeek:args.weeklyOffset>0}]
+    return []
+  })
+  bridge.preferences({balanceChart:'medium'})
+  await live.events.click()
+  settings.select('weeklyView:untilExpiry')
+  for(const [toggle,nav,endpoint] of [[null,false,false],['showWeekEndpoint',false,true],
+    ['showWeekNav',true,true],['showWeekEndpoint',true,false],['showWeekNav',false,false]]) {
+    if(toggle)settings.select(toggle)
+    for(const api of [bridge,mock(()=>[],storage).bridge]) {
+      const s=await api.state()
+      assert.deepEqual([s.showWeekNav,s.showWeekEndpoint,s.weeklyView],[nav,endpoint,'untilExpiry'])
+    }
+  }
+  settings.select('showWeekNav')
+  bridge.stepWeek(-1)
+  assert.equal((await bridge.state()).previewNextWeek,true)
+  settings.select('showWeekNav')
+  assert.equal((await bridge.state()).previewNextWeek,false)
+  settings.select('showWeekNav')
+  bridge.stepWeek(1)
+  await new Promise(setImmediate)
+  assert.equal((await bridge.state()).charts[0].weekOffset,1)
+  settings.select('showWeekNav')
+  await new Promise(setImmediate)
+  assert.equal((await bridge.state()).charts[0].weekOffset,0)
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+})
+
 test('weekly arrows are bounded, local and keep the most recent request on rapid clicks',async()=>{
   const pending=[]
   const {bridge,live,calls,native}=mock((name,args)=>{
@@ -1749,5 +1782,18 @@ test('accepted native drag never repeats, even after its promise resolves',async
     bridge.gestureStep()
     assert.equal(calls.length,1)
     assert.equal(calls[0][0],docked?'dock_widget':'native_drag')
+  }
+})
+
+test('timeline credit marker shares local expiry text with keyboard users',()=>{
+  const source=read('dist/renderer.js')
+  const code=source.slice(source.indexOf("const marker = svgEl('svg', 'bar-reset'"),source.indexOf('return marker',source.indexOf("const marker = svgEl('svg', 'bar-reset'")))
+  const format=require('../../desktop/quota-format.js')
+  for(const [preview,expected] of [[false,'02-06 04:03 临期重置券'],[true,'重置券 02-06 04:03 到期']]){
+    const marker={style:{},dataset:{},setAttribute(k,v){this[k]=v},append(){}}
+    vm.runInNewContext(code,{format,preview,at:new Date(2026,1,6,4,3).getTime(),percent:30,svgEl:()=>marker})
+    assert.equal(marker.dataset.tooltip,expected)
+    assert.equal(marker['aria-label'],expected)
+    assert.equal(marker.tabindex,'0')
   }
 })

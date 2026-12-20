@@ -1,7 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Quota Deck",
-  "version": "0.5.7",
+  "mainBinaryName": "Quota Deck",
+  "version": "0.5.8",
   "identifier": "io.github.moyf.quota-deck-rust",
   "build": {
     "frontendDist": "dist",

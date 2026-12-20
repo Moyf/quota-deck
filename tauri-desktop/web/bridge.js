@@ -32,6 +32,7 @@
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
     edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
     weeklyDepth:0, previewNextWeek:false,
+    showWeekNav:saved.showWeekNav===true, showWeekEndpoint:saved.showWeekEndpoint===true,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
@@ -164,6 +165,7 @@
       earlyResets:early.serialize(),
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       edgeReverse:state.edgeReverse,edgePower:state.edgePower,
+      showWeekNav:state.showWeekNav,showWeekEndpoint:state.showWeekEndpoint,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
@@ -470,9 +472,18 @@
     emit()
   }
   function displayOption(key,value) {
-    if(!['balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
+    if(!['showWeekNav','showWeekEndpoint','balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
     const before=edgeLength()
     state[key]=value===true
+    if(key==='showWeekNav' && !state.showWeekNav) {
+      state.previewNextWeek=false
+      // Discard even a pending page request before hiding its return path.
+      if(weeklyOffset || state.charts.some(series=>series.lastWeek)) {
+        weeklyOffset=0
+        state.charts=state.charts.filter(series=>!series.lastWeek && !series.weekOffset)
+        void replot().then(emit)
+      }
+    }
     if(key==='edgeAutoHide'||(state.edgeAutoHide && before!==edgeLength()))void dock('configure')
     persisted()
     emit()

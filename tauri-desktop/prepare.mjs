@@ -196,12 +196,12 @@ adapt("        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%
 adapt("    plot.append(el('span', 'chart-empty', empty))", "    if (!initialGuide.length) plot.append(el('span', 'chart-empty', empty))")
 // With a scoped offline snapshot there is no live window block. Keep the
 // local history entry point even if both optional plots are disabled.
-adapt('        for (const series of state.charts || []) {', `        if (state.weeklyDepth > 0 && !state.charts?.some(series => series.lastWeek)) {
+adapt('        for (const series of state.charts || []) {', `        if (state.showWeekNav && state.weeklyDepth > 0 && !state.charts?.some(series => series.lastWeek)) {
           body.append(window.quotaCharts.weekNav({}, {historyOnly:true}, state.weeklyDepth))
         }
         for (const series of state.charts || []) {`)
 adapt('function windowBlock(win, now, options = {}) {', `function windowBlock(win, now, options = {}) {
-  const weekNav = window.quotaCharts.weekNav(win, options, state.weeklyDepth, state.previewNextWeek)
+  const weekNav = state.showWeekNav ? window.quotaCharts.weekNav(win, options, state.weeklyDepth, state.previewNextWeek) : null
   if (state.previewNextWeek && weekNav && options.codex) {
     const node = el('div', 'window window-next-week window-daily')
     node.dataset.resetAt = String(win.resetAt + win.periodMs)
@@ -217,7 +217,7 @@ adapt('function windowBlock(win, now, options = {}) {', `function windowBlock(wi
     updateWindowMeta(node, now)
     return node
   }`)
-adapt("    el('span', 'window-label', win.label),", "    weekNav ?? el('span', 'window-label', win.label),")
+adapt("    el('span', 'window-label', win.label),", "    ...(weekNav ? [weekNav] : node.dataset.earlyWeek ? [] : [el('span', 'window-label', win.label)]),")
 adapt("node.append(el('div', 'window-label', win.label + ' · 上周'))",
       "node.append(weekNav ?? el('div', 'window-label', win.label + ' · 上周'))")
 adapt('上周暂无记录', '该周暂无记录')
@@ -238,7 +238,7 @@ adapt("daily: display.daily, chartKinds: display,",
       "daily: state.extraProviders?.find(item => item.id === id)?.dailyWindowIds?.includes(win.id), chartKinds: display,")
 adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
       "  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar && Boolean(win.resetAt) && win.periodMs === 7 * format.DAY_MS)")
-adapt("  node.append(head)\n  addHistoryCharts", "  if (cutoff) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
+adapt("  node.append(head)\n  addHistoryCharts", "  if (cutoff && state.showWeekEndpoint) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
 adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
       "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: data.credits > 0 ? expiries : [],")
 adapt("  const percent = format.expectedPercent(Number(node.dataset.resetAt), Number(node.dataset.periodMs), now)", `  const end = Number(node.dataset.viewEnd || node.dataset.resetAt)
@@ -253,9 +253,11 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   const segments = window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))`)
 adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
       "...(deadline ? (expiries.includes(deadline) ? [{percent:100, at:deadline}] : []) : format.inPeriodResets(expiries, resetAt, periodMs, now)).map")
-adapt("format.formatMonthDay(at)} 到期", "format.formatDateTime(at)} 到期")
-adapt('marker.dataset.tooltip = `本周期内有重置券可用：',
-      "marker.dataset.tooltip = preview ? '重置券 ' + format.formatDateTime(at) + ' 到期' : `本周期内有重置券可用：")
+adapt('marker.dataset.tooltip = `本周期内有重置券可用：${format.formatMonthDay(at)} 到期`',
+      `const expiry = format.formatDateTime(at)
+        marker.dataset.tooltip = preview ? '重置券 ' + expiry + ' 到期' : expiry + ' 临期重置券'
+        marker.setAttribute('tabindex', '0')
+        marker.setAttribute('aria-label', marker.dataset.tooltip)`)
 adapt("  // 倒计时居左、重置时间居右", `  if (preview) {
     node.querySelector('.week-expiry-summary').textContent = resets.childElementCount
       ? '重置券到期' : '暂无已知到期券'

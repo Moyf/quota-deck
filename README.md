@@ -29,7 +29,7 @@
 
 右键挂件 → Codex →「添加提前重置」。按公告填写日期和时间，默认明天本地 08:00。选择地区时按目标日期处理夏令时，选固定 UTC 偏移时不随夏令时变化。检查本地时间预览后保存。若时间重复，请选择对应时刻。
 
-提前重置按账号和工作区保存，可设置未来时间。换周、使用重置券或自然重置时间变化都会保留设置，只有到期或手动移除才会清除。时间落在本周额度周期内时，挂件才显示倒计时和橘黄菱形。「重置前视图」以本周最近的可用重置券到期时间或提前重置时间为终点。此设置仅用于显示，不会执行重置。
+提前重置按账号和工作区保存，可设置未来时间。换周、使用重置券或自然重置时间变化都会保留设置，只有到期或手动移除才会清除。时间落在本周额度周期内时，挂件才显示倒计时和橘黄菱形。「重置券前」视图以本周最近的可用重置券到期时间或提前重置时间为终点。此设置仅用于显示，不会执行重置。
 
 ### 从命令行退出（Windows Tauri）
 
@@ -38,7 +38,7 @@
 ```powershell
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Quota Deck'
 $dir = (Get-ItemPropertyValue -LiteralPath $key -Name InstallLocation -ErrorAction Stop).Trim('"')
-$exe = Join-Path $dir 'quota-deck-tauri.exe'
+$exe = Join-Path $dir 'Quota Deck.exe'
 $quit = Start-Process -FilePath $exe -ArgumentList '--quit' -Wait -PassThru
 if ($quit.ExitCode -ne 0) { throw 'Quota Deck 未确认退出' }
 ```

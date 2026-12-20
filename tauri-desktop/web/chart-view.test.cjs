@@ -16,7 +16,7 @@ test('balance markers distinguish observations, scheduled dates and gaps without
     return markers.at(-1)
   }
   const full = render({kind:'restored'})
-  assert.match(full.dataset.tooltip,/12-15 00:03 观测到提前恢复满额\n73% → 100%（\+27 个百分点）/)
+  assert.match(full.dataset.tooltip,/12-15 00:03 观测到重置\n73% → 100%（\+27%）/)
   assert.equal(full.style.height,'27%')
   assert.equal(full['aria-label'],full.dataset.tooltip)
   const reset = render({kind:'scheduled',due:t-240000,from:90,to:85})
@@ -126,6 +126,20 @@ test('the rate scale is stable for minor changes and separate between views',()=
   assert.equal(hours.at(-1).end,6*hour)
 })
 
+test('weekly endpoint buttons use short labels and dispatch only changes',()=>{
+  for(const [lang,labels] of [['zh-CN',['整周','重置前']],['en',['Full week','Before reset']]]) {
+    const calls=[]
+    const document={documentElement:{lang},createElement:()=>({children:[],setAttribute(){},
+      append(child){this.children.push(child)},addEventListener(type,fn){this[type]=fn},matches:()=>false})}
+    const browser={document,quotaDeck:{weeklyView:key=>calls.push(key)}}
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser,document})
+    const buttons=browser.quotaCharts.switcher('week').children
+    assert.deepEqual(buttons.map(b=>b.textContent),labels)
+    for(const b of buttons)b.click()
+    assert.deepEqual(calls,['untilExpiry'])
+  }
+})
+
 test('weekly heading arrows flank the label and disable at the history limits',()=>{
   const calls=[]
   const document={createElement:()=>({dataset:{},children:[],setAttribute(){},
@@ -168,7 +182,7 @@ test('only a plain cycle start exactly at the time axis origin loses its marker 
   }
   assert.equal(render('cycleStarted',start).length,0)
   assert.equal(render('cycleStarted',start,start+1).length,0)
-  assert.match(render('cycleStarted',start+1,start)[0].dataset.tooltip,/新周期开始/)
+  assert.match(render('cycleStarted',start+1,start)[0].dataset.tooltip,/启动新周期（推算）/)
   for(const kind of ['cycleStartedEarly','cycleHandoff','cycleEnded']){
     assert.equal(render(kind,start)[0].tabIndex,0)
   }
@@ -184,10 +198,48 @@ test('confirmed cycle markers use official boundary time without inventing balan
   ]}, t=>(t-start)/60000*100, ()=>{throw Error('not a balance measurement')},
   ()=>({style:{},dataset:{},classList:new Set(),setAttribute(k,v){this[k]=v}}))
   assert.equal(markers.length,3)
-  assert.match(markers[0].dataset.tooltip,/08:00:00\.000 · 旧周期结束\n.*07:59:59\.500 · 新周期开始$/)
+  assert.match(markers[0].dataset.tooltip,/08:00:00\.000 · 旧周期结束\n.*07:59:59\.500 启动新周期（推算）\n首次调用后开始计时$/)
   assert.equal(markers[0].style.left,'0%')
-  assert.match(markers[1].dataset.tooltip,/08:03 · 周期内重置／新周期开始$/)
+  assert.match(markers[1].dataset.tooltip,/08:03 · 周期内重置／启动新周期（推算）\n首次调用后开始计时$/)
   assert.equal(markers[1].style.left,'30%')
   assert.equal(markers[1].style.height,'0%')
-  assert.match(markers[2].dataset.tooltip,/08:04 · 旧周期结束／新周期开始$/)
+  assert.match(markers[2].dataset.tooltip,/08:04 · 旧周期结束／启动新周期（推算）\n首次调用后开始计时$/)
+})
+
+test('a recovery and inferred start share one accessible marker only while their hit boxes overlap',()=>{
+  const t = new Date(2026,11,15,7,26).getTime()
+  function render(minutes, kind='inCycleReset', from=73, lang='zh-CN', to=100) {
+    let resize
+    class ResizeObserver {
+      constructor(callback) { resize = width => callback([{contentRect:{width,height:52}}]) }
+      observe() {}
+    }
+    const document = {documentElement:{lang}}
+    const browser = {QuotaFormat:window.QuotaFormat,document}
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser,document,ResizeObserver})
+    const nodes = []
+    browser.quotaCharts.balanceEvents({append:m=>nodes.push(m)}, {start:t-hour,end:t-hour+week,
+      resets:[{kind,t,from,to}], cycleMarkers:[{kind:'cycleStarted',t:t+minutes*60000}]},
+      at => (at-t+hour)/week*1000, v=>97-.94*v, ()=>({style:{},dataset:{},
+        classList:{add(){},toggle(k,on){this[k]=on}},setAttribute(k,v){this[k]=v}}))
+    resize?.(360)
+    return {nodes,resize}
+  }
+  const {nodes:[cycle,reset],resize} = render(29)
+  assert.equal(cycle.hidden,true)
+  assert.equal(reset['aria-label'],'12-15 07:26 观测到重置\n73% → 100%（+27%）\n\n12-15 07:55 启动新周期（推算）\n首次调用后开始计时')
+  assert.equal(reset.dataset.tooltip,reset['aria-label'])
+  assert.equal(reset.tabIndex,0)
+  resize(4500)
+  assert.equal(cycle.hidden,false)
+  assert.doesNotMatch(reset.dataset.tooltip,/周期/)
+  resize(240)
+  assert.equal(cycle.hidden,true)
+  assert.equal(render(120).nodes[0].hidden,true)
+  assert.ok(!render(480).nodes[0].hidden)
+  assert.ok(!render(29,'rise').nodes[0].hidden)
+  assert.ok(!render(29,'restored',10,'zh-CN',40).nodes[0].hidden)
+  assert.match(render(29,'restored',null).nodes[1].dataset.tooltip,/— → 100%\n/)
+  assert.match(render(29,'restored',84,'en').nodes[1].dataset.tooltip,/Reset observed\n84% → 100% \(\+16%\)\n\n.*New cycle starts \(estimated\)/)
+  assert.equal(render(0).nodes[0].hidden,true)
 })
