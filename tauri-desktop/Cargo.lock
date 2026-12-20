@@ -2558,6 +2558,7 @@ dependencies = [
  "tauri-runtime",
  "tempfile",
  "tokio",
+ "windows-registry",
  "windows-sys 0.61.2",
  "zeroize",
 ]
