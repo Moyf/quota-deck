@@ -166,10 +166,12 @@ test('early reset keeps legacy announcements across deadline changes, disconnect
   for (const deadline of [end,end+1000,end-1000,end+2*24*HOUR]) {
     source.bind(id,week(deadline))
     assert.deepEqual({...source.inWeek()},entry)
+    assert.deepEqual({...source.advice()},{owner:id,at:entry.at,end:deadline})
   }
   for (const data of [undefined,week(entry.at),week(entry.at-HOUR)]) {
     source.bind(id,data)
     assert.equal(source.inWeek(),null)
+    assert.equal(source.advice(),null)
     assert.deepEqual({...source.current()},entry)
     const menu=source.actions((id,label,click,enabled)=>({id,enabled}),()=>{})
     assert.equal(menu[0].enabled,true)
@@ -720,6 +722,44 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
   assert.equal((await bridge.state()).providers.example.needsAuthorization,true)
   assert.deepEqual(Array.from((await bridge.state()).extraCharts.example??[]),[])
   assert.equal(saved,false)
+})
+
+test('adaptive advice defaults on, survives restart and stays out of usage reports',async()=>{
+  const key='quota-deck-rust-display-v1',owner='a'.repeat(64)
+  const at=Date.now()+HOUR,end=at+HOUR
+  const storage=new Map([[key,JSON.stringify({weighted:{creditDeadline:false},
+    earlyResets:{[owner]:{at,zone:'local'}},rateForecastMode:'adaptive',preferences:{rateChart:'medium'}})]])
+  const response=name=>{
+    if(name==='refresh') return {displayKey:owner,providers:{codex:{data:{windows:[{periodMs:168*HOUR,resetAt:end}]}}}}
+    if(name==='codex_charts'||name==='list_electron_sources')return []
+    if(name==='open_weekly_report')return
+    assert.fail(name)
+  }
+  const {live,settings,calls}=mock(response,storage)
+  await live.events.click()
+  const chart=()=>calls.findLast(([name])=>name==='codex_charts')[1]
+  assert.equal(chart().weighted.showUsageAdvice,true)
+  assert.equal(chart().weighted.creditDeadline,false)
+  assert.deepEqual({...chart().earlyReset},{owner,at,end})
+  settings.select('showUsageAdvice')
+  assert.equal(chart().weighted.showUsageAdvice,false)
+  assert.equal(JSON.parse(storage.get(key)).weighted.showUsageAdvice,false)
+  const restored=mock(response,storage)
+  await restored.live.events.click()
+  let model=await restored.settings.read()
+  restored.settings.subscribe(next=>{model=next})
+  const control=()=>model.items.find(i=>i.id==='rateChart').children.find(i=>i.id==='showUsageAdvice')
+  assert.equal(control().checked,false)
+  restored.settings.select('rateMode:advanced')
+  assert.equal(control(),undefined)
+  restored.settings.select('rateMode:adaptive')
+  assert.equal(control().checked,false)
+  restored.settings.resetTuning()
+  assert.equal(control().checked,true)
+  restored.settings.select('weeklyReport')
+  const report=restored.calls.findLast(([name])=>name==='open_weekly_report')[1]
+  assert.deepEqual(Object.keys(report.weighted).sort(),['gapFactor','rateRadius'])
+  assert.equal(report.earlyReset,undefined)
 })
 
 test('native chart changes stay offline and stale replies cannot replace a newer view', async()=>{

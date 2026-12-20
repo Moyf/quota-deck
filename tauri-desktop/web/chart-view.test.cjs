@@ -91,7 +91,7 @@ test('coupon view clips forecasts to the same endpoint without changing the unde
   assert.equal(view.budget,null)
   assert.equal(view.rate,plot.rate)
   assert.deepEqual(plot,original)
-  const target=charts.until({...plot,creditTarget:10*hour},10*hour)
+  const target=charts.until({...plot,budget:{remaining:30,adviceActive:true,targetAt:10*hour}},10*hour)
   assert.equal(target.budget.remaining,30)
   const earlier={...plot,budget:{remaining:30,depletionAt:14*hour}}
   assert.equal(charts.until(earlier,15*hour).budget.depletionAt,14*hour)
@@ -111,8 +111,11 @@ test('coupon caption keeps the gold depletion time, separate from the green proj
     assert.equal(title.textContent,'实测 3.0')
     return title.children
   }
-  assert.deepEqual(render({meanPerHour:2,depletionAt}),['预测均速 2.0','预计 12-16 23:00 耗尽'])
-  assert.deepEqual(render({meanPerHour:2}),['目标均速 2.0'])
+  assert.deepEqual(render({meanPerHour:2,depletionAt,targetAt:depletionAt+hour}),['预测均速 2.0','预计 12-16 23:00 耗尽'])
+  assert.deepEqual(render({meanPerHour:2}),['预测均速 2.0'])
+  assert.deepEqual(render({meanPerHour:2,depletionAt,targetAt:depletionAt-hour,adviceActive:true}),['建议均速 2.0'])
+  assert.equal(charts.guidance({depletionAt,targetAt:depletionAt-hour}), '')
+  assert.match(charts.guidance({depletionAt,targetAt:depletionAt-hour,adviceActive:true}), /建议.*22:00/)
   assert.deepEqual(render(null),[])
 })
 test('the rate scale is stable for minor changes and separate between views',()=>{

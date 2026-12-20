@@ -16,6 +16,8 @@ pub(crate) struct ChartSession {
     revision: u64,
 }
 
+pub(crate) type ChartRequest = (Arc<Dataset>, u64, Option<EarlyDepletion>);
+
 impl ChartSession {
     pub fn replace(&mut self, data: Option<Arc<Dataset>>, same_owner: bool) {
         self.dataset = data;
@@ -25,7 +27,7 @@ impl ChartSession {
         }
     }
 
-    pub fn request(&mut self) -> Option<(Arc<Dataset>, u64, Option<EarlyDepletion>)> {
+    pub fn request(&mut self) -> Option<ChartRequest> {
         let dataset = self.dataset.clone()?;
         self.revision = self.revision.wrapping_add(1);
         Some((dataset, self.revision, self.early.clone()))
@@ -201,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn advanced_keeps_the_official_window_after_adaptive() {
+    fn adaptive_targets_and_session_state_stay_out_of_advanced() {
         const HOUR: u64 = 3_600_000;
         let now = 2 * WEEK;
         let reset = now + 48 * HOUR;
@@ -222,6 +224,26 @@ mod tests {
             })))
         };
         let weekly = |left| make(left, reset, None, "plus");
+        let credit = now + 12 * HOUR;
+        let data = make(39, reset, Some(credit), "plus");
+        let plot = |show_usage_advice, credit_deadline, advice_deadline| {
+            codex(&data, Mode::Adaptive, 0, now, 60, quota_deck_forecast::WeightedOptions {
+                show_usage_advice, credit_deadline, advice_deadline, ..Default::default()
+            }, 20).remove(0)
+        };
+        let natural = plot(false, false, None);
+        let manual = now + 6 * HOUR;
+        let advice = plot(true, true, Some(manual));
+        assert_eq!(advice["budget"]["targetAt"], manual);
+        assert_eq!(advice["budget"]["adviceActive"], true);
+        assert_eq!(advice["budget"]["depletionAt"], natural["budget"]["depletionAt"]);
+        assert_eq!(advice["projection"], natural["projection"]);
+        assert_eq!(advice["end"], reset);
+        assert_eq!(plot(false, true, Some(manual))["guide"], natural["guide"]);
+        assert_eq!(plot(true, true, Some(now))["budget"]["targetAt"], credit);
+        assert_eq!(plot(true, true, Some(credit+HOUR))["budget"]["targetAt"], credit);
+        assert_eq!(plot(true, false, Some(credit+HOUR))["budget"]["targetAt"], credit+HOUR);
+        assert_eq!(plot(true, false, Some(reset))["budget"]["targetAt"], reset);
         let mut session = ChartSession::default();
         let draw = |s: &mut ChartSession, input, same, mode, offset| {
             s.replace(Some(input), same);
@@ -230,9 +252,17 @@ mod tests {
             s.finish(revision, early);
             plots.into_iter().next().unwrap()
         };
-        draw(&mut session, weekly(39), true, Mode::Adaptive, 0);
+        let risk = draw(&mut session, weekly(39), true, Mode::Adaptive, 0);
+        assert_eq!(risk["budget"]["nearLimit"], true);
+        assert!(risk["budget"]["depletionAt"].as_u64().unwrap() < reset);
+        assert!(session.early.is_some());
+        draw(&mut session, weekly(39), true, Mode::Adaptive, 1);
+        assert!(session.early.is_some());
+        let (_, late, old) = session.request().unwrap();
         let advanced = draw(&mut session, weekly(41), true, Mode::Advanced, 0);
         let fresh = codex(&weekly(41), Mode::Advanced, 0, now, 60, Default::default(), 20);
+        session.finish(late, old);
+        assert!(session.early.is_none());
         assert_eq!(advanced, fresh[0]);
         assert!(advanced["budget"].is_null());
         assert_eq!(advanced["guide"].as_array().unwrap().last().unwrap()[0], reset);

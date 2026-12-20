@@ -477,22 +477,12 @@ mod desktop {
         early_reset: Option<Value>,
     ) -> Result<Vec<Value>, &'static str> {
         let charts = &state.snapshot.charts;
-        let owner = early_reset.as_ref().and_then(|value| value["owner"].as_str());
-        let Some((data, revision, mut early, owner_matches)) = state.snapshot.chart_request(owner)? else {
+        let reset = early_reset.as_ref().filter(|_| mode == Mode::Adaptive && weekly_offset == 0);
+        let Some((data, revision, mut early)) = state.snapshot.chart_request(reset, &mut weighted)? else {
             return Ok(vec![]);
         };
-        weighted.advice_deadline = None;
         let (plots, early) = tauri::async_runtime::spawn_blocking(move || {
             let now = providers::clock();
-            if weekly_offset == 0 && owner_matches {
-                if let Some(value) = early_reset {
-                    weighted.advice_deadline = value["at"].as_u64().filter(|&at| {
-                        data.weekly_reset().is_some_and(|end| {
-                            value["end"].as_u64() == Some(end) && now < at && at < end
-                        })
-                    });
-                }
-            }
             let plots = charts::codex_with_state(
                 &data, mode, weekly_offset, now, interval_minutes.clamp(1, 60),
                 weighted, smooth_minutes, &mut early,

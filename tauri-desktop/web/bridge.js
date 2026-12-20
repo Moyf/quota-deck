@@ -235,7 +235,7 @@
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
         weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes,
-        earlyReset:early.advice()
+        earlyReset:mode==='adaptive' && !weeklyOffset ? early.advice() : null
       })
       if (version === chartVersion && !state.disconnected) {
         state.charts = plots
@@ -498,7 +498,8 @@
   async function weeklyReport(exportDialog=false){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{week:weeklyOffset||1,exportDialog,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+      const {smoothMinutes,gapFactor,rateRadius}=state.preferences.tuning
+      await invoke('open_weekly_report',{week:weeklyOffset||1,exportDialog,smoothMinutes,light:state.resolvedTheme==='light',weighted:{gapFactor,rateRadius}})
     } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
