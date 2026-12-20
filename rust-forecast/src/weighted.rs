@@ -13,6 +13,7 @@ pub struct WeightedOptions {
     pub credit_deadline: bool,
     pub show_usage_advice: bool,
     /// Validated one-time target for this account and official window.
+    #[serde(skip)]
     pub advice_deadline: Option<u64>,
     pub deadline_minutes: u16,
     pub gap_factor: f64,

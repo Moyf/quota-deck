@@ -91,13 +91,16 @@ struct Bucket {
     start: i64,
     end: i64,
     target: i64,
+    imminent: bool,
     used: f64,
 }
 impl Bucket {
     fn finish(&self, period: i64, rushes: &mut Vec<Rush>) {
-        // Two hours' pro-rata allocation plus one point for integer metering.
+        // Allow larger bursts away from deadlines. Use the same hourly
+        // allowance regardless of how often the provider was polled.
         // This threshold never clips the guide or the measured series.
-        let threshold = 1. + 2. * 100. * HOUR as f64 / period as f64;
+        let hours = if self.imminent { 2. } else { 8. };
+        let threshold = 1. + hours * 100. * HOUR as f64 / period as f64;
         if self.used > threshold {
             // Keep the event visible in the habit profile. The learned drop
             // joins the identity with slope one and approaches 2 * threshold.
@@ -135,7 +138,8 @@ pub(super) fn rushes<'a>(
             continue;
         }
         let deadline = a.credit_deadline.unwrap_or(a.window.reset);
-        if pressure(win.period, deadline - a.t, opts) <= 0. {
+        let imminent = pressure(win.period, deadline - a.t, opts) > 0.;
+        if !imminent && win.period != super::WEEK {
             continue;
         }
         let until = (deadline - a.t).max(1);
@@ -145,6 +149,7 @@ pub(super) fn rushes<'a>(
             bucket = Bucket {
                 start: a.t,
                 target,
+                imminent,
                 ..Default::default()
             };
         }
@@ -220,8 +225,9 @@ mod tests {
                 Default::default(),
                 false,
             );
-            assert!((area(&guide) - 100.).abs() < 1e-6);
-            assert!(guide.iter().all(|p| (p.1 - guide[0].1).abs() < 1e-8));
+            // One sprint alone cannot establish a sustained weekly rate.
+            assert!(area(&guide) < 100.);
+            assert_eq!(guide.last().unwrap().0, next.reset as f64);
             // Advanced still sees the original activity.
             assert!(weighted::fit(&Utc, &rows, next, fresh.t, Default::default()).is_some());
         }
@@ -266,7 +272,7 @@ mod tests {
             let at = |curve: &[crate::Point]| curve.iter().find(|p| p.0 >= t).unwrap().1;
             assert!(at(&protected) < at(&ordinary) * 0.6);
         }
-        assert!((area(&protected) - 100.).abs() < 1e-8);
+        assert!(area(&protected) <= 100. + 1e-8);
     }
 
     #[test]
@@ -324,9 +330,11 @@ mod tests {
         }
         assert_eq!(advanced.guide, plot(&s, Mode::Advanced).guide);
         assert_eq!(daily.guide, plot(&s, Mode::Daily).guide);
-        // Without coupon evidence an ordinary burst is retained.
+        // An ordinary burst is also bounded, but less than a coupon rush.
         let obs = crate::Observations::codex(&s);
         let samples = crate::samples(&obs, true);
-        assert!(rushes(samples.iter(), week(reset), Default::default(), 1.5).is_empty());
+        let ordinary = rushes(samples.iter(), week(reset), Default::default(), 1.5);
+        assert!(!ordinary.is_empty());
+        assert!(plot(&s, Mode::Adaptive).total > with.total);
     }
 }

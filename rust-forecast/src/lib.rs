@@ -62,7 +62,7 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
-    /// Present only when the fitted usage curve exhausts the budget early.
+    /// Natural forecast, even when the visible guide ends at an earlier target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depletion_at: Option<u64>,
     pub duration_ms: u64,
@@ -70,7 +70,8 @@ pub struct Budget {
     pub mean_per_hour: f64,
     pub pressure: f64,
     pub advice_active: bool,
-    pub advice_deadline_at: Option<u64>,
+    pub target_at: u64,
+    pub near_limit: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,7 +92,8 @@ pub struct EarlyDepletion {
     id: String,
     plan: Option<String>,
     reset: u64,
-    credit: Option<u64>,
+    target: Option<u64>,
+    remaining: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -563,7 +565,7 @@ pub fn calculate_with_state<T: TimeZone>(
     let rows = if mode == Mode::Off {
         vec![]
     } else {
-        samples(input, mode == Mode::Adaptive && options.credit_deadline)
+        samples(input, mode == Mode::Adaptive)
     };
     let mut result = vec![];
     for value in &provider.windows {
@@ -623,45 +625,50 @@ pub fn calculate_with_state<T: TimeZone>(
                     ),
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
-                        let manual = options.advice_deadline
-                            .filter(|_| win.period == WEEK)
-                            .and_then(|t| i64::try_from(t).ok())
-                            .filter(|&t| now < t && t < win.reset);
-                        let end = credit_target.into_iter().map(|t| t as i64)
-                            .chain(manual).min().unwrap_or(win.reset);
-                        let key = (win.period == WEEK).then(|| EarlyDepletion {
-                            id: value.id.clone(),
-                            plan: provider.plan.clone(),
-                            reset: value.reset,
-                            credit: credit_target,
+                        let manual = options
+                            .advice_deadline
+                            .filter(|&t| win.period == WEEK && (now as u64) < t && t < value.reset);
+                        let target = credit_target.into_iter().chain(manual).min();
+                        let end = target.unwrap_or(value.reset);
+                        let prior = previous.as_ref().filter(|p| {
+                            win.period == WEEK
+                                && p.id == value.id
+                                && p.plan == provider.plan
+                                && p.target == target
+                                && remaining <= p.remaining
+                                && p.reset.abs_diff(value.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS
                         });
-                        let continuing = key
-                            .as_ref()
-                            .zip(previous.as_ref())
-                            .is_some_and(|(current, previous)| {
-                                current.id == previous.id
-                                    && current.plan == previous.plan
-                                    && current.credit == previous.credit
-                                    && current.reset.abs_diff(previous.reset)
-                                        <= SAME_WINDOW_RESET_TOLERANCE_MS
-                            });
                         let projection = adaptive::projection(
-                            tz, &scoped, win, now, end, remaining, options, continuing,
+                            tz,
+                            &scoped,
+                            win,
+                            now,
+                            end as i64,
+                            remaining,
+                            options,
+                            prior.is_some(),
                         );
-                        if remaining > 0. && projection.points.len() > 1 {
-                            let until = projection.depletion_at.map(|t| t as i64).unwrap_or(win.reset);
-                            if until < end {
-                                *early = key;
+                        if let Some(&(until, _)) = projection.points.last() {
+                            if win.period == WEEK && projection.near_limit {
+                                *early = Some(EarlyDepletion {
+                                    id: value.id.clone(),
+                                    plan: provider.plan.clone(),
+                                    reset: prior.map_or(value.reset, |p| p.reset),
+                                    target,
+                                    remaining,
+                                });
                             }
-                            let duration = (projection.points.last().unwrap().0.round() as i64 - now).max(1);
+                            let duration = (until.round() as i64 - now).max(1);
                             budget = Some(Budget {
                                 depletion_at: projection.depletion_at,
                                 duration_ms: duration as u64,
                                 remaining,
-                                mean_per_hour: area(&projection.points) * HOUR as f64 / duration as f64,
+                                mean_per_hour: area(&projection.points) * HOUR as f64
+                                    / duration as f64,
                                 pressure: projection.pressure,
                                 advice_active: projection.advice_active,
-                                advice_deadline_at: projection.advice_active.then_some(end as u64),
+                                target_at: end,
+                                near_limit: projection.near_limit,
                             });
                         }
                         projection.points
