@@ -26,6 +26,12 @@ window.quotaControls = function (host) {
     const provider=s.providers[id]
     const source=host.sources.find(x=>x.id===id)
     const error=provider?.error
+    if(source?.loopback && typeof error==='string' && /^(本机采集|无法连接本机采集器)/.test(error)){
+      const reason=error.replace(/；显示上次成功数据$/, '')
+      const previous=provider.stale && provider.data && provider.dataAt
+      statuses[id]={kind:'error',text:previous ? reason+' · 上次 '+window.QuotaFormat.formatDateTime(provider.dataAt) : reason}
+      continue
+    }
     statuses[id]=error ? {kind:'error',text:/401|认证/.test(error)?'认证失败':/密钥|Key/.test(error)?'请检查 API Key':
       /429/.test(error)?'请求过于频繁':/超时/.test(error)?'请求超时':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
       provider?.data ? {kind:'ok',text:'已连接',updated:provider.dataAt?window.QuotaFormat.formatClock(provider.dataAt):null} :

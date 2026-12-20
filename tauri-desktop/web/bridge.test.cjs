@@ -295,6 +295,27 @@ test('settings errors survive refresh independently and clear on successful retr
   assert.ok(!trays.at(-1).items.some(i=>i.label?.includes('窗口请求失败')))
 })
 
+test('local collector status preserves the last sample time and clears on recovery',async()=>{
+  const source={id:'meter',name:'Meter',loopback:true,saved:true,revision:'rev'}
+  const at=Date.now()-3600000
+  let stale=true
+  const {events,messages,timers}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_charts')return []
+    if(name==='refresh_extra_source')return {source,provider:{dataAt:at,data:{windows:[]},stale,
+      error:stale?'本机采集器未连接 VPN；显示上次成功数据':null}}
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const status=()=>messages.findLast(m=>m.type==='model').value.statuses.meter
+  assert.equal(status().text,'本机采集器未连接 VPN · 上次 '+require('../../desktop/quota-format.js').formatDateTime(at))
+  stale=false
+  await Array.from(timers.keys())[0]()
+  assert.equal(status().kind,'ok')
+})
+
 test('loopback keeps key consent, skips proxies and distinguishes timed requests',async()=>{
   const source={id:'example-local',name:'Local',loopback:true,revision:'example',saved:true,
     url:'http://localhost:18080/usage'}
