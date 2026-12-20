@@ -114,16 +114,30 @@ fn with<T>(app: &AppHandle, f: impl FnOnce(&mut State) -> T) -> T {
     f(&mut guard)
 }
 
+fn repair_needed(app: &AppHandle) -> bool {
+    #[cfg(all(windows, not(feature = "portable")))]
+    return nsis::repair_needed(app);
+    #[cfg(not(all(windows, not(feature = "portable"))))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 fn candidate(app: &AppHandle, raw: Value) -> Outcome<Option<Candidate>> {
     public_key(KEY).ok_or(UNAVAILABLE)?;
     let platform =
         target(std::env::consts::OS, std::env::consts::ARCH).ok_or("此平台暂不支持应用内更新")?;
-    let Some(file) = validate(&raw, &app.package_info().version, platform)? else {
+    let repair = repair_needed(app);
+    let Some(file) = validate_release(&raw, &app.package_info().version, platform, repair)? else {
         return Ok(None);
     };
     let updater = app
         .updater_builder()
         .target(platform.0)
+        .version_comparator(move |current, release| {
+            release.version > current || (repair && release.version == current)
+        })
         .restart_after_install(true)
         // The plugin normally hides all windows and removes the tray BEFORE
         // ShellExecuteW. On failure the old process would be unreachable. We
@@ -175,6 +189,8 @@ pub(crate) fn setup(app: &AppHandle, smoke: bool) {
         revision: 0,
         phase: if cached.is_some() {
             Phase::Available
+        } else if !smoke && repair_needed(app) {
+            Phase::Error("安装未完成，请检查更新以修复，或从 Releases 重新安装")
         } else {
             Phase::Idle
         },
@@ -281,7 +297,11 @@ async fn check(app: &AppHandle, manual: bool) -> Value {
     let result = async {
         let data = fetch(MANIFEST, MANIFEST_LIMIT, 15, |_, _| {}).await?;
         let raw = serde_json::from_slice(&data).map_err(|_| INVALID)?;
-        candidate(app, raw)
+        let found = candidate(app, raw)?;
+        if found.is_none() && repair_needed(app) {
+            return Err("安装未完成，请从 Releases 重新安装当前版或新版");
+        }
+        Ok(found)
     }
     .await;
     with(app, |s| {
@@ -349,6 +369,7 @@ pub(crate) fn updater_skip(window: WebviewWindow, version: String) -> Outcome<Va
     let app = settings(&window)?;
     with(app, |s| {
         if s.phase != Phase::Available
+            || version == env!("CARGO_PKG_VERSION")
             || !s
                 .candidate
                 .as_ref()
@@ -440,6 +461,10 @@ fn commit(app: &AppHandle, update: Update, bytes: Vec<u8>, saved: bool) -> Outco
         || {
             #[cfg(all(windows, feature = "portable"))]
             return super::portable::install(&bytes, &update.version);
+            #[cfg(all(windows, not(feature = "portable")))]
+            if !nsis::permits(app, &update.version) {
+                return Err("安装状态已改变，请重新检查更新或手动安装");
+            }
             #[cfg(not(all(windows, feature = "portable")))]
             update
                 .install(bytes)

@@ -75,6 +75,14 @@ FunctionEnd
     ${EndIf}
     SetOutPath "$INSTDIR"
   ${EndIf}
+  ; The main EXE is written before the uninstaller and version information.
+  ; Leave a hint for the new EXE if this /UPDATE stops between those steps.
+  ${If} $UpdateMode = 1
+    ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
+    ${If} $0 == '"$INSTDIR"'
+      WriteRegStr HKCU "${UNINSTKEY}" "QuotaDeckPendingVersion" "${VERSION}"
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro QdMigrateShortcut folder
@@ -96,15 +104,20 @@ FunctionEnd
 !macro NSIS_HOOK_POSTINSTALL
   ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
   ReadRegStr $1 HKCU "${UNINSTKEY}" "DisplayVersion"
-  ${If} $INSTDIR == $QdLegacyDir
-  ${AndIf} $0 == '"$INSTDIR"'
+  ${If} $0 == '"$INSTDIR"'
   ${AndIf} $1 == "${VERSION}"
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
   ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe"
-    !insertmacro QdMigrateShortcut "$SMPROGRAMS"
-    !insertmacro QdMigrateShortcut "$DESKTOP"
-    DeleteRegKey HKCU "${QD_UNINSTALL}"
-    DeleteRegValue HKCU "Software\github\${QD_OLD}" ""
-    DeleteRegKey /ifempty HKCU "Software\github\${QD_OLD}"
+    ReadRegStr $2 HKCU "${MANUPRODUCTKEY}" ""
+    ${If} $2 == $INSTDIR
+      DeleteRegValue HKCU "${UNINSTKEY}" "QuotaDeckPendingVersion"
+    ${EndIf}
+    ${If} $INSTDIR == $QdLegacyDir
+      !insertmacro QdMigrateShortcut "$SMPROGRAMS"
+      !insertmacro QdMigrateShortcut "$DESKTOP"
+      DeleteRegKey HKCU "${QD_UNINSTALL}"
+      DeleteRegValue HKCU "Software\github\${QD_OLD}" ""
+      DeleteRegKey /ifempty HKCU "Software\github\${QD_OLD}"
+    ${EndIf}
   ${EndIf}
 !macroend
