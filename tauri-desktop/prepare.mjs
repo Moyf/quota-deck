@@ -238,8 +238,9 @@ adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   if (hourly) node.dataset.hourly = '1'`)
 adapt("daily: display.daily, chartKinds: display,",
       "daily: state.extraProviders?.find(item => item.id === id)?.dailyWindowIds?.includes(win.id), chartKinds: display,")
-adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
-      "  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar && Boolean(win.resetAt) && win.periodMs === 7 * format.DAY_MS)")
+adapt("  // 按天显示只对周窗口有意义：切成 7 个时间块，下方逐块标日期。\n  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
+      `  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar &&
+    Boolean(win.resetAt) && (options.codex ? win.periodMs === 7 * format.DAY_MS : win.periodMs > 0))`)
 adapt("  node.append(head)\n  addHistoryCharts", "  if (cutoff && state.showWeekEndpoint) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
 adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
       "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: data.credits > 0 ? expiries : [],")
@@ -252,7 +253,10 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   const periodMs = end - start
   const preview = node.classList.contains('window-next-week')
   if (!preview) updateTimeProgress(node, now)
-  const segments = window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))`)
+  const segments = node.classList.contains('window-daily')
+    ? window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly)) : []`)
+adapt("  const resets = node.querySelector('.bar-resets')", `  if (days && periodMs > 10 * format.DAY_MS) window.quotaCharts.fitDates(days)
+  const resets = node.querySelector('.bar-resets')`)
 adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
       "...(deadline ? (expiries.includes(deadline) ? [{percent:100, at:deadline}] : []) : format.inPeriodResets(expiries, resetAt, periodMs, now)).map")
 adapt('marker.dataset.tooltip = `本周期内有重置券可用：${format.formatMonthDay(at)} 到期`',

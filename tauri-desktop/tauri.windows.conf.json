@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "windows/Quota Deck.VisualElementsManifest.xml": "Quota Deck.VisualElementsManifest.xml",
+      "windows/tile-150.png": "tile-150.png",
+      "windows/tile-70.png": "tile-70.png"
+    }
+  }
+}

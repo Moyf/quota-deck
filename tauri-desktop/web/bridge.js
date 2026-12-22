@@ -210,9 +210,7 @@
     state.extraCharts = Object.fromEntries(state.extraProviders.map(s => {
       const byDay = extraDisplay.get(s.id)?.naturalDay === true
       const plots = extraPlots.get(s.id) ?? []
-      s.dailyWindowIds = s.display.daily && !byDay ? plots.filter(
-        plot => plot.naturalDay && plot.end - plot.start === 7 * 86400000
-      ).map(plot => plot.id) : []
+      s.dailyWindowIds = s.display.daily && !byDay ? plots.filter(plot => plot.naturalDay).map(plot => plot.id) : []
       const visible = s.display.balance || s.display.rate
       return [s.id, visible ? plots.map(({naturalDay,...cycle}) => ({
         ...(byDay && naturalDay ? naturalDay : cycle), owner:s.id

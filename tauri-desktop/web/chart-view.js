@@ -57,7 +57,14 @@ window.quotaCharts = (() => {
   }
 
   function ticks(end, period, short) {
-    if (!short || period > 36 * hour) return format.daySegments(end, period)
+    if (!short || period > 36 * hour) {
+      // Custom cycles can span 366 days plus partial days at both ends.
+      const days = format.daySegments(end, period, 368)
+      if (period > 10 * format.DAY_MS) {
+        for (const day of days) day.label = day.label.slice(-2)
+      }
+      return days
+    }
     const step = [5,10,15,30,60,120,180,240,360].map(n=>n*60000).find(n=>n*8>=period)
     const result = []
     for (let at = end - period; at < end;) {
@@ -71,6 +78,33 @@ window.quotaCharts = (() => {
   }
 
   const en = /^en/i.test(window.document?.documentElement?.lang)
+  // Keep every midnight divider. Thin only the labels, anchored on today.
+  function fitDates(row) {
+    if (!row.classList.contains('compact-dates')) {
+      row.classList.add('compact-dates')
+      new ResizeObserver(() => fitDates(row)).observe(row)
+    }
+    const bounds = row.getBoundingClientRect()
+    if (!bounds.width || !row.children.length) return
+    const days = Array.from(row.children)
+    const anchor = Math.max(0, days.findIndex(day => day.classList.contains('is-today')))
+    const spacing = 1.5 * parseFloat(getComputedStyle(row).fontSize)
+    const centers = days.map(day => {
+      const {left, width} = day.getBoundingClientRect()
+      // The first and last day can be only a few minutes wide.
+      return Math.min(bounds.right - spacing/2, Math.max(bounds.left + spacing/2, left + width/2))
+    })
+    days[anchor].style.visibility = ''
+    for (const step of [-1, 1]) {
+      let last = centers[anchor]
+      for (let i = anchor + step; i >= 0 && i < days.length; i += step) {
+        const fits = Math.abs(centers[i] - last) >= spacing
+        days[i].style.visibility = fits ? '' : 'hidden'
+        if (fits) last = centers[i]
+      }
+    }
+  }
+
   function weekNav(win, options, depth, preview = false) {
     const series = options.series
     const weekly = options.codex && win.periodMs === week && Number.isFinite(win.resetAt)
@@ -308,5 +342,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {weekCutoff,until,axis,ticks,weekNav,switcher,guidance,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,fitDates,weekNav,switcher,guidance,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()

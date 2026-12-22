@@ -26,6 +26,12 @@ window.quotaControls = function (host) {
     const provider=s.providers[id]
     const source=host.sources.find(x=>x.id===id)
     const error=provider?.error
+    if(source?.loopback && typeof error==='string' && /^(本机采集|无法连接本机采集器)/.test(error)){
+      const reason=error.replace(/；显示上次成功数据$/, '')
+      const previous=provider.stale && provider.data && provider.dataAt
+      statuses[id]={kind:'error',text:previous ? reason+' · 上次 '+window.QuotaFormat.formatDateTime(provider.dataAt) : reason}
+      continue
+    }
     statuses[id]=error ? {kind:'error',text:/401|认证/.test(error)?'认证失败':/密钥|Key/.test(error)?'请检查 API Key':
       /429/.test(error)?'请求过于频繁':/超时/.test(error)?'请求超时':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
       provider?.data ? {kind:'ok',text:'已连接',updated:provider.dataAt?window.QuotaFormat.formatClock(provider.dataAt):null} :
@@ -64,7 +70,6 @@ window.quotaControls = function (host) {
         const plots=host.plots.get(id)??[]
         const hasCycle=plots.some(plot=>plot.naturalDay)
         const natural=host.overrides.get(id)?.naturalDay===true || !hasCycle
-        const weekly=!natural && plots.some(plot=>plot.naturalDay && plot.end-plot.start===7*86400000)
         const period=(key,label,active,enabled)=>({
           ...option('period:'+key,label,()=>setDisplay(source,'naturalDay',key==='day'),enabled),
           type:'radio',checked:active
@@ -80,8 +85,8 @@ window.quotaControls = function (host) {
               period('cycle','重置周期',!natural,hasCycle),
               period('day','自然日',natural,true)
             ]),
-            check(id+':daily',weekly?'按天分隔':'按天分隔（仅限周重置图）',
-              weekly && view.daily,()=>setDisplay(source,'daily',!view.daily),weekly),
+            check(id+':daily',natural?'按天分隔（仅限重置周期）':'按天分隔',
+              !natural && view.daily,()=>setDisplay(source,'daily',!view.daily),!natural),
             ...[['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))

@@ -31,6 +31,47 @@ const VAULT: &str = "io.github.moyf.quota-deck-rust/extra/";
 const REAUTHORIZE: &str = "地址或配置已变化，已暂停；请核对并重新授权";
 const MISSING: &str = "未授权此供应商";
 
+// Never surface an endpoint's arbitrary error text in the widget or tray.
+fn collector_issue(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "vpn_offline" => "本机采集器未连接 VPN",
+        "key_not_loaded" => "本机采集器未加载 SSH 密钥",
+        "authorization_denied" => "本机采集器 SSH 授权失败，请核对后手动刷新",
+        "host_key_changed" => "本机采集器 SSH 主机身份校验失败，请核对指纹",
+        "ssh_unavailable" => "本机采集器无法连接 SSH",
+        "connection_error" | "timeout" => "本机采集器查询超时或连接失败",
+        "accounting_error" | "accounting_warning" | "invalid_result" => "本机采集器未取得有效用量",
+        "refreshing" => "本机采集器正在更新",
+        "internal_error" => "本机采集器运行异常",
+        _ => return None,
+    })
+}
+
+async fn fetch_local(request: reqwest::RequestBuilder) -> Result<Value, Failure> {
+    let response = request.send().await.map_err(|err| {
+        if err.is_timeout() {
+            Failure::Retry("本机采集器响应超时")
+        } else if err.is_connect() {
+            Failure::Retry("无法连接本机采集器，请检查是否运行")
+        } else if err.is_request() && !err.is_builder() {
+            Failure::Retry("本机采集器连接中断")
+        } else {
+            Failure::Stop("本机接口请求失败")
+        }
+    })?;
+    if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        if let Some(message) = response
+            .headers()
+            .get("X-Quota-Status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(collector_issue)
+        {
+            return Err(Failure::Stale(message));
+        }
+    }
+    providers::checked_json(response, true).await
+}
+
 fn target(id: &str) -> Result<String, &'static str> {
     if id.len() > 40
         || !id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -452,14 +493,15 @@ impl ExtraService {
                 if s.loopback && collect.is_some_and(|(_, manual)| manual) {
                     request = request.header("Cache-Control", "no-cache");
                 }
-                providers::fetch_json(
-                    request
-                        .header(s.header, header)
-                        .header("Accept", "application/json")
-                        .header("Accept-Encoding", "identity"),
-                    true,
-                )
-                .await
+                let request = request
+                    .header(s.header, header)
+                    .header("Accept", "application/json")
+                    .header("Accept-Encoding", "identity");
+                if s.loopback {
+                    fetch_local(request).await
+                } else {
+                    providers::fetch_json(request, true).await
+                }
             }
         };
         finish(response.and_then(|response| {
@@ -503,7 +545,11 @@ impl ExtraService {
             provider["dataAt"] = json!(sampled_at);
             if stale {
                 provider["stale"] = json!(true);
-                provider["error"] = json!("本机采集未更新");
+                let reason = response["collectorStatus"]
+                    .as_str()
+                    .and_then(collector_issue)
+                    .unwrap_or("本机采集未更新");
+                provider["error"] = json!(reason);
             }
         }
         let mut result = json!({"source":s.meta(),"provider":provider});
@@ -599,6 +645,18 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_connection_failure_is_recoverable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            fetch_local(client.get(url)).await.unwrap_err(),
+            Failure::Retry("无法连接本机采集器，请检查是否运行")
+        );
+    }
+
     #[test]
     fn cached_local_time_anchors_relative_resets_and_requires_stale_timestamp() {
         let cfg = json!({"id":"test","name":"Test","auth":{"env":"TEST_KEY","header":"X-API-Key"},
@@ -607,6 +665,17 @@ mod tests {
             "reset":{"path":["reset"],"unit":"in-seconds"}}]});
         let source = custom_source::parse(&cfg).unwrap();
         let snapshot = json!({"sampledAtMs":3_600_000,"stale":true,"used":20,"reset":3600});
+        let mut offline = snapshot.clone();
+        for (code, expected) in [
+            ("vpn_offline", "本机采集器未连接 VPN"),
+            ("private-endpoint-detail", "本机采集未更新"),
+        ] {
+            offline["collectorStatus"] = json!(code);
+            let result = ExtraService::normalize(&source, &offline, "fixture").unwrap();
+            assert_eq!(result["provider"]["error"], expected);
+            assert_eq!(result["provider"]["dataAt"], 3_600_000);
+            assert_eq!(result["provider"]["stale"], true);
+        }
         for now in [3_600_000, 4_800_000] {
             let (at, stale) = local_sample_time(&snapshot, now).unwrap();
             assert!(stale);
