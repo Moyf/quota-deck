@@ -347,6 +347,8 @@ adapt("  // 倒计时居左、重置时间居右", `  if (meta.classList.contain
 adapt(" : format.formatDateTime(resetAt))\n  )", " : format.formatDateTime(resetAt))\n  )\n  window.earlyReset.draw(node, state, now)")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+settings=replace(settings,'  controls(group(items.window.label), items.window.children)',
+  '  controls(group(items.window.label), items.window.children)\n  api.login(group("启动"))')
 settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
