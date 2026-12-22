@@ -7,7 +7,7 @@ const fs=require('node:fs')
 const path=require('node:path')
 
 // Standalone settings WebView: no native credentials or network calls.
-function fixture(supported=true) {
+function fixture(supported=true,login) {
   let channel
   const calls=[]
   const element=tag=>({
@@ -24,14 +24,16 @@ function fixture(supported=true) {
   const document={body:element('body'),createElement:element,querySelector:element}
   const invoke=async(name,args)=>{
     calls.push(name)
+    if(name==='login_item')return login(args)
     if(name==='list_electron_sources')return [{id:'test',name:'Example',revision:'one'}]
     if(name==='source_draft')return {}
     if(name==='glm_key_status')return {supported}
     if(name==='clear_glm_key')return
     throw Error(name)
   }
+  const window={addEventListener(){},__TAURI__:{core:{invoke},window:{getCurrentWindow:()=>({})}}}
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'settings-bridge.js'),'utf8'),{
-    window:{addEventListener(){},__TAURI__:{core:{invoke},window:{getCurrentWindow:()=>({})}}},
+    window,
     document,BroadcastChannel:class { constructor(){channel=this} postMessage(){} }
   })
   const panel=document.body.children[0]
@@ -46,7 +48,7 @@ function fixture(supported=true) {
       preventDefault(){},stopPropagation(){stopped=true},...overrides})
     return stopped
   }
-  return {panel,open,find,pointer,calls}
+  return {panel,open,find,pointer,calls,settings:window.settings}
 }
 
 test('only a complete primary backdrop click dismisses the source editor',async()=>{
@@ -104,4 +106,37 @@ test('GLM clear remains separate from the cancel/save pair and follows native su
     assert.equal(calls.includes('clear_glm_key'),enabled)
     assert.equal(panel.open,!enabled)
   }
+})
+
+test('login edits are explicit, re-read failures and respect external changes',async()=>{
+  let state='off',writes=0
+  const {panel,settings}=fixture(true,({expected})=>{
+    if(expected){
+      writes++
+      assert.equal(expected.state,'off')
+      if(writes===2)throw Error('denied')
+      state='approval'
+    }
+    return {state}
+  })
+  settings.login(panel)
+  await new Promise(resolve=>setImmediate(resolve))
+  const [toggle,detail,actions]=panel.children
+  const [,refresh,cancel,save]=actions.children
+  toggle.onclick()
+  await cancel.onclick()
+  assert.equal(writes,0)
+  toggle.onclick()
+  await save.onclick()
+  assert.match(detail.textContent,/批准/)
+  state='off'
+  await refresh.onclick()
+  toggle.onclick()
+  await save.onclick()
+  assert.match(detail.textContent,/denied/)
+  assert.equal(save.hidden,true)
+  state='conflict'
+  await refresh.onclick()
+  assert.equal(toggle.disabled,true)
+  assert.equal(writes,2)
 })
