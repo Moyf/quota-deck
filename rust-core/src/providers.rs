@@ -255,7 +255,10 @@ pub(crate) async fn tunnel_json(resp: reqwest::Response) -> Result<Value, Failur
     checked_json(resp, true).await
 }
 
-async fn checked_json(resp: reqwest::Response, identity_only: bool) -> Result<Value, Failure> {
+pub(crate) async fn checked_json(
+    resp: reqwest::Response,
+    identity_only: bool,
+) -> Result<Value, Failure> {
     if resp.status().as_u16() != 200 {
         let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER);
         let failure = Failure::http(resp.status().as_u16(), retry_after.is_some());
