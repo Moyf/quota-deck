@@ -210,6 +210,11 @@ fn tray(app: &App) -> tauri::Result<()> {
         .tooltip("Quota Deck")
         .menu(&menu)
         .show_menu_on_left_click(cfg!(target_os = "macos"));
+    #[cfg(windows)]
+    {
+        builder = builder.icon(tauri::include_image!("windows/tray.png"));
+    }
+    #[cfg(target_os = "macos")]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
