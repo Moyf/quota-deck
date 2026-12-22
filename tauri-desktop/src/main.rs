@@ -623,7 +623,19 @@ mod desktop {
                 open_extra_website,
                 refresh_extra_source
             ]);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        builder.build(tauri::generate_context!())
+            .expect("start Quota Deck")
+            .run(|app, event| {
+                if let tauri::RunEvent::ExitRequested { .. } = event {
+                    // Remove on the UI thread while Explorer can still reach the tray window.
+                    // A pending menu refresh may briefly retain its own handle.
+                    if let Some(tray) = app.remove_tray_by_id("widget") {
+                        let _ = tray.set_visible(false);
+                    }
+                }
+            });
+        #[cfg(not(any(windows, target_os = "macos")))]
         builder.run(tauri::generate_context!())
             .expect("start Quota Deck Rust");
         #[cfg(target_os = "macos")]
