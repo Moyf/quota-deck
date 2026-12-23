@@ -30,8 +30,13 @@ window.quotaCharts = (() => {
   function until(series, end, cutoffLabel = '券到期') {
     if (!series || !end || series.lastWeek || end >= series.end || end <= series.start) return series
     const visible = { ...series, naturalEnd:series.end, end, cutoffLabel, daily:[], guide:clipGuide(series.guide, end) }
-    // Keep reset-based suggestions intact but do not label them as a coupon budget.
-    if (end !== series.creditTarget && !(series.budget?.depletionAt <= end)) visible.budget = null
+    // A shorter view cannot reuse a whole-window mean. Keep a matching
+    // recommendation or a forecast that already ended inside this view.
+    const b = series.budget
+    if (b && !(b.adviceActive ? b.targetAt === end : b.depletionAt <= end)) {
+      visible.budget = null
+      visible.clippedForecast = !b.adviceActive
+    }
     const f = series.projection
     if (f && f.end > end) {
       visible.projection = { ...f, end, depleted:false,
@@ -154,6 +159,13 @@ window.quotaCharts = (() => {
     return group
   }
 
+  function guidance(budget) {
+    if (!budget) return ''
+    if (budget.adviceActive) return '建议在 ' + format.formatDateTime(budget.targetAt) + ' 前用完'
+    if (budget.depletionAt != null && budget.depletionAt < budget.targetAt) return '预计 ' + format.formatDateTime(budget.depletionAt) + ' 耗尽'
+    return budget.nearLimit ? '预计接近截止时用完' : ''
+  }
+
   function pace(caption, series, now, freshness) {
     const latest = series.rate.at(-1)?.at(-1)
     const live = latest && now >= latest[0] && now - latest[0] <= freshness
@@ -163,12 +175,13 @@ window.quotaCharts = (() => {
     if (series.budget) {
       const target = document.createElement('span')
       target.className = 'target-pace'
-      target.textContent = (series.budget.depletionAt ? '预测均速 ' : '目标均速 ') + series.budget.meanPerHour.toFixed(1)
+      target.textContent = (series.budget.adviceActive ? '建议均速 ' : '预测均速 ') + series.budget.meanPerHour.toFixed(1)
       title.append(target)
-      if (series.budget.depletionAt) {
+      const hint = guidance(series.budget)
+      if (!series.budget.adviceActive && hint) {
         const end = document.createElement('span')
         end.className = 'target-pace'
-        end.textContent = '预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽'
+        end.textContent = hint
         title.append(end)
       }
     }
@@ -329,5 +342,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {weekCutoff,until,axis,ticks,fitDates,weekNav,switcher,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,fitDates,weekNav,switcher,guidance,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()

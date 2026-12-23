@@ -1,6 +1,6 @@
 //! Local-time, recency-weighted guidance adapted from Hanekit's Quota Deck PRs 14 and 18.
 //! Split elapsed time before converting each midpoint to the local clock.
-use super::{DAY, HOUR, Sample, Window, local_hour, pace};
+use super::{DAY, HOUR, RESET_TOLERANCE_MS, Sample, Window, local_hour, pace};
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,10 @@ pub(super) const COUNT: usize = (DAY / SLOT) as usize;
 #[serde(default, rename_all = "camelCase")]
 pub struct WeightedOptions {
     pub credit_deadline: bool,
+    pub show_usage_advice: bool,
+    /// Validated one-time target for this account and official window.
+    #[serde(skip)]
+    pub advice_deadline: Option<u64>,
     pub deadline_minutes: u16,
     pub gap_factor: f64,
     pub rate_radius: u16,
@@ -24,6 +28,8 @@ impl Default for WeightedOptions {
     fn default() -> Self {
         Self {
             credit_deadline: true,
+            show_usage_advice: true,
+            advice_deadline: None,
             deadline_minutes: 60,
             gap_factor: 1.5,
             rate_radius: 30,
@@ -140,7 +146,7 @@ pub(super) fn collect<T: TimeZone>(
         } else if dt <= 0
             || dt as f64 > current.interval as f64 * gap
             || current.remaining > prior.remaining
-            || current.window.reset.abs_diff(prior.window.reset) > 1000
+            || current.window.reset.abs_diff(prior.window.reset) > RESET_TOLERANCE_MS
         {
             continue;
         }
@@ -284,7 +290,7 @@ mod tests {
         assert!(profile(&[first, sample(SLOT, 100.)]).is_none());
         assert!(profile(&[first, sample(DAY, 80.)]).is_none());
         let mut reset = second;
-        reset.window.reset += 2000;
+        reset.window.reset += 5_001;
         assert!(profile(&[first, reset]).is_none());
         let rows = [first, second, sample(DAY + HOUR, 40.)];
         for n in [2, 3] {
@@ -341,7 +347,7 @@ mod tests {
         assert!(partial.at(0.5) > partial.at(12.5));
         // Across an offline gap or a reset, no observed drop is available.
         let mut reset = sample(DAY + HOUR, 30.);
-        reset.window.reset += 2000;
+        reset.window.reset += 5_001;
         assert!(fit(&Utc, &[rows[0], rows[4], reset], win, DAY + HOUR, opts).is_none());
     }
 }

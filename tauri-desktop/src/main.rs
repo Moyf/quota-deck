@@ -470,19 +470,21 @@ mod desktop {
     async fn codex_charts(
         state: tauri::State<'_, AppState>,
         mode: Mode,
-        weighted: quota_deck_forecast::WeightedOptions,
+        mut weighted: quota_deck_forecast::WeightedOptions,
         smooth_minutes: u16,
         weekly_offset: u8,
         interval_minutes: u64,
+        early_reset: Option<Value>,
     ) -> Result<Vec<Value>, &'static str> {
         let charts = &state.snapshot.charts;
-        let request = charts.lock().map_err(|_| "图表不可用")?.request();
-        let Some((data, revision, mut early)) = request else {
+        let reset = early_reset.as_ref().filter(|_| mode == Mode::Adaptive && weekly_offset == 0);
+        let Some((data, revision, mut early)) = state.snapshot.chart_request(reset, &mut weighted)? else {
             return Ok(vec![]);
         };
         let (plots, early) = tauri::async_runtime::spawn_blocking(move || {
+            let now = providers::clock();
             let plots = charts::codex_with_state(
-                &data, mode, weekly_offset, providers::clock(), interval_minutes.clamp(1, 60),
+                &data, mode, weekly_offset, now, interval_minutes.clamp(1, 60),
                 weighted, smooth_minutes, &mut early,
             );
             (plots, early)

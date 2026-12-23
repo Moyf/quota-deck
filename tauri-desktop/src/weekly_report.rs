@@ -72,6 +72,16 @@ impl Default for ReportSnapshot {
     }
 }
 
+// Scope and the official window must both still match the requesting view.
+// The forecast checks the timestamp against its own clock.
+fn announcement(reset: &Value, owner: Option<&str>, end: Option<u64>) -> Option<u64> {
+    let end = end?;
+    if reset["owner"].as_str()? != owner? || reset["end"].as_u64()? != end {
+        return None;
+    }
+    reset["at"].as_u64().filter(|&t| t < end)
+}
+
 #[cfg(feature = "desktop")]
 impl ReportSnapshot {
     // Owner is always acquired before data when both are needed. Export
@@ -88,6 +98,27 @@ impl ReportSnapshot {
         let changed = binding.owner.as_ref().is_some_and(|s| !s.is_current()) && binding.replace(None);
         self.charts.lock().map_err(|_| "图表不可用")?.replace(None, binding.owner.is_some());
         Ok(changed)
+    }
+
+    pub(crate) fn chart_request(
+        &self,
+        reset: Option<&Value>,
+        weighted: &mut WeightedOptions,
+    ) -> Result<Option<crate::charts::ChartRequest>, &'static str> {
+        let binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
+        let request = self.charts.lock().map_err(|_| "图表不可用")?.request();
+        weighted.advice_deadline = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let (Some((data, _, _)), Some(reset), Some(owner)) =
+            (&request, reset, binding.owner.as_ref())
+        {
+            if owner.is_current() {
+                weighted.advice_deadline = announcement(
+                    reset, owner.display_key().as_deref(), data.weekly_reset(),
+                );
+            }
+        }
+        Ok(request)
     }
 
     pub(crate) fn install(
@@ -251,7 +282,7 @@ pub async fn open_weekly_report(
         return Err("请从主窗口打开用量历史");
     }
     let prefs = json!({"week":week.clamp(1,8),"light":light,"smoothMinutes":smooth_minutes.min(240),
-        "weighted":weighted,"exportDialog":export_dialog});
+        "weighted":{"gapFactor":weighted.gap_factor,"rateRadius":weighted.rate_radius},"exportDialog":export_dialog});
     let pinned = window.is_always_on_top().unwrap_or(false);
     if let Some(report) = window.get_webview_window("report") {
         let _ = report.set_always_on_top(pinned);
@@ -656,6 +687,17 @@ mod tests {
     }
 
     #[test]
+    fn announcement_requires_current_owner_and_window() {
+        let reset = json!({"owner":"A","at":5,"end":10});
+        assert_eq!(announcement(&reset, Some("A"), Some(10)), Some(5));
+        assert_eq!(announcement(&reset, Some("B"), Some(10)), None);
+        assert_eq!(announcement(&reset, Some("A"), Some(11)), None);
+        assert_eq!(announcement(&reset, None, Some(10)), None);
+        let options: WeightedOptions = serde_json::from_value(json!({"adviceDeadline":5})).unwrap();
+        assert!(options.show_usage_advice && options.advice_deadline.is_none());
+    }
+
+    #[test]
     fn weekly_report_keeps_gaps_separate_from_usage() {
         let end = 1_800_000_000_000u64;
         let window = |reset: u64, used: u32| {
@@ -672,6 +714,8 @@ mod tests {
             ]
         }));
         let report = sections(&data, end + 1, "week1", 20, Default::default());
+        let advice = WeightedOptions { advice_deadline: Some(end), ..Default::default() };
+        assert_eq!(report, sections(&data, end + 1, "week1", 20, advice));
         let days = report[0]["days"].as_array().unwrap();
         assert!(days
             .iter()

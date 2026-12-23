@@ -5,6 +5,7 @@ pub mod balance;
 mod pace;
 mod weekly;
 mod weighted;
+use quota_model::history::RESET_TOLERANCE_MS;
 use quota_model::observation::{LiveQuota, Observations};
 
 /// Flat recommendation, in percentage points per hour.
@@ -30,7 +31,6 @@ pub use weighted::WeightedOptions;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
-const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 1_000;
 const BIN: i64 = HOUR / 4;
 // Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
@@ -62,13 +62,16 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
-    /// Present only when the fitted usage curve exhausts the budget early.
+    /// Natural forecast, even when the visible guide ends at an earlier target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depletion_at: Option<u64>,
     pub duration_ms: u64,
     pub remaining: f64,
     pub mean_per_hour: f64,
     pub pressure: f64,
+    pub advice_active: bool,
+    pub target_at: u64,
+    pub near_limit: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,7 +92,8 @@ pub struct EarlyDepletion {
     id: String,
     plan: Option<String>,
     reset: u64,
-    credit: Option<u64>,
+    target: Option<u64>,
+    remaining: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -174,7 +178,7 @@ fn consumption<'a>(
             || dt <= 0
             || dt as f64 > s.interval as f64 * gap_factor.clamp(1., 5.)
             || s.remaining > p.remaining
-            || (s.window.reset - p.window.reset).abs() > 1000
+            || s.window.reset.abs_diff(p.window.reset) > RESET_TOLERANCE_MS
         {
             continue;
         }
@@ -561,7 +565,7 @@ pub fn calculate_with_state<T: TimeZone>(
     let rows = if mode == Mode::Off {
         vec![]
     } else {
-        samples(input, mode == Mode::Adaptive && options.credit_deadline)
+        samples(input, mode == Mode::Adaptive)
     };
     let mut result = vec![];
     for value in &provider.windows {
@@ -578,7 +582,7 @@ pub fn calculate_with_state<T: TimeZone>(
             let recent = rows.iter().rev().find(|s| {
                 s.window.id == win.id
                     && s.window.period == win.period
-                    && s.window.reset == win.reset
+                    && s.window.reset.abs_diff(win.reset) <= RESET_TOLERANCE_MS
                     && (start..=now).contains(&s.t)
             });
             // Successful live replies are sufficient for a flat budget guide
@@ -621,45 +625,53 @@ pub fn calculate_with_state<T: TimeZone>(
                     ),
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
-                        let end = credit_target.map_or(win.reset, |t| t as i64);
-                        let key = (win.period == WEEK).then(|| EarlyDepletion {
-                            id: value.id.clone(),
-                            plan: provider.plan.clone(),
-                            reset: value.reset,
-                            credit: credit_target,
+                        let manual = options
+                            .advice_deadline
+                            .filter(|&t| win.period == WEEK && (now as u64) < t && t < value.reset);
+                        let target = credit_target.into_iter().chain(manual).min();
+                        let end = target.unwrap_or(value.reset);
+                        let prior = previous.as_ref().filter(|p| {
+                            win.period == WEEK
+                                && p.id == value.id
+                                && p.plan == provider.plan
+                                && p.target == target
+                                && remaining <= p.remaining
+                                && p.reset.abs_diff(value.reset) <= RESET_TOLERANCE_MS
                         });
-                        let continuing = key
-                            .as_ref()
-                            .zip(previous.as_ref())
-                            .is_some_and(|(current, previous)| {
-                                current.id == previous.id
-                                    && current.plan == previous.plan
-                                    && current.credit == previous.credit
-                                    && current.reset.abs_diff(previous.reset)
-                                        <= SAME_WINDOW_RESET_TOLERANCE_MS
-                            });
-                        let points = adaptive::guide(
-                            tz, &scoped, win, now, end, remaining, options, continuing,
+                        let projection = adaptive::projection(
+                            tz,
+                            &scoped,
+                            win,
+                            now,
+                            end as i64,
+                            remaining,
+                            options,
+                            prior.is_some(),
                         );
-                        if remaining > 0. {
-                            let until = points.last()?.0.round() as i64;
-                            if until < end {
-                                *early = key;
+                        if let Some(&(until, _)) = projection.points.last() {
+                            if win.period == WEEK && projection.near_limit {
+                                *early = Some(EarlyDepletion {
+                                    id: value.id.clone(),
+                                    plan: provider.plan.clone(),
+                                    reset: prior.map_or(value.reset, |p| p.reset),
+                                    target,
+                                    remaining,
+                                });
                             }
-                            let duration = (until - now).max(1);
+                            let duration = (until.round() as i64 - now).max(1);
                             budget = Some(Budget {
-                                depletion_at: (until < end).then_some(until as u64),
+                                depletion_at: projection.depletion_at,
                                 duration_ms: duration as u64,
                                 remaining,
-                                mean_per_hour: remaining * HOUR as f64 / duration as f64,
-                                pressure: if until < end {
-                                    0.
-                                } else {
-                                    adaptive::pressure(win.period, end - now, options)
-                                },
+                                mean_per_hour: area(&projection.points) * HOUR as f64
+                                    / duration as f64,
+                                pressure: projection.pressure,
+                                advice_active: projection.advice_active,
+                                target_at: end,
+                                near_limit: projection.near_limit,
                             });
                         }
-                        points
+                        projection.points
                     }
                 };
             }

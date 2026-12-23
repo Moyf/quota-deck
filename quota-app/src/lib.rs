@@ -131,6 +131,13 @@ impl Dataset {
         }
     }
 
+    pub fn weekly_reset(&self) -> Option<u64> {
+        self.meters
+            .iter()
+            .find(|meter| meter.period_ms == Some(WEEK) && self.source.capabilities(meter).previous)
+            .and_then(|meter| meter.reset_at)
+    }
+
     pub fn stale_at(&self) -> Option<u64> {
         self.provider.at.filter(|_| self.provider.stale)
     }
