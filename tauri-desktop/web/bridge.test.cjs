@@ -1764,6 +1764,67 @@ test('a failed week request restores the displayed cursor without swallowing his
   assert.equal((await bridge.state()).historyNotice,'只读跟随')
 })
 
+
+test('local Antigravity is opt-in; distinct from custom IDs; settings mask but never recollect its four series',async()=>{
+  const ids=['gemini_5h','gemini_weekly','claude_gpt_5h','claude_gpt_weekly']
+  const custom={id:'antigravity',revision:'user',name:'My custom',saved:true,display:{balance:true}}
+  const {bridge,events,calls,settings,storage}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='glm_key_status')return {supported:false}
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return [custom]
+    if(name==='refresh_extra_source')return {source:custom,provider:{data:{windows:[]}},charts:[{id:'private'}]}
+    if(name==='refresh_antigravity')return {provider:{data:{windows:ids.map(id=>({id}))}},charts:ids.map(id=>({id}))}
+    if(name==='clear_charts')return
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const polls=()=>calls.filter(([k])=>k==='refresh_antigravity').length
+  assert.equal(polls(),0)
+  await settings.read()
+  settings.select('visible-_antigravity')
+  await tick()
+  const sample=await bridge.state()
+  assert.equal(polls(),1)
+  assert.deepEqual(sample.extraCharts._antigravity.map(c=>c.id),ids)
+  assert.deepEqual(sample.extraCharts.antigravity.map(c=>c.id),['private'])
+  assert.ok(![...storage.values()].join('').includes('gemini_weekly'))
+  settings.select('_antigravity:balance')
+  settings.select('_antigravity:rate')
+  assert.ok(!(await bridge.state()).extraCharts._antigravity?.length)
+  settings.select('_antigravity:balance')
+  assert.equal((await bridge.state()).extraCharts._antigravity.length,4)
+  assert.equal(polls(),1)
+  settings.select('visible-_antigravity')
+  await bridge.refresh()
+  assert.equal(polls(),1)
+  assert.equal((await bridge.state()).providers._antigravity,undefined)
+  assert.ok(calls.some(([name,p])=>name==='clear_charts'&&p.id==='_antigravity'))
+})
+
+test('local Antigravity never samples in observer mode; a hidden card cannot be repopulated by a late response',async()=>{
+  let following=false, finish
+  const {bridge,live,calls}=mock(name=>{
+    if(name==='refresh')return {providers:{},observer:following}
+    if(name==='list_electron_sources')return []
+    if(name==='refresh_antigravity')return new Promise(resolve=>{finish=resolve})
+    if(name==='clear_charts')return
+    assert.fail(name)
+  })
+  await live.events.click()
+  bridge.preferences({visible:['codex','_antigravity']})
+  await tick()
+  bridge.preferences({visible:['codex']})
+  finish({provider:{data:{windows:[]}},charts:[{id:'old'}]})
+  await tick()
+  assert.equal((await bridge.state()).providers._antigravity,undefined)
+  assert.equal((await bridge.state()).extraCharts._antigravity,undefined)
+  following=true
+  await bridge.refresh()
+  bridge.preferences({visible:['codex','_antigravity']})
+  await bridge.refresh()
+  assert.equal(calls.filter(([k])=>k==='refresh_antigravity').length,1)
+})
 test('native drag only re-arms after a rejection, for one more held step in the same gesture',async()=>{
   for(const docked of [true,false]) {
     let attempts=0
