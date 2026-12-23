@@ -8,6 +8,15 @@ Tauri 客户端使用 Windows WebView2 或 macOS WKWebView 显示 HTML、CSS 与
 
 同一 Windows 会话内再次启动会唤起已有挂件。应用会在显示、恢复焦点和运行期间检查任务栏与置顶状态。设置窗能提示配置读取和偏好保存失败。
 
+## 登录时启动
+
+在「设置 → 通用 → 启动」切换后选择「保存」。默认不登记，取消或关窗会放弃未保存的改动。登录后按普通方式打开挂件并连接。开发、冒烟测试和系统临时目录中的程序不能登记。切回设置或点击「刷新」可重新读取系统状态。
+
+- Windows x64 仅在[当前用户的启动文件夹](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows)创建指向当前 EXE 的普通快捷方式，便于查看和删除。不写启动注册表、不建任务或服务，无需管理员权限。登记只代表快捷方式存在，实际是否允许请检查「设置 → 应用 → 启动」。手动删除后不会自动补建。
+- 安装版和单 EXE 均可用。先把程序放在长期位置，保存前核对路径。同路径更新无需重设。换版本、改名或移动前先关闭开关并保存，从托盘退出旧挂件后再启动新版（同一 Windows 会话重复打开会唤起已有挂件）。旧目标已丢失时，关闭并保存清除失效项，再开启并保存。另一个目标仍存在时不会抢占。
+- 正常卸载只尝试清理标记和目标都匹配本安装目录的快捷方式。直接删 EXE 无法自行清理。按 Win+R 输入 「shell:startup」，检查「Quota Deck Login.lnk」的属性，确认目标后只删除对应快捷方式。遇到同名冲突也请先检查归属。
+- macOS 11–12 在「系统偏好设置 → 用户与群组 → 登录项」管理。macOS 13 及以上使用「系统设置 → 通用 → 登录项」。当前 Intel 和 Apple Silicon 下载包仅临时签名，需手动添加或移除应用。位于 /Applications 且具有有效团队签名的应用可通过 [SMAppService.mainApp](https://developer.apple.com/documentation/servicemanagement/smappservice) 登记或取消，需要批准时请打开系统登录项确认。
+
 ## 运行
 
 准备原生 Rust 工具链与 Node.js：Windows 需 MSVC 和 WebView2；macOS 需 Xcode Command Line Tools。进入本目录，运行：

@@ -211,3 +211,35 @@ Var QdConflict
     RMDir "$SMPROGRAMS\Quota Deck"
   ${EndIf}
 !macroend
+
+; Preserve updates and other copies. Only delete a marked, argument-free link.
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+  ${AndIfNot} ${FileExists} "$INSTDIR\Quota Deck.exe"
+  ${AndIf} ${FileExists} "$SMSTARTUP\Quota Deck Login.lnk"
+    !insertmacro IsShortcutTarget "$SMSTARTUP\Quota Deck Login.lnk" "$INSTDIR\Quota Deck.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+      ${If} $0 P<> 0
+        ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1)'
+        ${If} $1 P<> 0
+          Push "$SMSTARTUP\Quota Deck Login.lnk"
+          ${IPersistFile::Load} $1 '(s, ${STGM_READ})'
+          ; IShellLinkW::GetDescription and GetArguments
+          System::Call '$0->6(w .r2, i 260) i.r3'
+          ${If} $3 = 0
+          ${AndIf} $2 S== "io.github.moyf.quota-deck-rust/login"
+            System::Call '$0->10(w .r2, i 260) i.r3'
+            ${If} $3 = 0
+            ${AndIf} $2 == ""
+              Delete "$SMSTARTUP\Quota Deck Login.lnk"
+            ${EndIf}
+          ${EndIf}
+          ${IUnknown::Release} $1 ""
+        ${EndIf}
+        ${IUnknown::Release} $0 ""
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend

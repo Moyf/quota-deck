@@ -21,6 +21,8 @@ mod resize_hover;
 #[cfg(feature = "desktop")]
 mod settings;
 #[cfg(feature = "desktop")]
+mod login;
+#[cfg(feature = "desktop")]
 mod shell;
 #[cfg(feature = "desktop")]
 mod window_layout;
@@ -596,6 +598,7 @@ mod desktop {
                 save_provider_network,
                 test_provider_network,
                 crate::settings::open_settings,
+                crate::login::login_item,
                 crate::settings::add_source,
                 crate::settings::source_draft,
                 crate::settings::edit_source,
