@@ -129,6 +129,40 @@ test('the rate scale is stable for minor changes and separate between views',()=
   assert.equal(hours.at(-1).end,6*hour)
 })
 
+test('clock labels align with separators, retain the active tick and fit partial hours on resize',()=>{
+  const browser={QuotaFormat:window.QuotaFormat}
+  let resize, width=1752
+  class ResizeObserver { constructor(fn){resize=fn} observe(){} }
+  const classNames=()=>{const names=new Set(); names.contains=names.has; return names}
+  const document={createElement:()=>({style:{},classList:classNames(),getBoundingClientRect:()=>({width:36})})}
+  const row={classList:classNames(),replaceChildren(...children){this.children=children},
+    getBoundingClientRect:()=>({width})}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),
+    {window:browser,document,ResizeObserver})
+  const start=new Date(2026,11,26,7,3).getTime(), end=new Date(2026,11,27,8).getTime()
+  const segments=charts.ticks(end,end-start,true)
+  assert.ok(segments.every(t=>t.clock))
+  assert.ok(charts.ticks(end,37*hour,true).every(t=>!t.clock))
+  assert.ok(charts.ticks(end,5*hour,false).every(t=>!t.clock))
+  browser.quotaCharts.clockLabels(row,segments,start+6*hour)
+  const visible=()=>row.children.filter(l=>!l.style.visibility)
+  const left=l=>parseFloat(l.style.left)*width/100+parseFloat(l.style.transform.slice(11))
+  assert.deepEqual(visible().map(l=>l.textContent),['07:03','08:00','12:00','16:00','20:00','00:00','04:00','08:00'])
+  assert.equal(left(row.children[0]),0)
+  assert.equal(left(row.children.at(-1))+36,width)
+  for(let i=1;i<segments.length;i++) {
+    assert.ok(Math.abs(left(row.children[i])+18-width*(segments[i-1].end-start)/(end-start))<0.01)
+  }
+  width=190
+  resize()
+  assert.ok(visible().length<row.children.length)
+  assert.equal(visible().find(l=>l.classList.has('is-today')).textContent,'12:00')
+  assert.ok(visible().every((l,i,a)=>!i || left(l)-left(a[i-1])>=40))
+  width=1752
+  resize()
+  assert.equal(visible().length,8)
+})
+
 test('weekly endpoint buttons use short labels and dispatch only changes',()=>{
   for(const [lang,labels] of [['zh-CN',['整周','重置前']],['en',['Full week','Before reset']]]) {
     const calls=[]

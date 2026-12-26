@@ -71,10 +71,50 @@ window.quotaCharts = (() => {
       // Advance in real time, preserving two distinct repeated local hours at DST fall-back.
       const local = at - new Date(at).getTimezoneOffset() * 60000
       const next = Math.min(end, at + step - local % step)
-      result.push({start:at, end:next, label:format.formatClock(at)})
+      result.push({start:at, end:next, label:format.formatClock(at), clock:true})
       at = next
     }
     return result
+  }
+
+  // Clock labels mark boundaries, including both ends of the visible window.
+  function clockLabels(row, segments, now) {
+    if (!row.classList.contains('clock-ticks')) {
+      row.classList.add('clock-ticks')
+      new ResizeObserver(() => fitClockLabels(row)).observe(row)
+    }
+    const start = segments[0].start, end = segments.at(-1).end
+    const ticks = [...segments, {start:end, label:format.formatClock(end)}]
+    row.replaceChildren(...ticks.map(tick => {
+      const label = document.createElement('span')
+      label.className = 'clock-tick'
+      label.textContent = tick.label
+      label.style.left = (tick.start - start) / (end - start) * 100 + '%'
+      if (now >= tick.start && now < tick.end) label.classList.add('is-today')
+      return label
+    }))
+    fitClockLabels(row)
+  }
+
+  function fitClockLabels(row) {
+    const width = row.getBoundingClientRect().width
+    if (!width) return
+    const labels = Array.from(row.children)
+    const sizes = labels.map(label => label.getBoundingClientRect().width)
+    const active = labels.findIndex(label => label.classList.contains('is-today'))
+    // Keep the current tick, then the endpoints. Never move a neighbor off its tick to fit.
+    const occupied = []
+    for (const i of new Set([active, 0, labels.length - 1, ...labels.keys()])) {
+      if (i < 0) continue
+      const label = labels[i], size = sizes[i]
+      const x = parseFloat(label.style.left) * width / 100
+      const left = Math.max(0, Math.min(width - size, x - size / 2))
+      const right = left + size
+      const visible = occupied.every(box => left >= box.right + 4 || right <= box.left - 4)
+      label.style.transform = 'translateX(' + (left - x) + 'px)'
+      label.style.visibility = visible ? '' : 'hidden'
+      if (visible) occupied.push({left, right})
+    }
   }
 
   const en = /^en/i.test(window.document?.documentElement?.lang)
@@ -342,5 +382,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {weekCutoff,until,axis,ticks,fitDates,weekNav,switcher,guidance,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,clockLabels,fitDates,weekNav,switcher,guidance,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()

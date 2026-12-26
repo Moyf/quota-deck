@@ -255,6 +255,9 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   if (!preview) updateTimeProgress(node, now)
   const segments = node.classList.contains('window-daily')
     ? window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly)) : []`)
+adapt("  if (days) {", `  if (days && segments[0]?.clock) {
+    window.quotaCharts.clockLabels(days, segments, now)
+  } else if (days) {`)
 adapt("  const resets = node.querySelector('.bar-resets')", `  if (days && periodMs > 10 * format.DAY_MS) window.quotaCharts.fitDates(days)
   const resets = node.querySelector('.bar-resets')`)
 adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
