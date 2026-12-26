@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_targets_and_session_state_stay_out_of_advanced() {
+    fn shared_week_endpoints_keep_adaptive_session_state_out_of_advanced() {
         const HOUR: u64 = 3_600_000;
         let now = 2 * WEEK;
         let reset = now + 48 * HOUR;
@@ -244,6 +244,44 @@ mod tests {
         assert_eq!(plot(true, true, Some(credit+HOUR))["budget"]["targetAt"], credit);
         assert_eq!(plot(true, false, Some(credit+HOUR))["budget"]["targetAt"], credit+HOUR);
         assert_eq!(plot(true, false, Some(reset))["budget"]["targetAt"], reset);
+        // All modes use the same view end. Integrate the plotted samples to
+        // catch accidental clipping of the full-week allocation.
+        for mode in [Mode::Flat, Mode::Daily, Mode::Advanced, Mode::Adaptive] {
+            for (short, early_at, expected) in [
+                (false, None, reset),
+                (true, Some(manual), manual),
+                (true, Some(credit + HOUR), credit),
+                (true, Some(now), credit),
+            ] {
+                let chart = codex(&data, mode, 0, now, 60, quota_deck_forecast::WeightedOptions {
+                    credit_deadline: short, advice_deadline: early_at, ..Default::default()
+                }, 20).remove(0);
+                assert_eq!(chart["end"], reset);
+                assert_eq!(chart["projection"], natural["projection"]);
+                if mode == Mode::Adaptive {
+                    assert_eq!(chart["budget"]["targetAt"], expected);
+                    if !short {
+                        // Natural demand exhausts this fixture before the weekly reset.
+                        assert_eq!(chart["guide"], natural["guide"]);
+                        continue;
+                    }
+                }
+                let points = chart["guide"].as_array().unwrap();
+                assert!(points.last().unwrap()[0].as_u64().unwrap().abs_diff(expected) <= 32);
+                if mode == Mode::Flat {
+                    assert_eq!(points.len(), 2);
+                    assert_eq!(points[0][1], points[1][1]);
+                    let per_hour = 39. * HOUR as f64 / (expected - now) as f64;
+                    assert!((points[0][1].as_f64().unwrap() - per_hour).abs() < 1e-6);
+                }
+                let total: f64 = points.windows(2).map(|pair| {
+                    let dt = pair[1][0].as_f64().unwrap() - pair[0][0].as_f64().unwrap();
+                    let sum = pair[0][1].as_f64().unwrap() + pair[1][1].as_f64().unwrap();
+                    dt * sum / (2. * HOUR as f64)
+                }).sum();
+                assert!((total - 39.).abs() < 0.001, "{mode:?}: {total}");
+            }
+        }
         let mut session = ChartSession::default();
         let draw = |s: &mut ChartSession, input, same, mode, offset| {
             s.replace(Some(input), same);

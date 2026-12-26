@@ -27,15 +27,37 @@ window.quotaCharts = (() => {
     return shown
   }
 
+  // Use the same interpolation for the current recommendation and the hover readout.
+  function rateAt(points, time) {
+    if (time <= points[0][0]) return points[0][1]
+    const right = points.findIndex(p => p[0] > time)
+    if (right < 0) return points.at(-1)[1]
+    const [a,x] = points[right-1], [b,y] = points[right]
+    return x + (y-x) * (time-a) / (b-a)
+  }
+
+  function meanRate(points) {
+    if (points.length < 2) return null
+    const duration = points.at(-1)[0] - points[0][0]
+    if (duration <= 0) return null
+    let area = 0
+    for (let i = 1; i < points.length; i++) {
+      const [a,x] = points[i-1], [b,y] = points[i]
+      area += (b-a) * (x+y) / 2
+    }
+    return area / duration
+  }
+
   function until(series, end, cutoffLabel = '券到期') {
     if (!series || !end || series.lastWeek || end >= series.end || end <= series.start) return series
     const visible = { ...series, naturalEnd:series.end, end, cutoffLabel, daily:[], guide:clipGuide(series.guide, end) }
     // A shorter view cannot reuse a whole-window mean. Keep a matching
     // recommendation or a forecast that already ended inside this view.
     const b = series.budget
-    if (b && !(b.adviceActive ? b.targetAt === end : b.depletionAt <= end)) {
+    const endsInside = b?.depletionAt != null && b.depletionAt <= end
+    if (b && !(b.adviceActive ? b.targetAt === end : endsInside)) {
       visible.budget = null
-      visible.clippedForecast = !b.adviceActive
+      if (!b.adviceActive) visible.clippedMean = meanRate(visible.guide)
     }
     const f = series.projection
     if (f && f.end > end) {
@@ -166,25 +188,32 @@ window.quotaCharts = (() => {
     return budget.nearLimit ? '预计接近截止时用完' : ''
   }
 
-  function pace(caption, series, now, freshness) {
+  function pace(caption, series, now, freshness, points = series.guide) {
     const latest = series.rate.at(-1)?.at(-1)
     const live = latest && now >= latest[0] && now - latest[0] <= freshness
     const title = caption.firstElementChild
     title.className = 'actual-pace'
     title.textContent = '实测 ' + (live ? latest[1].toFixed(1) : '—')
-    if (series.budget) {
+    if (!points || points.length < 2) return
+    function append(text) {
       const target = document.createElement('span')
       target.className = 'target-pace'
-      target.textContent = (series.budget.adviceActive ? '建议均速 ' : '预测均速 ') + series.budget.meanPerHour.toFixed(1)
+      target.textContent = text
       title.append(target)
-      const hint = guidance(series.budget)
-      if (!series.budget.adviceActive && hint) {
-        const end = document.createElement('span')
-        end.className = 'target-pace'
-        end.textContent = hint
-        title.append(end)
-      }
     }
+    if (series.guideMode === 'flat' || series.guideMode === 'advanced') {
+      append('推荐 ' + rateAt(points, now).toFixed(1))
+      return
+    }
+    const b = series.budget
+    const average = series.guideMode === 'mean'
+    const rate = average ? series.forecastRate : b?.meanPerHour ?? series.clippedMean
+    if (!Number.isFinite(rate)) return
+    append((b?.adviceActive ? '建议均速 ' : '预测均速 ') + rate.toFixed(1))
+    const hint = average
+      ? guidance({depletionAt:series.projection?.depleted ? series.projection.end : null, targetAt:series.end})
+      : guidance(b)
+    if (hint && (!b?.adviceActive || !series.cutoffLabel)) append(hint)
   }
 
   function origin(series, svg, make, px, py, first) {
@@ -342,5 +371,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {weekCutoff,until,axis,ticks,fitDates,weekNav,switcher,guidance,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,fitDates,weekNav,switcher,guidance,rateAt,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()

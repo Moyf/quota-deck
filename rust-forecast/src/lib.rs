@@ -40,6 +40,7 @@ type Point = (f64, f64); // epoch milliseconds, percentage points per hour
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Off,
+    Flat,
     Daily,
     #[default]
     #[serde(alias = "simple")]
@@ -48,10 +49,11 @@ pub enum Mode {
     Adaptive,
 }
 impl Mode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Daily, Self::Advanced, Self::Adaptive];
+    pub const ALL: [Self; 5] = [Self::Off, Self::Flat, Self::Daily, Self::Advanced, Self::Adaptive];
     pub fn key(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Flat => "flat",
             Self::Daily => "daily",
             Self::Advanced => "advanced",
             Self::Adaptive => "adaptive",
@@ -607,29 +609,32 @@ pub fn calculate_with_state<T: TimeZone>(
                                 || s.plan == provider.plan.as_deref())
                     })
                     .collect();
+                // Fit on the official cycle, then allocate the remaining quota
+                // over the selected view. Never change the observation window.
+                credit_target = adaptive::target(provider, win, now, options);
+                let manual = options
+                    .advice_deadline
+                    .filter(|&t| win.period == WEEK && (now as u64) < t && t < value.reset);
+                let target = credit_target.into_iter().chain(manual).min();
+                let end = target.unwrap_or(value.reset);
                 guide = match mode {
                     Mode::Off => vec![],
+                    Mode::Flat => flat(now, end as i64, remaining),
                     Mode::Daily => project(
                         tz,
                         daily_profile(tz, &scoped, win, now, options),
                         now,
-                        win.reset,
+                        end as i64,
                         remaining,
                     ),
                     Mode::Advanced => project(
                         tz,
                         weighted::fit(tz, &scoped, win, now, options).map(Profile::Weighted),
                         now,
-                        win.reset,
+                        end as i64,
                         remaining,
                     ),
                     Mode::Adaptive => {
-                        credit_target = adaptive::target(provider, win, now, options);
-                        let manual = options
-                            .advice_deadline
-                            .filter(|&t| win.period == WEEK && (now as u64) < t && t < value.reset);
-                        let target = credit_target.into_iter().chain(manual).min();
-                        let end = target.unwrap_or(value.reset);
                         let prior = previous.as_ref().filter(|p| {
                             win.period == WEEK
                                 && p.id == value.id
