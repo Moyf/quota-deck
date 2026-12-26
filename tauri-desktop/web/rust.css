@@ -5,6 +5,39 @@
 .chart-reset.event-gap::after { box-sizing: border-box; background: transparent; border: 1px solid currentColor; }
 .chart-reset.event-small:not(:hover):not(:focus) { opacity: .55; }
 .chart-reset.event-small::after { width: 4px; height: 4px; }
+.settings .rate-mode {
+  width:158px;max-width:62%;height:30px;padding:0 10px;
+  font:400 13px/18px var(--font-sans);color:var(--foreground);cursor:pointer;
+  border:1px solid transparent;border-radius:8px;
+  background:rgb(var(--ink-rgb) / .055);
+}
+.settings .rate-mode:hover {border-color:var(--card-border-hover)}
+.settings .rate-mode:focus-visible {outline:2px solid var(--muted);outline-offset:-2px}
+.settings .rate-mode option {color:var(--foreground);background:rgb(var(--tooltip-rgb));font-weight:400}
+@supports (appearance:base-select) {
+  .settings .rate-mode, .settings .rate-mode::picker(select) {appearance:base-select}
+  .settings .rate-mode {align-items:center;justify-content:space-between;scroll-margin-block-end:170px}
+  .settings .rate-mode::picker-icon {
+    content:"";width:6px;height:6px;margin:-3px 2px 0 0;
+    border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)
+  }
+  .settings .rate-mode:open::picker-icon {transform:rotate(225deg);margin-top:3px}
+  .settings .rate-mode::picker(select) {
+    position-area:block-end span-inline-start;position-try-fallbacks:none;position-try-order:normal;
+    justify-self:end;overflow-y:auto;max-block-size:stretch;
+    margin-block:4px;padding:4px;border:1px solid var(--card-border);border-radius:10px;
+    background:rgb(var(--tooltip-rgb));box-shadow:0 5px 16px var(--shadow)
+  }
+  .settings .rate-mode option {
+    padding:6px 8px;border-radius:6px;cursor:pointer;font:400 13px/18px var(--font-sans);
+    color:var(--muted);background:transparent
+  }
+  .settings .rate-mode option:is(:hover,:focus-visible) {background:var(--chip);color:var(--foreground)}
+  .settings .rate-mode option:checked {
+    color:var(--green);background:color-mix(in srgb,var(--green) 14%,transparent);font-weight:600
+  }
+  .settings .rate-mode option::checkmark {order:1;margin-inline-start:auto}
+}
 .settings .provider-toolbar {
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
   gap:8px 12px;margin-bottom:16px;

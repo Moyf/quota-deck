@@ -46,8 +46,11 @@
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
-  const modes={adaptive:'自适应预测',off:'关闭',daily:'均分预测',advanced:'高级预测'}
-  const old=saved.rateForecastMode
+  const modes={
+    off:'关闭',flat:'推荐速率（平均）',advanced:'推荐速率（高级）',
+    mean:'预测消耗（平均）',adaptive:'预测消耗（高级）'
+  }
+  const old=saved.rateForecastMode==='daily'?'flat':saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
     state.preferences.showRecommended?'advanced':'off'
   if(!saved.preferences?.tuning) {
@@ -217,6 +220,17 @@
     }))
   }
 
+  function withReference(plot,selected) {
+    // A fitted guide can also be flat. Label it by the selection, not by point count.
+    const reference={guideMode:selected,guideLabel:modes[selected]}
+    if(selected!=='mean')return plot.guide?.length ? {...plot,...reference} : plot
+    // Reuse the balance forecast even if its chart is hidden. Zero is a valid rate.
+    const {projection,forecastRate:rate}=plot
+    const valid=!plot.lastWeek && projection && projection.end>projection.start &&
+      Number.isFinite(rate) && rate>=0
+    return {...plot,...reference,guide:valid?[[projection.start,rate],[projection.end,rate]]:[]}
+  }
+
   // Only compute from the current native snapshot. Ignore late results after
   // a preference change, a refresh, or a disconnect.
   async function replot(keepOnError=false) {
@@ -230,14 +244,15 @@
     if (!hasSnapshot) return
     try {
       const beforeReset = state.weeklyView === 'untilExpiry' && !weeklyOffset
+      const selected=p.showRecommended && p.rateChart!=='off' ? mode : 'off'
       const plots = await invoke('codex_charts', {
-        mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
+        mode:selected==='mean' ? 'off' : selected,
         weeklyOffset, weighted:{...tuning(),creditDeadline:beforeReset},
         smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes,
         earlyReset:beforeReset ? early.advice() : null
       })
       if (version === chartVersion && !state.disconnected) {
-        state.charts = plots
+        state.charts = plots.map(plot=>withReference(plot,selected))
         state.chartNotice = null
       }
     } catch {

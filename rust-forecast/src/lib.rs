@@ -40,6 +40,7 @@ type Point = (f64, f64); // epoch milliseconds, percentage points per hour
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Off,
+    Flat,
     Daily,
     #[default]
     #[serde(alias = "simple")]
@@ -48,10 +49,11 @@ pub enum Mode {
     Adaptive,
 }
 impl Mode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Daily, Self::Advanced, Self::Adaptive];
+    pub const ALL: [Self; 5] = [Self::Off, Self::Flat, Self::Daily, Self::Advanced, Self::Adaptive];
     pub fn key(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Flat => "flat",
             Self::Daily => "daily",
             Self::Advanced => "advanced",
             Self::Adaptive => "adaptive",
@@ -617,6 +619,7 @@ pub fn calculate_with_state<T: TimeZone>(
                 let end = target.unwrap_or(value.reset);
                 guide = match mode {
                     Mode::Off => vec![],
+                    Mode::Flat => flat(now, end as i64, remaining),
                     Mode::Daily => project(
                         tz,
                         daily_profile(tz, &scoped, win, now, options),

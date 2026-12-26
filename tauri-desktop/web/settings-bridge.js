@@ -475,6 +475,35 @@
   manage.onclick=()=>refreshLogin({manage:true})
   window.addEventListener('focus',()=>{if(loginSwitch.isConnected&&!draft)void refreshLogin()})
   window.settings={
+    rateMode(item){
+      const row=el('label'), select=el('select')
+      row.className='row'
+      select.className='rate-mode'
+      select.dataset.key=item.id
+      select.disabled=!item.enabled
+      for(const choice of item.children){
+        const option=el('option',choice.label)
+        option.value=choice.key
+        option.selected=choice.checked
+        option.disabled=!choice.enabled
+        select.append(option)
+      }
+      select.addEventListener('change',()=>send('select',select.value))
+      // Make room below the trigger in short windows without moving it on a closed-menu click.
+      const revealPicker=()=>{
+        if(!CSS.supports('appearance:base-select') || select.matches(':open'))return
+        requestAnimationFrame(()=>{
+          if(select.matches(':open'))select.scrollIntoView({block:'nearest'})
+        })
+      }
+      select.addEventListener('mousedown',revealPicker)
+      select.addEventListener('keydown',event=>{
+        if(event.key==='Escape' && CSS.supports('selector(:open)') && select.matches(':open')) event.stopPropagation()
+        else if(['Enter',' ','ArrowDown','ArrowUp'].includes(event.key))revealPicker()
+      })
+      row.append(el('span',item.label),select)
+      return row
+    },
     login(panel){
       panel.append(loginSwitch,detail,actions)
       if(!draft&&!busy)void refreshLogin()

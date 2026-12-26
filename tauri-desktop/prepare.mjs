@@ -113,23 +113,19 @@ renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`
     return [[now,series.recommended[0]],[series.end,series.recommended[0]]]
   }
 `)
-// Daily packets and the final rush have nonuniform abscissae.
-renderer=section(renderer,'      const index = (t - first)','      return format.formatDateTime(t)',`      const right = displayedPoints.findIndex(p => p[0] > t)
-      const i = right < 0 ? displayedPoints.length - 2 : Math.max(0,right-1)
-      const [a,x] = displayedPoints[i], [b,y] = displayedPoints[i+1]
-      const rate = b > a ? x+(y-x)*(t-a)/(b-a) : y
+renderer=section(renderer,'      const index = (t - first)','      return format.formatDateTime(t)',`      const rate = window.quotaCharts.rateAt(displayedPoints,t)
 `)
-adapt("(series.rateProfile ? '' : '（均摊）')","(!series.clippedForecast && series.guide.length === 2 ? '（均摊）' : '')")
-adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.budget || series.clippedForecast ? (window.quotaCharts.guidance(series.budget) || '预测速率线') : series.guide.length > 2 ? '消耗目标 · 重置前'")
+adapt('      displayedPoints = points', `      displayedPoints = points
+      if (codex) window.quotaCharts.pace(caption,series,now,
+        prefs().tuning.gapFactor*state.intervalMinutes*60000,points)`)
+adapt(" +\n        (series.rateProfile ? '' : '（均摊）')","")
+adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度' : '预测速率线 · 按剩余时间均摊'",
+  "window.quotaCharts.guidance(series.budget) || series.guideLabel")
 adapt("    svg.append(guide)\n    let displayedPoints", `    const band = series.budget && predict ? svgEl('path', '', {
       fill: '#dfad4d', 'fill-opacity': 0.08 + 0.16 * series.budget.pressure,
       'pointer-events': 'none', 'aria-hidden': 'true'
     }) : null
-    if (band) {
-      svg.append(band)
-      const hint = window.quotaCharts.guidance(series.budget)
-      if (hint) caption.firstElementChild.textContent += ' · ' + hint
-    }
+    if (band) svg.append(band)
     svg.append(guide)
     let displayedPoints`)
 adapt("        guide.setAttribute('display', 'none')", "        band?.setAttribute('display', 'none')\n        guide.setAttribute('display', 'none')")
@@ -145,7 +141,7 @@ adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (
           + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
           + (hint ? '\\n' + hint : '')
       }
-      return format.formatDateTime(t) + ' · 预测速率 '`)
+      return format.formatDateTime(t) + ' · ' + series.guideLabel + ' '`)
 adapt('series.forecastDurationMs','series.lookbackMs')
 adapt('Number.isFinite(series.forecastRate)','series.projection != null')
 renderer=section(renderer,'      const rate = series.forecastRate','      forecast.removeAttribute',`      const { start, end:endTime, remaining:endBalance, depleted:reachesZero } = series.projection
@@ -184,7 +180,7 @@ adapt("  section.append(caption, plot)", `  if (balance && series.cutoffLabel &&
     value.textContent = hint
     plot.addEventListener('pointerleave',()=>{value.textContent=hint})
   }
-  if (!balance && series.cutoffLabel) window.quotaCharts.pace(caption,series,renderTime,
+  if (!balance && series.cutoffLabel && !showRecommendation) window.quotaCharts.pace(caption,series,renderTime,
     prefs().tuning.gapFactor*state.intervalMinutes*60000)
   section.append(caption, plot)`)
 adapt("    const [t, v] = runs[0][0]", `    const [t, v] = runs[0][0]
@@ -358,13 +354,25 @@ settings=replace(settings,'  controls(group(items.window.label), items.window.ch
 settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
+settings=replace(settings,'    else if (item.children) panel.append(choices(item.label, item.children))',
+  "    else if (item.id === 'rateMode') panel.append(api.rateMode(item))\n    else if (item.children) panel.append(choices(item.label, item.children))")
+settings=replace(settings,"content.querySelectorAll('button')","content.querySelectorAll('button, select')")
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
-settings=replace(settings,"mode.id === 'advanced' && mode.checked","['advanced','adaptive','daily'].includes(mode.id) && mode.checked")
-settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaMinutes', 'halfLifeDays'])",`
-    const selected = modes.find(m=>m.checked).id
-    const fields = selected === 'daily' ? ['historyDays'] : ['historyDays','sigmaMinutes','halfLifeDays']
+settings=section(settings,"  if (chartEnabled(items.balanceChart)", "\n}\n\nfunction charts(items)",`  const balance = chartEnabled(items.balanceChart) && items.balanceChart.children.find(i=>i.id==='showForecast').checked
+  const rate = chartEnabled(items.rateChart)
+  const reference = items.rateChart.children.find(i=>i.id==='rateMode')
+  const selected = rate && reference.children.find(i=>i.checked)?.id
+  if (balance || selected === 'mean') {
+    const title = selected !== 'mean' ? '余额预测线' : balance ? '余额预测线与预测消耗（平均）' : '预测消耗（平均）'
+    parameters(title, ['forecastHours'])
+  }
+  if (!rate) return
+  parameters('消耗速率线', ['rateRadius', 'smoothMinutes'])
+  if (selected === 'advanced' || selected === 'adaptive') {
+    const fields = ['historyDays','sigmaMinutes','halfLifeDays']
     if (selected === 'adaptive') fields.push('deadlineMinutes')
-    parameters('消耗预测线',fields)`)
+    parameters(reference.label,fields)
+  }`)
 settings=replace(settings,"  controls(group('OpenAI Codex'), items.codex.children.filter(item => item.id !== 'codexVisible'))",`  const panel = group('OpenAI Codex')
   const {codexVisible,earlyEdit,earlyRemove,weeklyReport,weeklyExport,...options} =
     Object.fromEntries(items.codex.children.map(item => [item.id, item]))

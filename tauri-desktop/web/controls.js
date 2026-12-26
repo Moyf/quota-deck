@@ -102,7 +102,7 @@ window.quotaControls = function (host) {
     ]),
     group('rateChart','消耗速率图',[
       ...radios('rateChart',CHART_HEIGHTS,p.rateChart,rateChart=>patch({rateChart})),
-      group('rateMode','消耗预测线',radios('rateMode',modes,mode,setMode)),
+      group('rateMode','未来参考线',radios('rateMode',modes,mode,setMode)),
       ...(mode==='adaptive'?[
         check('showUsageAdvice','展示用量建议',tuning.showUsageAdvice,()=>host.adjust('showUsageAdvice',!tuning.showUsageAdvice))]:[]),
       choose('dailyUsageMode','每日消耗量',DAILY_USAGE_MODES),toggle('rateLogScale','对数坐标')
