@@ -52,7 +52,7 @@ window.quotaControls = function (host) {
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
     group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),
       group('weeklyView',en?'Week view endpoint':'周视图终点',radios('weeklyView',
-        en?{week:'End of week',untilExpiry:'Before reset credit expires'}:{week:'整周结束',untilExpiry:'重置券前'},s.weeklyView,host.weeklyView)),
+        en?{week:'End of week',untilExpiry:'Before reset'}:{week:'整周结束',untilExpiry:'重置前'},s.weeklyView,host.weeklyView)),
       check('showWeekNav',en?'Show week navigation':'显示周视图切换',s.showWeekNav,()=>host.displayOption('showWeekNav',!s.showWeekNav)),
       check('showWeekEndpoint',en?'Show week endpoint':'显示周视图终点',s.showWeekEndpoint,()=>host.displayOption('showWeekEndpoint',!s.showWeekEndpoint)),
       ...host.early.actions(item,()=>shell('show')),
@@ -104,8 +104,7 @@ window.quotaControls = function (host) {
       ...radios('rateChart',CHART_HEIGHTS,p.rateChart,rateChart=>patch({rateChart})),
       group('rateMode','消耗预测线',radios('rateMode',modes,mode,setMode)),
       ...(mode==='adaptive'?[
-        check('showUsageAdvice','展示用量建议',tuning.showUsageAdvice,()=>host.adjust('showUsageAdvice',!tuning.showUsageAdvice)),
-        check('creditDeadline','周额度优先在重置券到期前用完',tuning.creditDeadline,()=>host.adjust('creditDeadline',!tuning.creditDeadline))]:[]),
+        check('showUsageAdvice','展示用量建议',tuning.showUsageAdvice,()=>host.adjust('showUsageAdvice',!tuning.showUsageAdvice))]:[]),
       choose('dailyUsageMode','每日消耗量',DAILY_USAGE_MODES),toggle('rateLogScale','对数坐标')
     ]),
     group('window','窗口',[

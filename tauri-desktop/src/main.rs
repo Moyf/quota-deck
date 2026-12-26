@@ -479,7 +479,7 @@ mod desktop {
         early_reset: Option<Value>,
     ) -> Result<Vec<Value>, &'static str> {
         let charts = &state.snapshot.charts;
-        let reset = early_reset.as_ref().filter(|_| mode == Mode::Adaptive && weekly_offset == 0);
+        let reset = early_reset.as_ref().filter(|_| mode != Mode::Off && weekly_offset == 0);
         let Some((data, revision, mut early)) = state.snapshot.chart_request(reset, &mut weighted)? else {
             return Ok(vec![]);
         };

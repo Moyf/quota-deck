@@ -770,7 +770,7 @@ test('adaptive advice defaults on, survives restart and stays out of usage repor
   const chart=()=>calls.findLast(([name])=>name==='codex_charts')[1]
   assert.equal(chart().weighted.showUsageAdvice,true)
   assert.equal(chart().weighted.creditDeadline,false)
-  assert.deepEqual({...chart().earlyReset},{owner,at,end})
+  assert.equal(chart().earlyReset,null)
   settings.select('showUsageAdvice')
   assert.equal(chart().weighted.showUsageAdvice,false)
   assert.equal(JSON.parse(storage.get(key)).weighted.showUsageAdvice,false)
@@ -790,6 +790,36 @@ test('adaptive advice defaults on, survives restart and stays out of usage repor
   const report=restored.calls.findLast(([name])=>name==='open_weekly_report')[1]
   assert.deepEqual(Object.keys(report.weighted).sort(),['gapFactor','rateRadius'])
   assert.equal(report.earlyReset,undefined)
+})
+
+test('week endpoint switches recalculate all three rate modes from the current snapshot',async()=>{
+  const owner='d'.repeat(64),at=Date.now()+HOUR,end=at+HOUR
+  for (const mode of ['daily','advanced','adaptive']) {
+    const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({
+      weighted:{creditDeadline:false},earlyResets:{[owner]:{at,zone:'local'}},
+      rateForecastMode:mode,preferences:{rateChart:'medium'}
+    })]])
+    const {bridge,live,calls,settings}=mock((name,args)=>{
+      if(name==='refresh')return {displayKey:owner,providers:{codex:{data:{
+        windows:[{periodMs:168*HOUR,resetAt:end}],credits:1,creditExpiries:[end-1]
+      }}}}
+      if(name==='list_electron_sources')return []
+      if(name==='codex_charts')return [{weekOffset:0,short:args.weighted.creditDeadline}]
+      assert.fail(name)
+    },storage)
+    await live.events.click()
+    const requests=()=>calls.filter(([name])=>name==='codex_charts').map(([,args])=>args)
+    settings.select('weeklyView:untilExpiry')
+    await tick()
+    assert.equal((await bridge.state()).charts[0].short,true)
+    bridge.weeklyView('week')
+    await tick()
+    assert.equal((await bridge.state()).charts[0].short,false)
+    assert.deepEqual(requests().map(r=>r.mode),[mode,mode,mode])
+    assert.deepEqual(requests().map(r=>r.weighted.creditDeadline),[false,true,false])
+    assert.deepEqual(requests().map(r=>r.earlyReset && {...r.earlyReset}),[null,{owner,at,end},null])
+    assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+  }
 })
 
 test('native chart changes stay offline and stale replies cannot replace a newer view', async()=>{
@@ -963,7 +993,7 @@ test('widget and tray select the same week range without refreshing or replacing
   const menu=calls.at(-1)[1].items
   const choices=menu.find(i=>i.id==='codex').children.find(c=>c.id==='weeklyView')
   assert.equal(choices.label,'周视图终点')
-  assert.deepEqual(Array.from(choices.children,c=>c.label),['整周结束','重置券前'])
+  assert.deepEqual(Array.from(choices.children,c=>c.label),['整周结束','重置前'])
   assert.equal(choices.children[0].checked,true)
   await native.get('quota-action')({payload:'weeklyView:untilExpiry'})
   assert.equal((await bridge.state()).weeklyView,'untilExpiry')
