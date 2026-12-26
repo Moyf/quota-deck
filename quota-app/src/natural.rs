@@ -3,7 +3,7 @@
 use super::*;
 use chrono::{NaiveDate, TimeZone};
 use quota_model::{
-    history::{Sample, RESET_TOLERANCE_MS},
+    history::{is_balance_rise, push_sample, Sample, RESET_TOLERANCE_MS},
     observation::integer,
 };
 
@@ -98,7 +98,7 @@ impl Dataset {
                     }
                     // Never charge a refill, a change of cycle or a gap as consumption.
                     if last.is_none_or(|p| {
-                        row.sample.remaining > p.sample.remaining
+                        is_balance_rise(row.sample.remaining - p.sample.remaining)
                             || row.sample.time - p.sample.time
                                 > (row.interval as f64 * gap_factor) as u64
                             || match (p.reset, row.reset) {
@@ -112,7 +112,7 @@ impl Dataset {
                     }) {
                         history.runs.push(vec![]);
                     }
-                    history.runs.last_mut()?.push(row.sample);
+                    push_sample(history.runs.last_mut()?, row.sample);
                     last = Some(row);
                 }
                 let facts = Arc::new(Facts {
