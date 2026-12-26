@@ -278,6 +278,10 @@ adapt('format.formatCountdown(resetAt - now)}后重置', "format.formatCountdown
 adapt("    el('span', 'meta-reset-at', format.formatDateTime(resetAt))", "    el('span', 'meta-reset-at', deadline ? '券到期 '+format.formatDateTime(deadline) : format.formatDateTime(resetAt))")
 adapt("  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)", `  if ([...cards.querySelectorAll('[data-next-cutoff]')].some(n => now >= Number(n.dataset.nextCutoff))) {
     render(state)
+    // One-time resets have their own timer. Coupon expiry also changes the forecast horizon.
+    if (state.weeklyView === 'untilExpiry' && !(state.earlyResetAt && now >= state.earlyResetAt)) {
+      window.quotaDeck.replotWeek()
+    }
     return
   }
   for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)`)

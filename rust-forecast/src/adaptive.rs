@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn only_adaptive_uses_next_weekly_credit_without_moving_reset() {
+    fn all_guides_use_next_weekly_credit_without_moving_reset() {
         let now = 1_800_000_000_000i64;
         let reset = now + 2 * DAY;
         let credit = now + HOUR;
@@ -663,14 +663,12 @@ mod tests {
                 assert!(p.guide.is_empty());
                 continue;
             }
+            assert_eq!(p.credit_target, Some(credit as u64));
             if mode != Mode::Adaptive {
                 assert!((p.total - 36.).abs() < 1e-8);
-            }
-            if mode == Mode::Adaptive {
-                assert_eq!(p.credit_target, Some(credit as u64));
-            } else {
-                assert_eq!(p.credit_target, None);
-                assert_eq!(p.guide.last().unwrap()[0], 1.);
+                let end = 1. - (reset - credit) as f32 / WEEK as f32;
+                assert!((p.guide.last().unwrap()[0] - end).abs() < 1e-6);
+                assert_eq!(plots[1].guide.last().unwrap()[0], 1.);
             }
         }
     }
