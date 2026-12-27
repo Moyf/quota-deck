@@ -792,9 +792,94 @@ test('adaptive advice defaults on, survives restart and stays out of usage repor
   assert.equal(report.earlyReset,undefined)
 })
 
-test('week endpoint switches recalculate all three rate modes from the current snapshot',async()=>{
+test('rate forecast dropdown follows the saved mode and dispatches the existing menu actions',async()=>{
+  const key='quota-deck-rust-display-v1'
+  const storage=new Map([[key,JSON.stringify({rateForecastMode:'daily',preferences:{rateChart:'medium'}})]])
+  const {settings,bridge,live,calls}=mock(name=>{
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_charts')return [{guide:[[0,1],[HOUR,1]]}]
+    return []
+  },storage)
+  await live.events.click()
+  assert.equal(calls.find(([name])=>name==='codex_charts')[1].mode,'flat')
+  assert.equal((await bridge.state()).charts[0].guideLabel,'推荐速率（平均）')
+  assert.equal((await bridge.state()).charts[0].guideMode,'flat')
+  let model=await settings.read()
+  settings.subscribe(next=>{model=next})
+  const picker=()=>settings.rateMode(model.items.find(i=>i.id==='rateChart').children.find(i=>i.id==='rateMode'))
+  const [label,select]=picker().children
+  assert.equal(label.textContent,'未来参考线')
+  assert.equal(select.dataset.key,'rateMode')
+  assert.equal(select.disabled,false)
+  assert.deepEqual(select.children.map(o=>o.value),['rateMode:off','rateMode:flat','rateMode:advanced','rateMode:mean','rateMode:adaptive'])
+  assert.deepEqual(select.children.map(o=>o.textContent),['关闭','推荐速率（平均）','推荐速率（高级）','预测消耗（平均）','预测消耗（高级）'])
+  assert.equal(select.children.find(o=>o.selected).textContent,'推荐速率（平均）')
+  for(const mode of ['advanced','off','adaptive','mean','flat']){
+    const control=picker().children[1]
+    control.value='rateMode:'+mode
+    control.events.change()
+    await tick()
+    assert.equal(JSON.parse(storage.get(key)).rateForecastMode,mode)
+    assert.equal(picker().children[1].children.find(o=>o.selected).value,control.value)
+  }
+  assert.match(read('dist/settings.js'),/item.id === 'rateMode'\) panel.append\(api.rateMode\(item\)\)/)
+})
+
+test('mean consumption shares the observed balance rate even with the balance chart hidden',async()=>{
+  const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({
+    rateForecastMode:'mean',preferences:{rateChart:'medium',balanceChart:'off',showForecast:false,tuning:{forecastHours:6}}
+  })]])
+  const projection={start:HOUR,end:4*HOUR,depleted:true}
+  const {bridge,live,calls}=mock(name=>{
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return []
+    if(name==='codex_charts')return [
+      {projection,forecastRate:1.25},
+      {projection:{start:HOUR,end:8*HOUR,depleted:false},forecastRate:0},
+      {projection:null,forecastRate:null},
+      {projection,forecastRate:1,lastWeek:true}
+    ]
+    assert.fail(name)
+  },storage)
+  await live.events.click()
+  const request=calls.find(([name])=>name==='codex_charts')[1]
+  assert.equal(request.mode,'off')
+  assert.equal(request.weighted.forecastHours,6)
+  const {charts}=await bridge.state()
+  assert.deepEqual(charts.map(c=>c.guide),[
+    [[HOUR,1.25],[4*HOUR,1.25]],[[HOUR,0],[8*HOUR,0]],[],[]
+  ])
+  assert.equal(charts[0].guideLabel,'预测消耗（平均）')
+  assert.equal(charts[0].guideMode,'mean')
+})
+
+test('the average forecast shares a single lookback control and recommendations only show relevant parameters',()=>{
+  const source=read('dist/settings.js')
+  const parameters=source.slice(source.indexOf('function chartEnabled('),source.indexOf('function charts(items)'))
+  function keys(mode,balance=false){
+    const shown=[]
+    vm.runInNewContext(parameters+'\nchartParameters(items)',{
+      items:{
+        balanceChart:{children:[{id:'off',checked:!balance},{id:'showForecast',checked:balance}]},
+        rateChart:{children:[{id:'off',checked:false},{id:'rateMode',children:[{id:mode,checked:true}]}]}
+      },
+      group:()=>({append:key=>shown.push(key)}),rangeControl:key=>key,model:{tuningRanges:{}}
+    })
+    return shown
+  }
+  for(const balance of [true,false]){
+    assert.equal(keys('mean',balance).filter(k=>k==='forecastHours').length,1)
+    assert.ok(!keys('mean',balance).includes('historyDays'))
+  }
+  assert.deepEqual(keys('flat'),['gapFactor','rateRadius','smoothMinutes'])
+  assert.ok(keys('advanced').includes('historyDays'))
+  assert.ok(!keys('advanced').includes('deadlineMinutes'))
+  assert.ok(keys('adaptive').includes('deadlineMinutes'))
+})
+
+test('week endpoint switches recompute recommendations and adaptive guides locally',async()=>{
   const owner='d'.repeat(64),at=Date.now()+HOUR,end=at+HOUR
-  for (const mode of ['daily','advanced','adaptive']) {
+  for (const mode of ['flat','advanced','adaptive']) {
     const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({
       weighted:{creditDeadline:false},earlyResets:{[owner]:{at,zone:'local'}},
       rateForecastMode:mode,preferences:{rateChart:'medium'}
@@ -838,7 +923,7 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   await live.events.click()
   const model=await settings.read()
   const chart=model.items.find(x=>x.id==='rateChart')
-  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['adaptive','off','daily','advanced'])
+  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['off','flat','advanced','mean','adaptive'])
   settings.select('rateMode:adaptive')
   settings.adjust('deadlineMinutes',90)
   assert.equal(calls.at(-1)[1].weighted.deadlineMinutes,90)

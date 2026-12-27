@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(plot(true, false, Some(reset))["budget"]["targetAt"], reset);
         // All modes use the same view end. Integrate the plotted samples to
         // catch accidental clipping of the full-week allocation.
-        for mode in [Mode::Daily, Mode::Advanced, Mode::Adaptive] {
+        for mode in [Mode::Flat, Mode::Daily, Mode::Advanced, Mode::Adaptive] {
             for (short, early_at, expected) in [
                 (false, None, reset),
                 (true, Some(manual), manual),
@@ -268,6 +268,12 @@ mod tests {
                 }
                 let points = chart["guide"].as_array().unwrap();
                 assert!(points.last().unwrap()[0].as_u64().unwrap().abs_diff(expected) <= 32);
+                if mode == Mode::Flat {
+                    assert_eq!(points.len(), 2);
+                    assert_eq!(points[0][1], points[1][1]);
+                    let per_hour = 39. * HOUR as f64 / (expected - now) as f64;
+                    assert!((points[0][1].as_f64().unwrap() - per_hour).abs() < 1e-6);
+                }
                 let total: f64 = points.windows(2).map(|pair| {
                     let dt = pair[1][0].as_f64().unwrap() - pair[0][0].as_f64().unwrap();
                     let sum = pair[0][1].as_f64().unwrap() + pair[1][1].as_f64().unwrap();
