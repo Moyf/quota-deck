@@ -12,6 +12,22 @@ pub struct Sample {
     pub remaining: f64,
 }
 
+/// Gains are percentage points. Compensate for subtraction at the exact
+/// decimal boundary when inputs are in the range 0..=100.
+pub fn is_balance_rise(gain: f64) -> bool {
+    const MIN_RISE: f64 = 0.0001;
+    gain >= MIN_RISE - 100. * f64::EPSILON
+}
+
+/// Genuine refills start a new run. Keep rounding noise in a continuous
+/// run flat so it cannot produce negative measured consumption.
+pub fn push_sample(run: &mut Vec<Sample>, mut point: Sample) {
+    if let Some(last) = run.last() {
+        point.remaining = point.remaining.min(last.remaining);
+    }
+    run.push(point);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BalanceEvent {
     Scheduled { due: u64 },
@@ -143,7 +159,7 @@ pub fn analyze_with_gap(
                 && p.time > old.time
                 && p.time - old.time <= limit
                 && p.reset.abs_diff(old.reset) <= RESET_TOLERANCE_MS
-                && p.used >= old.used
+                && !is_balance_rise(old.used - p.used)
         });
         if !continuous {
             if let Some(old) = previous
@@ -162,7 +178,7 @@ pub fn analyze_with_gap(
             result.runs.push(Vec::new());
         }
         if let Some(run) = result.runs.last_mut() {
-            run.push(sample(p));
+            push_sample(run, sample(p));
         }
         previous = Some(p);
     }
@@ -215,7 +231,7 @@ fn classify_break(
     let same = p.reset.abs_diff(old.reset) <= RESET_TOLERANCE_MS;
     let event = if let Some(change) = cycle_change(old, p) {
         change
-    } else if p.used < old.used && both_visible {
+    } else if is_balance_rise(old.used - p.used) && both_visible {
         if same && !gap && p.used == 0. && p.time < old.reset {
             BalanceEvent::Restored
         } else {
@@ -235,6 +251,44 @@ pub fn runs(rows: &[Value], meter: &Meter, codex_only: bool) -> Vec<Vec<Sample>>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rounding_noise_is_flat_but_real_rises_and_gaps_are_kept() {
+        let row = |time: u64, used: f64| {
+            json!({"provider":"codex","timestampMs":time,"sampleIntervalMs":60_000,
+                "data":{"windows":[{"id":"week","label":"Week","periodMs":WEEK,
+                "resetAt":WEEK,"usedPercent":used}]}})
+        };
+        for codex in [false, true] {
+            for (used, rise) in [(50.12339999, false), (50.12330001, false),
+                                 (50.1233, true), (50.12329, true)] {
+                let rows = [row(60_000, 50.1234), row(120_000, used)];
+                let meter = crate::meters(&rows[1]["data"]).next().unwrap();
+                let h = series(&rows, &meter, codex);
+                let check = |runs: &[Vec<Sample>], breaks: &[Break]| {
+                    if rise {
+                        assert_eq!(runs.len(), 2);
+                        assert_eq!(breaks[0].kind, BreakKind::Event {
+                            event: BalanceEvent::Rise, gap: false,
+                        });
+                    } else {
+                        assert!(breaks.is_empty());
+                        assert_eq!(runs.len(), 1);
+                        assert_eq!(runs[0][0].remaining, runs[0][1].remaining);
+                    }
+                };
+                check(&h.runs, &h.breaks);
+                if let Some(balance) = h.codex_balance {
+                    check(&balance.runs, &balance.breaks);
+                }
+            }
+            let rows = [row(60_000, 25.00001), row(180_000, 25.)];
+            let meter = crate::meters(&rows[1]["data"]).next().unwrap();
+            let h = series(&rows, &meter, codex);
+            assert_eq!(h.breaks[0].kind, BreakKind::Gap);
+            assert_eq!(h.runs.len(), 2);
+        }
+    }
 
     #[test]
     fn idle_deadlines_plan_switches_and_exact_reset_edges() {

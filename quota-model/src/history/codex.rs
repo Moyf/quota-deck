@@ -71,7 +71,10 @@ fn confirm(points: &[&Observation]) -> Boundaries {
                 && p.reset.checked_sub(p.period).is_some_and(|start| {
                     (old.time..=p.time).contains(&start) && start < window.reset
                 });
-            if same_scope(old, p) && p.used < old.used && (restored || changed_window) {
+            if same_scope(old, p)
+                && super::is_balance_rise(old.used - p.used)
+                && (restored || changed_window)
+            {
                 recovery = Some((old, i));
             }
         }
@@ -215,8 +218,9 @@ pub(super) fn balance(
                 i != j + 1 || !p.valid_interval || !old.valid_interval || p.time - old.time > limit;
             let crossed = old.time <= old.reset && p.time >= old.reset;
             let split = boundaries.splits.binary_search(&i).is_ok();
-            connect = !gap && !crossed && !split && p.used >= old.used;
-            let kind = if p.used < old.used {
+            let rise = super::is_balance_rise(old.used - p.used);
+            connect = !gap && !crossed && !split && !rise;
+            let kind = if rise {
                 let early = boundaries
                     .early_recoveries
                     .binary_search_by_key(&i, |&(row, _)| row)
@@ -251,7 +255,7 @@ pub(super) fn balance(
         if !connect {
             out.runs.push(Vec::new());
         }
-        out.runs.last_mut().unwrap().push(sample(p));
+        super::push_sample(out.runs.last_mut().unwrap(), sample(p));
         previous = Some((i, p));
     }
     out

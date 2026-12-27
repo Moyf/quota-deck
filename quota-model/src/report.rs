@@ -146,7 +146,8 @@ pub fn usage_report(
         let continuous = adjacent
             && !reset
             && same.is_some_and(|q| {
-                p.used >= q.used && p.reset.abs_diff(q.reset) <= RESET_TOLERANCE_MS
+                !crate::history::is_balance_rise(q.used - p.used)
+                    && p.reset.abs_diff(q.reset) <= RESET_TOLERANCE_MS
             });
         if report.cycles.is_empty() || same.is_none() || reset {
             report.cycles.push(Cycle {
@@ -174,10 +175,13 @@ pub fn usage_report(
         if !continuous {
             report.runs.push(Vec::new());
         }
-        report.runs.last_mut().unwrap().push(Sample {
-            time: p.time,
-            remaining: 100. - p.used,
-        });
+        crate::history::push_sample(
+            report.runs.last_mut().unwrap(),
+            Sample {
+                time: p.time,
+                remaining: 100. - p.used,
+            },
+        );
     }
     report
 }
