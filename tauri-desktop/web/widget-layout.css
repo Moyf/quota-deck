@@ -1,3 +1,17 @@
+.bar-days.clock-ticks {
+  position: relative;
+  height: 1.3em;
+}
+.clock-tick {
+  position: absolute;
+  width: max-content;
+  white-space: nowrap;
+}
+.clock-tick.is-today {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
 .bar-days.compact-dates .bar-day {
   display: grid;
   grid-template-columns: minmax(max-content, 1fr);
