@@ -105,18 +105,32 @@ mod hover;
 mod reveal;
 use hover::Hover;
 
+#[cfg(windows)]
+fn primary_down() -> bool {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+        WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
+    };
+    // SAFETY: both queries take scalar arguments only.
+    unsafe {
+        let primary = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            VK_LBUTTON
+        } else {
+            VK_RBUTTON
+        };
+        GetAsyncKeyState(i32::from(primary)) < 0
+    }
+}
+
 // WebView2 can miss pointerup during an OS move. Check the UI thread's
 // native move/menu loop as well as the physical button mapped to primary.
 #[cfg(windows)]
 fn interacting() -> bool {
     use windows_sys::Win32::{
         System::Threading::GetCurrentThreadId,
-        UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
-            WindowsAndMessaging::{
-                GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE,
-                GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, SM_SWAPBUTTON,
-            },
+        UI::WindowsAndMessaging::{
+            GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+            GUI_SYSTEMMENUMODE,
         },
     };
     let mut info = GUITHREADINFO {
@@ -126,12 +140,7 @@ fn interacting() -> bool {
     let modes = GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
     // SAFETY: tick runs on the window thread. info is a sized, writable buffer.
     unsafe {
-        let primary = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
-            VK_LBUTTON
-        } else {
-            VK_RBUTTON
-        };
-        GetAsyncKeyState(i32::from(primary)) < 0
+        primary_down()
             || (GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & modes != 0)
     }
 }
@@ -483,6 +492,39 @@ pub(crate) fn detach(w: &WebviewWindow) -> Result<()> {
     w.state::<DockState>().0.lock().unwrap().detach(w)
 }
 
+#[cfg(not(windows))]
+fn start_move(window: &WebviewWindow) -> Result<()> {
+    window.start_dragging().map_err(|_| "无法拖动")
+}
+
+// Tao 0.38 latches dragging until WM_EXITSIZEMOVE. If the initial press
+// never enters a move loop, every later drag silently succeeds without
+// posting a message until an unrelated native resize clears that latch.
+#[cfg(windows)]
+fn start_move(window: &WebviewWindow) -> Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    let hwnd = window.hwnd().map_err(|_| "无法读取窗口")?.0;
+    let point = pointer(window)?;
+    if !primary_down() {
+        return Ok(());
+    }
+    // SAFETY: this synchronous command runs on the window thread. Release
+    // its capture before posting, so the move loop runs outside the dock lock.
+    unsafe { ReleaseCapture() };
+    post_move(hwnd, point)
+}
+
+#[cfg(windows)]
+fn post_move(hwnd: windows_sys::Win32::Foundation::HWND, (x, y): Point) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, HTCAPTION, WM_NCLBUTTONDOWN};
+    let coords = (x as u16 as u32) | ((y as u16 as u32) << 16);
+    // SAFETY: WM_NCLBUTTONDOWN takes packed screen coordinates by value.
+    if unsafe { PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, coords as isize) } == 0 {
+        return Err("无法拖动");
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn dock_widget(
     window: WebviewWindow,
@@ -493,6 +535,9 @@ pub(crate) fn dock_widget(
 ) -> Result<()> {
     if window.label() != "main" {
         return Err("贴边参数无效");
+    }
+    if action == "drag" && !enabled {
+        return start_move(&window);
     }
     let state = window.state::<DockState>();
     let mut d = state.0.lock().unwrap();
@@ -520,7 +565,7 @@ pub(crate) fn dock_widget(
             // Keep the original attachment until the release is observed.
             d.expand(&window, 0)?;
             let before = bounds(&window)?;
-            window.start_dragging().map_err(|_| "无法拖动")?;
+            start_move(&window)?;
             d.dragging = Some(before);
         }
         _ => return Err("无效的窗口操作"),
@@ -535,6 +580,56 @@ pub(crate) fn dock_widget(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_move_does_not_require_a_resize_before_the_next_press() {
+        use std::ptr::null_mut;
+        use windows_sys::{
+            core::w,
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, PeekMessageW, HTCAPTION, HWND_MESSAGE, MSG,
+                PM_REMOVE, WM_NCLBUTTONDOWN,
+            },
+        };
+        // SAFETY: a private message-only window on this test thread. Drop
+        // the first request without dispatching it, so no move loop runs.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            for point in [(-157, 42), (218, -95)] {
+                post_move(hwnd, point).unwrap();
+                let mut msg = MSG::default();
+                assert_ne!(
+                    PeekMessageW(
+                        &mut msg,
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        WM_NCLBUTTONDOWN,
+                        PM_REMOVE
+                    ),
+                    0
+                );
+                assert_eq!(msg.wParam, HTCAPTION as usize);
+                assert_eq!(msg.lParam as i16 as i32, point.0);
+                assert_eq!((msg.lParam >> 16) as i16 as i32, point.1);
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+
     const AREA: Rect = Rect {
         x: -1600,
         y: -120,

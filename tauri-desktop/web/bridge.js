@@ -650,7 +650,7 @@
       move.attempts++
       // Only another held pointermove can retry. Never dispatch from a late
       // Promise handler, on missing confirmation, or after a successful move.
-      const request=move.docked?requestDock('drag'):appWindow.startDragging()
+      const request=requestDock('drag')
       void request.catch(()=>{
         if(move!==pendingMove || state.locked || move.docked!==state.edgeAutoHide)return
         if(move.attempts===1)move.armed=true
