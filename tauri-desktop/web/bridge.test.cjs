@@ -243,7 +243,7 @@ test('early reset expires by announcement time even when inactive or beyond the 
   assert.equal(timers.size,0)
   assert.equal(Object.keys(source.serialize()).length,0)
 })
-function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) {
+function mock(response,storage=new Map(),openSettings=()=>{}) {
   const calls=[],trays=[],timers=new Map(),native=new Map()
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
@@ -261,7 +261,7 @@ function mock(response,storage=new Map(),nativeDrag=()=>{},openSettings=()=>{}) 
     }
   }
   const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return openSettings();if(name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startDragging:async()=>{calls.push(["native_drag"]);return nativeDrag()},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
+    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
@@ -277,7 +277,7 @@ test('settings errors survive refresh independently and clear on successful retr
     if(name==='refresh')return {providers:{},historyNotice:'历史不可用'}
     if(name==='list_electron_sources')return []
     assert.fail(name)
-  },undefined,undefined,()=>{
+  },undefined,()=>{
     if(++tries===1)throw {settingsError:message}
     if(tries===2)throw new Error('private path')
   })
@@ -1313,7 +1313,10 @@ test('edge settings have their own group and a manual auto-hide opt-out survives
     await reloaded.bridge.onDock(()=>{})
     reloaded.bridge.moveStart()
     reloaded.bridge.gestureStep()
-    assert.deepEqual(reloaded.calls,[['native_drag']])
+    assert.equal(reloaded.calls.length,1)
+    assert.equal(reloaded.calls[0][0],'dock_widget')
+    assert.equal(reloaded.calls[0][1].action,'drag')
+    assert.equal(reloaded.calls[0][1].enabled,false)
   }
 })
 
@@ -1978,7 +1981,7 @@ test('native drag only re-arms after a rejection, for one more held step in the 
       assert.equal(name,'dock_widget')
       assert.equal(args.action,'drag')
       return fail()
-    },storage,fail)
+    },storage)
     bridge.moveStart()
     bridge.gestureStep()
     bridge.gestureStep()
@@ -2079,7 +2082,9 @@ test('accepted native drag never repeats, even after its promise resolves',async
     await tick()
     bridge.gestureStep()
     assert.equal(calls.length,1)
-    assert.equal(calls[0][0],docked?'dock_widget':'native_drag')
+    assert.equal(calls[0][0],'dock_widget')
+    assert.equal(calls[0][1].action,'drag')
+    assert.equal(calls[0][1].enabled,docked)
   }
 })
 
