@@ -26,10 +26,9 @@
   const channel=window.BroadcastChannel ? new BroadcastChannel('quota-deck-settings-v2') : null
   let trayQueue=Promise.resolve()
   let pendingDialog=null, knownSources=[], traySignature='', version='Tauri'
-  const adaptiveDefaults={showUsageAdvice:true,creditDeadline:true,deadlineMinutes:60}
+  const adaptiveDefaults={showUsageAdvice:true,deadlineMinutes:60}
   let adaptive={
     showUsageAdvice:saved.weighted?.showUsageAdvice!==false,
-    creditDeadline:saved.weighted?.creditDeadline!==false,
     deadlineMinutes:Number.isInteger(saved.weighted?.deadlineMinutes)?Math.min(360,Math.max(5,saved.weighted.deadlineMinutes)):60
   }
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
@@ -230,10 +229,12 @@
     }
     if (!hasSnapshot) return
     try {
+      const beforeReset = state.weeklyView === 'untilExpiry' && !weeklyOffset
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
-        weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes,
-        earlyReset:mode==='adaptive' && !weeklyOffset ? early.advice() : null
+        weeklyOffset, weighted:{...tuning(),creditDeadline:beforeReset},
+        smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes,
+        earlyReset:beforeReset ? early.advice() : null
       })
       if (version === chartVersion && !state.disconnected) {
         state.charts = plots
@@ -463,7 +464,6 @@
       return
     }
     if(key==='showUsageAdvice' && typeof value==='boolean') adaptive.showUsageAdvice=value
-    else if(key==='creditDeadline' && typeof value==='boolean') adaptive.creditDeadline=value
     else if(key==='deadlineMinutes' && Number.isInteger(value)&&value>=5&&value<=360) adaptive.deadlineMinutes=value
     else if(Object.hasOwn(window.QdPrefs.TUNING_RANGES,key))return patch({tuning:{[key]:value}})
     else if(Object.hasOwn(window.QdPrefs.APPEARANCE_RANGES,key))return patch({[key]:value})
@@ -474,7 +474,12 @@
     if(!['week','untilExpiry'].includes(value)||state.weeklyView===value)return
     state.weeklyView=value
     persisted()
-    emit()
+    replotWeek()
+  }
+  function replotWeek() {
+    if (!weeklyOffset && mode !== 'off' && state.preferences.rateChart !== 'off') {
+      void replot().then(emit)
+    } else emit()
   }
   function displayOption(key,value) {
     if(!['showWeekNav','showWeekEndpoint','balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
@@ -585,7 +590,7 @@
   window.quotaDeck = {
     state: async()=>snapshot(),
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
-    weeklyView, stepWeek,
+    weeklyView, stepWeek, replotWeek,
     async contextMenu(){
       const items=nativeItems(controls().model)
       try { await invoke('widget_menu',{items}) } catch { await open() }
