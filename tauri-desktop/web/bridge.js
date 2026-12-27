@@ -32,7 +32,12 @@
     deadlineMinutes:Number.isInteger(saved.weighted?.deadlineMinutes)?Math.min(360,Math.max(5,saved.weighted.deadlineMinutes)):60
   }
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
+  const templateText=value=>typeof value==='string'?value.replace(/[\r\n]/g,'').slice(0,80):''
   const state = {
+    percentTemplates:{
+      used:templateText(saved.percentTemplates?.used),
+      remaining:templateText(saved.percentTemplates?.remaining)
+    },
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
     edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
     weeklyDepth:0, previewNextWeek:false,
@@ -48,7 +53,7 @@
   const configFailure='额外供应商配置读取失败，请检查配置文件'
   const modes={
     off:'关闭',flat:'推荐速率（平均）',advanced:'推荐速率（高级）',
-    mean:'预测消耗（平均）',adaptive:'预测消耗（高级）'
+    mean:'预测速率（平均）',adaptive:'预测速率（高级）'
   }
   const old=saved.rateForecastMode==='daily'?'flat':saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
@@ -170,6 +175,7 @@
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       earlyResets:early.serialize(),
+      percentTemplates:state.percentTemplates,
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       edgeReverse:state.edgeReverse,edgePower:state.edgePower,
       showWeekNav:state.showWeekNav,showWeekEndpoint:state.showWeekEndpoint,
@@ -575,7 +581,14 @@
       if(pendingDialog)send('dialog',pendingDialog)
     }else if(type==='opened')pendingDialog=null
     else if(type==='select')controls().select(value)
-    else if(type==='navigate'){
+    else if(type==='percentTemplate'){
+      if(!['used','remaining'].includes(value?.mode)||typeof value.text!=='string')return
+      const text=templateText(value.text)
+      if(state.percentTemplates[value.mode]===text)return
+      state.percentTemplates[value.mode]=text
+      persisted()
+      emit()
+    }else if(type==='navigate'){
       Object.assign(view,window.QdPrefs.normalizeSettingsView(value));persisted()
     }else if(type==='reset'){
       adaptive={...adaptiveDefaults};patch({tuning:window.QdPrefs.normalizeTuning()})

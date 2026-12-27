@@ -98,15 +98,15 @@ test('fixed offsets keep their UTC values and identify common aliases independen
   assert.match(fixedLabel('UTC'),/GMT/)
   assert.equal(fixedLabel('UTC+00:15'),'UTC+00:15')
 })
-test('early reset editor adds and edits PST and preserves saved offsets',()=>{
+test('early reset editor defaults to tomorrow at noon in fixed PST and preserves saved offsets',()=>{
   const options=[],output={},time={},fold={replaceChildren(){}}
   const zone={children:options,insertBefore(o,b){options.splice(options.indexOf(o),1);options.splice(options.indexOf(b),0,o)},add:option=>options.push(option)}
   for(const field of [zone,time,fold]) field.setAttribute=()=>{}
   const form={elements:{zone,time,fold},querySelector:key=>key==='output'?output:{}}
   const document={body:{append(){}},getElementById:()=>null,
     createElement:()=>({querySelector:()=>form,addEventListener(){},showModal(){},close(){}})}
-  const now=Date.UTC(2026,6,19),end=now+72*HOUR,id='a'.repeat(64)
-  const {create,wall,strings}=earlyFixture(now,{document,Option:class {
+  const now=Date.UTC(2026,6,19,7,59),end=now+72*HOUR,id='a'.repeat(64)
+  const {create,wall,strings,clock}=earlyFixture(now,{document,Option:class {
     constructor(text,value){Object.assign(this,{text,value})}
   }})
   assert.equal(strings.en.pst,'PST (Tibo time zone)')
@@ -124,8 +124,11 @@ test('early reset editor adds and edits PST and preserves saved offsets',()=>{
   const save=()=>form.onsubmit({preventDefault(){}})
   const source=create({},()=>{})
   open(source)
-  assert.equal(zone.value,'local')
-  zone.value=options[1].value
+  assert.equal(zone.value,'UTC-08:00')
+  assert.equal(time.value,'2026-07-19T12:00')
+  clock.now=Date.UTC(2026,6,19,8) // Midnight in fixed PST, even in July.
+  open(source)
+  assert.equal(time.value,'2026-07-20T12:00')
   time.value='2026-07-20T08:00'
   time.oninput()
   const at=Date.UTC(2026,6,20,16)
@@ -134,6 +137,7 @@ test('early reset editor adds and edits PST and preserves saved offsets',()=>{
   assert.deepEqual({...source.current()},{at,zone:'UTC-08:00'})
   open(source)
   assert.equal(zone.value,options[1].value)
+  assert.equal(time.value,'2026-07-20T08:00')
   time.value='2026-07-20T09:00'
   save()
   assert.equal(source.current().at,at+HOUR)
@@ -812,7 +816,7 @@ test('rate forecast dropdown follows the saved mode and dispatches the existing 
   assert.equal(select.dataset.key,'rateMode')
   assert.equal(select.disabled,false)
   assert.deepEqual(select.children.map(o=>o.value),['rateMode:off','rateMode:flat','rateMode:advanced','rateMode:mean','rateMode:adaptive'])
-  assert.deepEqual(select.children.map(o=>o.textContent),['关闭','推荐速率（平均）','推荐速率（高级）','预测消耗（平均）','预测消耗（高级）'])
+  assert.deepEqual(select.children.map(o=>o.textContent),['关闭','推荐速率（平均）','推荐速率（高级）','预测速率（平均）','预测速率（高级）'])
   assert.equal(select.children.find(o=>o.selected).textContent,'推荐速率（平均）')
   for(const mode of ['advanced','off','adaptive','mean','flat']){
     const control=picker().children[1]
@@ -849,7 +853,7 @@ test('mean consumption shares the observed balance rate even with the balance ch
   assert.deepEqual(charts.map(c=>c.guide),[
     [[HOUR,1.25],[4*HOUR,1.25]],[[HOUR,0],[8*HOUR,0]],[],[]
   ])
-  assert.equal(charts[0].guideLabel,'预测消耗（平均）')
+  assert.equal(charts[0].guideLabel,'预测速率（平均）')
   assert.equal(charts[0].guideMode,'mean')
 })
 
@@ -1288,26 +1292,60 @@ test('native move survives capture loss and recovers a missing pointerup on the 
   assert.equal(ends,1)
 })
 
-test('edge auto-hide defaults on and a manual opt-out survives reload',async()=>{
-  const windowItems=async settings=>(await settings.read()).items.find(i=>i.id==='window').children
+test('edge settings have their own group and a manual auto-hide opt-out survives reload',async()=>{
   for(const storage of [new Map(),new Map([['quota-deck-rust-display-v1','{"edgeLength":180}']])]){
     const {settings,bridge,calls}=mock(()=>{},storage)
-    const items=await windowItems(settings)
-    assert.equal(items.find(i=>i.id==='edgeAutoHide').checked,true)
-    assert.ok(items.some(i=>i.id==='edgeLength'))
+    const {items}=await settings.read()
+    const edge=items.find(i=>i.id==='edge')
+    assert.equal(edge.label,'贴边模式')
+    assert.equal(edge.children[0].label,'启用')
+    assert.deepEqual(edge.children.map(i=>i.id),['edgeAutoHide','edgeDirection','edgeTheme','edgeLength'])
+    assert.equal(edge.children[0].checked,true)
+    assert.ok(!items.find(i=>i.id==='window').children.some(i=>i.id.startsWith('edge')))
     await bridge.onDock(()=>{})
     assert.ok(calls.some(([name,args])=>name==='dock_widget'&&args.action==='configure'&&args.enabled))
     settings.select('edgeAutoHide')
     await tick()
     const reloaded=mock(()=>{},storage)
-    const after=await windowItems(reloaded.settings)
-    assert.equal(after.find(i=>i.id==='edgeAutoHide').checked,false)
-    assert.ok(!after.some(i=>i.id==='edgeLength'))
+    const after=(await reloaded.settings.read()).items.find(i=>i.id==='edge').children
+    assert.deepEqual(after.map(i=>i.id),['edgeAutoHide'])
+    assert.equal(after[0].checked,false)
     await reloaded.bridge.onDock(()=>{})
     reloaded.bridge.moveStart()
     reloaded.bridge.gestureStep()
     assert.deepEqual(reloaded.calls,[['native_drag']])
   }
+})
+
+test('the two percent template fields persist separately without changing modes or tray labels',async()=>{
+  const {settings,bridge,storage,trays}=mock(name=>assert.fail(name))
+  let model=await settings.read()
+  settings.subscribe(next=>{model=next})
+  const fields=()=>settings.percentTemplates(model.percentTemplates).children[1].children
+  const [used,remaining]=fields()
+  assert.equal(used.placeholder,'{used}%')
+  assert.equal(remaining.placeholder,'{remaining}%')
+  assert.equal(used.value,'')
+  assert.equal(remaining.value,'')
+  settings.select('barMode:remaining')
+  used.value='已用 {used}% 余 {remaining}%'
+  used.events.input({isComposing:true})
+  assert.equal(model.percentTemplates.used,'')
+  used.events.compositionend()
+  remaining.value='剩 {remaining}%'
+  remaining.events.input({isComposing:false})
+  assert.equal((await bridge.state()).preferences.showRemaining,true)
+  settings.select('barMode:used')
+  await tick()
+  assert.deepEqual(fields().map(input=>input.value),[used.value,remaining.value])
+  assert.ok(!JSON.stringify(trays).includes('{remaining}'))
+  const restart=mock(name=>assert.fail(name),storage)
+  const reloaded=await restart.settings.read()
+  assert.deepEqual(reloaded.percentTemplates,{used:used.value,remaining:remaining.value})
+  const second=restart.settings.percentTemplates(reloaded.percentTemplates).children[1].children[1]
+  second.value=''
+  second.events.input({isComposing:false})
+  assert.deepEqual((await restart.bridge.state()).percentTemplates,{used:used.value,remaining:''})
 })
 
 test('remaining mode, edge length and native actions are display-only',async()=>{
@@ -1341,6 +1379,30 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal(calls.at(-1)[1].enabled,false)
   assert.ok(calls.every(([name])=>name==='dock_widget'))
   assert.equal((await bridge.state()).disconnected,true)
+})
+
+test('edge direction symbols and the selected side stay fixed across quota modes',async()=>{
+  const {settings,bridge,trays}=mock(name=>assert.fail(name))
+  let model=await settings.read()
+  settings.subscribe(next=>{model=next})
+  for(const reverse of [false,true]){
+    settings.select(reverse?'edgeDirection:reverse':'edgeDirection:forward')
+    for(const remaining of [false,true]){
+      settings.select(remaining?'barMode:remaining':'barMode:used')
+      await tick()
+      const direction=model.items.find(i=>i.id==='edge').children.find(i=>i.id==='edgeDirection')
+      assert.equal(direction.label,'进度条方向')
+      const [forward,back]=direction.children
+      assert.equal(forward.checked,!reverse)
+      assert.equal(back.checked,reverse)
+      assert.equal((await bridge.state()).edgeReverse,reverse)
+      assert.deepEqual(direction.children.map(i=>[i.symbols,i.label]),remaining?
+        [['⬒ / ◨','余量靠上 / 靠右'],['⬓ / ◧','余量靠下 / 靠左']]:
+        [['⬒ / ◨','用量靠上 / 靠右'],['⬓ / ◧','用量靠下 / 靠左']])
+      const menu=trays.at(-1).items.find(i=>i.id==='edge')
+      assert.deepEqual(Array.from(menu.children,i=>i.id),['edgeAutoHide','edgeDirection','edgeTheme'])
+    }
+  }
 })
 
 test('mini direction and power are independent, persisted and apply the same minimum to native docking and settings',async()=>{
@@ -1428,6 +1490,34 @@ test('daily hover follows the green edge above all curves without changing date 
   assert.match(read('dist/renderer.js'),/tooltipPoint = \{ x: event.clientX, y: event.clientY \}/)
   assert.match(read('dist/renderer.js'),/progressTooltip\(percent, node\.dataset\.used/)
   assert.match(read('dist/widget-layout.css'),/\.chart-daily-hit \{ fill: transparent; pointer-events: all/)
+})
+
+test('the mini tab anchors the displayed metric to the selected side in both themes',()=>{
+  const source=read('dist/renderer.js')
+  const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
+  const state={preferences:{order:['codex'],visible:['codex']},
+    percentTemplates:{used:'已用 {used}% 余 {remaining}%',remaining:'余 {remaining}%'},
+    providers:{codex:{data:{windows:[{usedPercent:30}]}}}}
+  const meter={replaceChildren(){}},value={}
+  const edgeTab={dataset:{},style:{setProperty(){}},
+    querySelector:s=>({'.edge-label':{},'.edge-meter':meter,'.edge-value':value})[s]}
+  const context={state,edgeTab,format:require('../../desktop/quota-format.js'),
+    window:{quotaCreditTimer(){},quotaPowerMeter(node,used){assert.equal(node,meter);assert.equal(used,30)}}}
+  const update=vm.runInNewContext([fn('prefs'),fn('displayPercent'),fn('updateEdgeTab'),'updateEdgeTab'].join('\n'),context)
+  for(const power of [false,true]){
+    state.edgePower=power
+    for(const reverse of [false,true]){
+      state.edgeReverse=reverse
+      for(const remaining of [true,false]){
+        state.preferences.showRemaining=remaining
+        update()
+        assert.equal(value.textContent,remaining?'70%':'30%')
+        // Unmirrored, the CSS fill and the power lamps put usage on the left and remaining on the right.
+        const rightOrTop=edgeTab.dataset.reverse==='true'?!remaining:remaining
+        assert.equal(rightOrTop,!reverse,JSON.stringify({power,reverse,remaining}))
+      }
+    }
+  }
 })
 
 test('the mini tab prefers Codex weekly data and preserves time and warning level in remaining mode',()=>{

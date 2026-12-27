@@ -47,6 +47,22 @@ body.floating-footer #footer:has(:focus-visible) {
 .rust-history-note { flex: none }
 body:not(.floating-footer) #footer { order: 1 }
 .head-summary[data-level='offline'] { color: var(--yellow) }
+.card-identity {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+}
+.provider-card[data-collapsed='true'] .card-head:has(.head-summary[data-custom-percent]) {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.head-summary[data-custom-percent] {
+  max-width: 100%;
+  text-align: right;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .head-summary[data-expiring]::before {
   content: '';
   display: inline-block;

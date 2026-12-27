@@ -475,6 +475,33 @@
   manage.onclick=()=>refreshLogin({manage:true})
   window.addEventListener('focus',()=>{if(loginSwitch.isConnected&&!draft)void refreshLogin()})
   window.settings={
+    percentTemplates(templates){
+      const row=el('div'),fields=el('div')
+      row.className='row percent-templates'
+      row.append(el('span','显示模板'),fields)
+      for(const [mode,label] of [['used','用量'],['remaining','余量']]){
+        const input=el('textarea')
+        input.rows=1
+        input.autocomplete='off'
+        input.spellcheck=false
+        input.maxLength=80
+        input.value=templates[mode]
+        input.placeholder='{'+mode+'}%'
+        input.setAttribute('aria-label',label+'模式显示模板')
+        input.title='已用 {used}% 余 {remaining}%\n留空恢复默认显示'
+        const save=()=>{
+          if(input.value.includes('\n'))input.value=input.value.replaceAll('\n',' ')
+          send('percentTemplate',{mode,text:input.value})
+        }
+        input.addEventListener('input',event=>{if(!event.isComposing)save()})
+        input.addEventListener('compositionend',save)
+        input.addEventListener('keydown',event=>{
+          if(event.key==='Enter'&&!event.isComposing){event.preventDefault();input.blur()}
+        })
+        fields.append(input)
+      }
+      return row
+    },
     rateMode(item){
       const row=el('label'), select=el('select')
       row.className='row'

@@ -3,6 +3,7 @@
 ;(() => {
   const minute = 60000
   const day = 1440 * minute
+  const pst = 'UTC-08:00'
   const pad = n => String(n).padStart(2, '0')
   // Intl short names often fall back to GMT offsets. Use the region and its
   // actual offset on the announcement date to identify the abbreviation.
@@ -174,23 +175,20 @@
     time.setAttribute('aria-label',text.time)
     fold.setAttribute('aria-label',text.fold)
     zone.add(new Option(text.system,'local'))
-    zone.add(new Option(text.pst,'UTC-08:00'))
+    zone.add(new Option(text.pst,pst))
     const regionOptions = new Map(regions.slice(1).map(id=>{
       const option = new Option(city(id),id)
       option.title = city(id)
       zone.add(option)
       return [id,option]
     }))
-    if (entry && offsets.has(entry.zone) && entry.zone !== 'UTC-08:00') {
+    if (entry && offsets.has(entry.zone) && entry.zone !== pst) {
       const saved = new Option(fixedLabel(entry.zone),entry.zone)
       saved.hidden = true
       zone.add(saved)
     }
-    zone.value = entry?.zone || 'local'
-    const tomorrow = new Date()
-    tomorrow.setDate(tomorrow.getDate()+1)
-    tomorrow.setHours(8,0,0,0)
-    time.value = wall(entry?.at ?? +tomorrow,zone.value)
+    zone.value = entry?.zone ?? pst
+    time.value = entry ? wall(entry.at,entry.zone) : wall(Date.now()+day,pst).slice(0,10)+'T12:00'
     const local = at => wall(at,'local').replace('T',' ')
     function update(selected) {
       if (time.value) {

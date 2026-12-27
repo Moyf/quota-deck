@@ -38,6 +38,7 @@ nav {
 nav button {
   flex: 1;
   padding: 8px 2px 10px;
+  text-align: center;
   color: var(--muted);
   border-bottom: 2px solid transparent;
 }
@@ -206,8 +207,7 @@ h2 {
 @media (max-width: 480px) {
   .row:has(.choices) { flex-wrap: wrap; }
   main { padding-inline: 12px 6px; }
-  .range-control { gap: 6px; padding-inline: 9px; }
-  .chart-toolbar .choices .option { padding-inline: 8px; }
+  .range-control { gap: 6px; }
 }
 .about-brand {
   display: grid;
@@ -243,14 +243,12 @@ h2 {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  position: sticky;
-  top: -14px;
-  z-index: 1;
-  margin: -14px 0 0;
-  padding: 10px 0;
-  background: rgb(var(--panel-rgb));
+  margin-bottom: 6px;
 }
-.chart-toolbar .option { padding-inline: 13px; }
+.chart-toolbar h2 { padding-bottom: 0; }
+.chart-pages[hidden] { display: none; }
+.chart-pages { font-size: 13px; }
+.chart-pages [aria-pressed=true] { color: var(--green); }
 .range-control > span[title] {
   cursor: help;
 }

@@ -17,6 +17,16 @@ window.quotaControls = function (host) {
   const choose=(id,label,values)=>group(id,label,radios(id,values,s.preferences[id],v=>patch({[id]:v})))
   const named=items=>Object.fromEntries(Object.entries(items).map(([id,p])=>[id,p.label]))
   const p=s.preferences, mode=host.mode, tuning=host.tuning
+  function edgeDirection(){
+    const metric=p.showRemaining?'余量':'用量'
+    const sides={
+      forward:{label:metric+'靠上 / 靠右',symbols:'⬒ / ◨'},
+      reverse:{label:metric+'靠下 / 靠左',symbols:'⬓ / ◧'}
+    }
+    const options=radios('edgeDirection',named(sides),s.edgeReverse?'reverse':'forward',
+      id=>host.displayOption('edgeReverse',id==='reverse'))
+    return group('edgeDirection','进度条方向',options.map(item=>({...item,symbols:sides[item.id].symbols})))
+  }
   const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],...host.sources.map(x=>[x.id,x.name])]
   const visible=(id,label)=>check('visible-'+id,label,p.visible.includes(id),()=>patch({
     visible:p.visible.includes(id)?p.visible.filter(k=>k!==id):[...p.visible,id]
@@ -110,16 +120,17 @@ window.quotaControls = function (host) {
     group('window','窗口',[
       check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
       check('locked','锁定窗口',s.locked,()=>{lock(!s.locked);shell('show')}),
-      check('edgeAutoHide','贴边自动隐藏',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
+      check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
+      item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
+    ]),
+    group('edge','贴边模式',[
+      check('edgeAutoHide','启用',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
       ...(s.edgeAutoHide?[
-        group('edgeDirection','贴边消耗方向',radios('edgeDirection',{forward:'向上 / 向右',reverse:'向下 / 向左'},
-          s.edgeReverse?'reverse':'forward',id=>host.displayOption('edgeReverse',id==='reverse'))),
+        edgeDirection(),
         group('edgeTheme','贴边条主题',radios('edgeTheme',{standard:'标准',power:'红警电量管'},
           s.edgePower?'power':'standard',id=>host.displayOption('edgePower',id==='power'))),
         {id:'edgeLength',label:'贴边条长度',settingsOnly:true}
-      ]:[]),
-      check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
-      item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
+      ]:[])
     ]),
     item('addSource','新增供应商',()=>open('@new')),
     item('settings','设置…',()=>open()),
@@ -129,7 +140,7 @@ window.quotaControls = function (host) {
   ]
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/Moyf/quota-deck',
-    appearance:{...appearanceValues(p),edgeLength:host.edgeLength},
+    appearance:{...appearanceValues(p),edgeLength:host.edgeLength},percentTemplates:s.percentTemplates,
     ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:Math.max(96,host.edgeMin),min:host.edgeMin,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
       hint:'左右贴边时调节高度，上下贴边时调节宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
     tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}

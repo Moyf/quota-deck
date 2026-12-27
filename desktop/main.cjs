@@ -1550,11 +1550,23 @@ async function runSettingsSmoke() {
     await query('document.querySelector(' + JSON.stringify(selector) + ').click()')
     await query('window.settings.read()')
   }
-  const display = () => clickSetting('.chart-toolbar .option:first-child')
-  const tuning = () => clickSetting('.chart-toolbar .option:last-child')
+  const display = () => clickSetting('.chart-pages button:first-child')
+  const tuning = () => clickSetting('.chart-pages button:last-child')
+  const checkChartTabs = async () => {
+    const aligned = await query(`(() => {
+      const tabs = Array.from(document.querySelectorAll('.chart-pages button'))
+      const [left, right] = tabs.map(tab => tab.getBoundingClientRect())
+      return left.width > 0 && Math.abs(left.width - right.width) < 1 &&
+        Math.abs(left.right - innerWidth / 2) < 1 && Math.abs(right.left - innerWidth / 2) < 1 &&
+        tabs.every(tab => getComputedStyle(tab).textAlign === 'center')
+    })()`)
+    assert.ok(aligned, 'chart tabs split the settings window equally and center their labels')
+  }
   const visibleParameters = () => query(`Array.from(document.querySelectorAll('main .amount'), input => input.id)`)
   const basicKeys = ['gapFactor', 'forecastHours', 'rateRadius', 'smoothMinutes']
+  await checkChartTabs()
   await tuning()
+  await checkChartTabs()
   assert.deepEqual(await visibleParameters(), ['gapFactor'])
   await display()
   await clickSetting('main .group:nth-of-type(1) .choices .option:last-child')
@@ -1601,6 +1613,7 @@ async function runSettingsSmoke() {
   const originalBounds = popup.getBounds()
   popup.setSize(...popup.getMinimumSize())
   await captureSmokeOutput('settings-compact', popup)
+  await checkChartTabs()
   const compact = await query(`(() => {
     const main = document.querySelector('main')
     return {

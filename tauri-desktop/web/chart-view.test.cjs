@@ -73,7 +73,7 @@ test('reset view follows the earliest valid event and falls back to the natural 
 })
 test('the historical mean stops at depletion or the selected cutoff without reallocating consumption',()=>{
   const plot={start:0,end:week,projection:{start:hour,end:4*hour,depleted:true,remaining:0},
-    guide:[[hour,2],[4*hour,2]],forecastRate:2,guideLabel:'预测消耗（平均）'}
+    guide:[[hour,2],[4*hour,2]],forecastRate:2,guideLabel:'预测速率（平均）'}
   const view=charts.until(plot,3*hour,'提前重置')
   assert.deepEqual(structuredClone(view.guide),[[hour,2],[3*hour,2]])
   assert.equal(view.guideLabel,plot.guideLabel)

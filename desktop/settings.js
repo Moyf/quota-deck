@@ -3,6 +3,7 @@
 const api = window.settings
 const content = document.querySelector('main')
 const tabs = document.querySelectorAll('nav button')
+const chartPages = document.querySelector('.chart-pages')
 let page = 'general'
 let model
 
@@ -13,9 +14,13 @@ function element(tag, className, text) {
   return node
 }
 
-function group(title) {
+function group(title, headerAction) {
   const section = element('section', 'group')
-  if (title) section.append(element('h2', '', title))
+  if (headerAction) {
+    const toolbar = element('div', 'chart-toolbar')
+    toolbar.append(element('h2', '', title), headerAction)
+    section.append(toolbar)
+  } else if (title) section.append(element('h2', '', title))
   const panel = element('div', 'panel')
   section.append(panel)
   content.append(section)
@@ -45,8 +50,9 @@ function choices(title, items) {
   options.setAttribute('role', 'group')
   options.setAttribute('aria-label', title)
   for (const item of items) {
-    const button = action(item)
+    const button = action(item, item.symbols)
     button.className = 'option'
+    if (item.symbols) button.title = item.label
     button.setAttribute('aria-pressed', String(item.checked))
     button.setAttribute('aria-label', item.label)
     options.append(button)
@@ -160,13 +166,13 @@ function chartEnabled(chart) {
   return !chart.children.find(item => item.id === 'off').checked
 }
 
-function chartParameters(items) {
-  function parameters(title, keys) {
-    const panel = group(title)
+function chartParameters(items, reset) {
+  function parameters(title, keys, headerAction) {
+    const panel = group(title, headerAction)
     for (const key of keys) panel.append(rangeControl(key, model.tuningRanges[key]))
   }
 
-  parameters('通用', ['gapFactor'])
+  parameters('通用', ['gapFactor'], reset)
   if (chartEnabled(items.balanceChart) && items.balanceChart.children.find(item => item.id === 'showForecast').checked) {
     parameters('余额预测线', ['forecastHours'])
   }
@@ -179,26 +185,11 @@ function chartParameters(items) {
 }
 
 function charts(items) {
-  const toolbar = element('div', 'chart-toolbar')
-  const pages = element('div', 'choices')
-  for (const [id, label] of [['display', '图表显示'], ['tuning', '计算参数']]) {
-    const button = element('button', 'option', label)
-    button.setAttribute('aria-pressed', String(chartPage === id))
-    button.addEventListener('click', () => {
-      chartPage = id
-      api.navigate(page, chartPage)
-      content.scrollTop = 0
-      render(model)
-    })
-    pages.append(button)
-  }
-  toolbar.append(pages)
-  content.append(toolbar)
   if (chartPage === 'tuning') {
     const reset = element('button', 'action', '全部重置')
+    reset.title = '重置全部细节参数'
     reset.addEventListener('click', () => api.resetTuning())
-    toolbar.append(reset)
-    chartParameters(items)
+    chartParameters(items, reset)
     return
   }
   for (const chart of [items.balanceChart, items.rateChart]) {
@@ -252,7 +243,11 @@ function render(next) {
     page = next.page
     chartPage = next.chartPage
   }
-  for (const tab of tabs) tab.setAttribute('aria-pressed', String(tab.dataset.page === page))
+  chartPages.hidden = page !== 'charts'
+  for (const tab of tabs) {
+    const active = tab.dataset.page ? tab.dataset.page === page : tab.dataset.chartPage === chartPage
+    tab.setAttribute('aria-pressed', String(active))
+  }
   model = next
   document.body.dataset.theme = model.theme
   const selected = document.activeElement.dataset.key
@@ -270,8 +265,9 @@ function render(next) {
 
 for (const tab of tabs) {
   tab.addEventListener('click', () => {
-    if (!model || page === tab.dataset.page) return
-    page = tab.dataset.page
+    if (!model || tab.getAttribute('aria-pressed') === 'true') return
+    page = tab.dataset.page ?? page
+    chartPage = tab.dataset.chartPage ?? chartPage
     api.navigate(page, chartPage)
     content.scrollTop = 0
     render(model)
