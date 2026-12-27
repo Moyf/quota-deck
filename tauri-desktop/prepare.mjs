@@ -76,7 +76,10 @@ adapt("  const meter = edgeTab.querySelector('.edge-meter')", `  let edgeUsed = 
 adapt('    percent = displayPercent(quota.usedPercent)', `    edgeUsed = Math.min(100, Math.max(0, quota.usedPercent))
     percent = displayPercent(quota.usedPercent)`)
 adapt('  edgeTab.dataset.level = level', `  edgeTab.dataset.level = level
-  edgeTab.dataset.reverse = String(state.edgeReverse === true)
+  // Usage and remaining start at opposite ends of the meter. Keep the displayed
+  // metric on the selected side by mirroring the meter and its ticks together.
+  const reverse = state.edgeReverse === true
+  edgeTab.dataset.reverse = String(prefs().showRemaining ? reverse : !reverse)
   edgeTab.dataset.power = String(state.edgePower === true)
   if (state.edgePower) window.quotaPowerMeter(meter, edgeUsed)`)
 adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quota Deck')",
@@ -151,7 +154,15 @@ renderer=section(renderer,'      const rate = series.forecastRate','      foreca
 `)
 adapt("forecast.setAttribute('d', 'M' + px(now)", "forecast.setAttribute('d', 'M' + px(forecastStart)")
 // Keep the original page untouched. Fail the build when an upstream hook changes.
-adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, now)\n  updateCardBody(card, provider, now)')
+// Keep the chevron, title and plan together when a long summary wraps below them.
+adapt('  head.append(chevron, title, chip, summary)', `  const identity = el('span', 'card-identity')
+  identity.append(chevron, title, chip)
+  head.append(identity, summary)`)
+// Let the upstream summary choose the quota window. Templates need its raw value in both modes.
+adapt('    level: format.levelForUsed(window.usedPercent)', `    usedPercent: window.usedPercent,
+    level: format.levelForUsed(window.usedPercent)`)
+adapt('  const { text, level } = providerSummary(provider)', '  const { text, level, usedPercent } = providerSummary(provider)')
+adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, state, usedPercent)\n  updateCardBody(card, provider, now)')
 adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.quotaLayout.render(state, now)')
 adapt("  hideTooltip()\n  window.quotaDeck.openSettings()", "  hideTooltip()\n  window.quotaDeck.contextMenu()")
 adapt("  const label = balance ? '余额' : '消耗'", "  const label = (balance ? '余额' : '消耗') + (series.calendar ? ' · 自然日' : '')")
@@ -237,7 +248,10 @@ adapt("daily: display.daily, chartKinds: display,",
 adapt("  // 按天显示只对周窗口有意义：切成 7 个时间块，下方逐块标日期。\n  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
       `  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar &&
     Boolean(win.resetAt) && (options.codex ? win.periodMs === 7 * format.DAY_MS : win.periodMs > 0))`)
-adapt("  node.append(head)\n  addHistoryCharts", "  if (cutoff && state.showWeekEndpoint) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
+adapt("  node.append(head)\n  addHistoryCharts", `  window.quotaLayout.applyPercentTemplate(head, state, win.usedPercent)
+  if (cutoff && state.showWeekEndpoint) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)
+  node.append(head)
+  addHistoryCharts`)
 adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
       "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: data.credits > 0 ? expiries : [],")
 adapt("  const percent = format.expectedPercent(Number(node.dataset.resetAt), Number(node.dataset.periodMs), now)", `  const end = Number(node.dataset.viewEnd || node.dataset.resetAt)
@@ -353,12 +367,17 @@ adapt(" : format.formatDateTime(resetAt))\n  )", " : format.formatDateTime(reset
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 settings=replace(settings,'  controls(group(items.window.label), items.window.children)',
-  '  controls(group(items.window.label), items.window.children)\n  api.login(group("启动"))')
+  `  controls(group(items.window.label), items.window.children)
+  controls(group(items.edge.label), items.edge.children)
+  api.login(group("启动"))`)
 settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
+settings=replace(settings,"matches('.range-control input')","matches('.range-control input, .percent-templates textarea')")
 settings=replace(settings,'    else if (item.children) panel.append(choices(item.label, item.children))',
-  "    else if (item.id === 'rateMode') panel.append(api.rateMode(item))\n    else if (item.children) panel.append(choices(item.label, item.children))")
+  `    else if (item.id === 'rateMode') panel.append(api.rateMode(item))
+    else if (item.id === 'barMode') panel.append(choices(item.label, item.children), api.percentTemplates(model.percentTemplates))
+    else if (item.children) panel.append(choices(item.label, item.children))`)
 settings=replace(settings,"content.querySelectorAll('button')","content.querySelectorAll('button, select')")
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
 settings=section(settings,"  if (chartEnabled(items.balanceChart)", "\n}\n\nfunction charts(items)",`  const balance = chartEnabled(items.balanceChart) && items.balanceChart.children.find(i=>i.id==='showForecast').checked
@@ -366,7 +385,7 @@ settings=section(settings,"  if (chartEnabled(items.balanceChart)", "\n}\n\nfunc
   const reference = items.rateChart.children.find(i=>i.id==='rateMode')
   const selected = rate && reference.children.find(i=>i.checked)?.id
   if (balance || selected === 'mean') {
-    const title = selected !== 'mean' ? '余额预测线' : balance ? '余额预测线与预测消耗（平均）' : '预测消耗（平均）'
+    const title = selected !== 'mean' ? '余额预测线' : balance ? '余额预测线与预测速率（平均）' : '预测速率（平均）'
     parameters(title, ['forecastHours'])
   }
   if (!rate) return

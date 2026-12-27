@@ -66,11 +66,35 @@
     scheduleFit()
   }).observe(cards, { childList: true })
 
+  // Round once so both templates agree even at half-percent boundaries.
+  function percentText(state, usedPercent) {
+    if (!Number.isFinite(usedPercent)) return
+    const remaining = state.preferences.showRemaining
+    const template = state.percentTemplates[remaining ? 'remaining' : 'used'].trim()
+    if (!template) return
+    const used = Math.round(Math.min(100, Math.max(0, usedPercent)))
+    return template.replaceAll('{used}', String(used)).replaceAll('{remaining}', String(100 - used))
+  }
+
+  function applyPercentTemplate(head, state, usedPercent) {
+    const text = percentText(state, usedPercent)
+    if (!text) return
+    const label = head.querySelector('.window-percent')
+    if (text === label.textContent) return
+    label.textContent = text
+    head.classList.add('custom-percent')
+  }
+
   // The renderer already colors valid percentages at 75% and 90%.
-  function summary(card, provider) {
+  function summary(card, provider, state, usedPercent) {
     if (card.dataset.collapsed !== 'true') return
     const label = card.querySelector('.head-summary')
-    if (label.dataset.level) return
+    const text = label.dataset.level && percentText(state, usedPercent)
+    label.toggleAttribute('data-custom-percent', Boolean(text && text !== label.textContent))
+    if (label.dataset.level) {
+      if (text) label.textContent = text
+      return
+    }
     if (provider?.error) {
       label.textContent = '离线'
       label.dataset.level = 'offline'
@@ -107,5 +131,5 @@
     scheduleFit()
   }
 
-  window.quotaLayout = { render, summary }
+  window.quotaLayout = { render, summary, applyPercentTemplate }
 })()

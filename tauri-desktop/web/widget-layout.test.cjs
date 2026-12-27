@@ -45,6 +45,30 @@ function widget(result=()=>undefined) {
   return { state, window, card, label, calls, classes, body:document.body, ...window.quotaLayout }
 }
 
+test('card templates show both integer percentages and fall back independently', () => {
+  const {state,applyPercentTemplate}=widget()
+  state.percentTemplates={used:'已用 {used}% 余 {remaining}%',remaining:'余 {remaining}% / {used}%'}
+  const render=(remaining,used)=>{
+    state.preferences.showRemaining=remaining
+    const label={textContent:Math.round(remaining?100-used:used)+'%'}
+    const head={querySelector:selector=>selector==='.window-percent'?label:null,classList:{add(){}}}
+    applyPercentTemplate(head,state,used)
+    return label.textContent
+  }
+  assert.equal(render(false,25),'已用 25% 余 75%')
+  assert.equal(render(true,25),'余 75% / 25%')
+  assert.equal(render(false,0),'已用 0% 余 100%')
+  assert.equal(render(false,100),'已用 100% 余 0%')
+  assert.equal(render(false,25.5),'已用 26% 余 74%')
+  assert.equal(render(true,25.5),'余 74% / 26%')
+  state.percentTemplates.remaining=' '
+  assert.equal(render(true,25.5),'75%')
+  state.percentTemplates.used='<b>{used}</b> {used} {other}'
+  assert.equal(render(false,10),'<b>10</b> 10 {other}')
+  state.percentTemplates.used=''
+  assert.equal(render(false,19.6),'20%')
+})
+
 test('fit content on layout changes, preserving vertical and diagonal resizes and lock', () => {
   const { state, window, card, classes, calls, render } = widget()
   render({ ...state, disconnected: true }, 0)
@@ -71,22 +95,51 @@ test('fit content on layout changes, preserving vertical and diagonal resizes an
   assert.equal(calls[1].height, 692)
 })
 
+test('folded cards follow the same active template and clear it for defaults or missing quota', () => {
+  const {card, label, state, summary, applyPercentTemplate}=widget()
+  state.percentTemplates={used:'已用 {used}% 余 {remaining}%',remaining:'余 {remaining}%'}
+  for (const remaining of [false,true]) {
+    state.preferences.showRemaining=remaining
+    const original=remaining?'8%':'92%'
+    const expanded={textContent:original}
+    applyPercentTemplate({querySelector:()=>expanded,classList:{add(){}}},state,92)
+    label.dataset.level='red'
+    label.textContent=original
+    summary(card,{},state,92)
+    assert.equal(label.textContent,expanded.textContent)
+    assert.equal(label.textContent,remaining?'余 8%':'已用 92% 余 8%')
+    assert.equal(label['data-custom-percent'],true)
+    assert.equal(label.dataset.level,'red')
+  }
+  state.percentTemplates.remaining=''
+  label.textContent='8%'
+  summary(card,{},state,92)
+  assert.equal(label.textContent,'8%')
+  assert.equal(label['data-custom-percent'],false)
+  state.preferences.showRemaining=false
+  delete label.dataset.level
+  summary(card,{},state)
+  assert.equal(label.textContent,'暂无额度')
+  assert.equal(label['data-custom-percent'],false)
+})
+
 test('collapsed offline status and 24-hour credit warning follow the renderer clock', () => {
   const { card, label, state, render, summary } = widget()
-  summary(card, { error: 'offline' })
+  state.percentTemplates={used:'已用 {used}% 余 {remaining}%',remaining:''}
+  summary(card, { error: 'offline' },state)
   assert.equal(label.textContent, '离线')
   assert.equal(label.dataset.level, 'offline')
   const data = { credits: 1, creditExpiries: [0, 86400001] }
   state.providers.codex = { data }
   label.dataset.level = 'red'
   label.textContent = '95%'
-  summary(card, { data })
+  summary(card, { data },state,95)
   render(state, 0)
   assert.equal(label['data-expiring'], false)
   render(state, 1)
   assert.equal(label['data-expiring'], true)
   assert.equal(label.dataset.level, 'red')
-  assert.match(label['aria-label'], /95%.*24 小时/)
+  assert.match(label['aria-label'], /已用 95% 余 5%.*24 小时/)
   render(state, 86400001)
   assert.equal(label['data-expiring'], false)
   assert.equal(label.dataset.tooltip, undefined)
