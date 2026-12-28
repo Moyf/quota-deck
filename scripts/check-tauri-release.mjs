@@ -9,6 +9,26 @@ if (tauri.productName !== 'Quota Deck' || (mac.productName ?? tauri.productName)
     tauri.identifier !== 'io.github.moyf.quota-deck-rust' || (mac.identifier ?? tauri.identifier) !== tauri.identifier) {
   throw new Error('Unexpected product name or profile identifier')
 }
+// Keep NSIS artwork valid on every platform before packaging; NSIS MUI
+// accepts 24-bit RGB BMPs with these dimensions, and the existing app ICO.
+const nsis = tauri.bundle.windows.nsis
+const artwork = path => readFileSync(new URL(path, new URL('../tauri-desktop/tauri.conf.json', import.meta.url)))
+for (const key of ['installerIcon', 'uninstallerIcon']) {
+  if (nsis[key] !== '../assets/icon.ico') throw new Error('Unexpected NSIS icon: ' + key)
+  const ico = artwork(nsis[key])
+  if (ico.length < 6 || ico.readUInt16LE(0) !== 0 || ico.readUInt16LE(2) !== 1 || ico.readUInt16LE(4) === 0) {
+    throw new Error('Invalid NSIS ICO: ' + key)
+  }
+}
+for (const [key, width, height] of [['headerImage', 150, 57], ['sidebarImage', 164, 314]]) {
+  const bmp = artwork(nsis[key])
+  if (bmp.length < 54 || bmp.toString('ascii', 0, 2) !== 'BM' ||
+      bmp.readUInt32LE(2) !== bmp.length || bmp.readUInt32LE(14) !== 40 ||
+      bmp.readInt32LE(18) !== width || bmp.readInt32LE(22) !== height ||
+      bmp.readUInt16LE(26) !== 1 || bmp.readUInt16LE(28) !== 24 || bmp.readUInt32LE(30) !== 0) {
+    throw new Error('Invalid NSIS BMP: ' + key)
+  }
+}
 const manifest = /^\[package\]\r?\nname = "quota-deck-tauri"\r?\nversion = "([^"]+)"/m
 const lock = /^\[\[package\]\]\r?\nname = "quota-deck-tauri"\r?\nversion = "([^"]+)"/m
 const versions = [
