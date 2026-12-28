@@ -60,6 +60,10 @@
     "windows": {
       "nsis": {
         "installerHooks": "installer-hooks.nsh",
+        "installerIcon": "../assets/icon.ico",
+        "uninstallerIcon": "../assets/icon.ico",
+        "headerImage": "../assets/windows-installer-header.bmp",
+        "sidebarImage": "../assets/windows-installer-sidebar.bmp",
         "languages": ["English", "SimpChinese", "TradChinese", "Japanese"],
         "displayLanguageSelector": false
       },
