@@ -135,6 +135,17 @@ test('login edits are explicit, re-read failures and respect external changes',a
   await save.onclick()
   assert.match(detail.textContent,/denied/)
   assert.equal(save.hidden,true)
+  state='duplicate'
+  await refresh.onclick()
+  assert.equal(toggle.disabled,false)
+  toggle.onclick()
+  assert.match(detail.textContent,/两个登录项/)
+  await cancel.onclick()
+  assert.equal(writes,2)
+  state='disabled'
+  await refresh.onclick()
+  assert.equal(toggle.disabled,true)
+  assert.match(detail.textContent,/Windows 已禁用/)
   state='conflict'
   await refresh.onclick()
   assert.equal(toggle.disabled,true)
