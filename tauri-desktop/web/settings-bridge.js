@@ -432,25 +432,27 @@
   let snapshot, draft=false, busy=false, revision=0
   function paintLogin(error=''){
     const {state,exe,target}=snapshot||{}
-    const registered=['on','approval','missing'].includes(state)
+    const registered=['on','approval','missing','duplicate'].includes(state)
     const messages={
       preview:'开发、测试或临时目录中的副本不能设置登录启动。',
       manual:'请将正式应用放入“应用程序”。临时签名版请在系统设置 → 通用 → 登录项中手动管理。',
       legacy:'请在系统偏好设置 → 用户与群组 → 登录项中手动管理。',
       approval:'需要在系统登录项中批准。关闭开关可取消登记。',
+      disabled:'Windows 已禁用启动项，请在 Windows 设置 → 应用 → 启动中检查后刷新。',
+      duplicate:'已登记两个指向当前程序的快捷方式。关闭并保存将移除两项，再开启可只登记一次。',
       conflict:'同名启动项无法确认归属，请在 shell:startup 中检查。',
       other:'另一份程序已登记，请先从原版关闭或在 shell:startup 中移除对应快捷方式。'+target,
       missing:'原路径已失效。关闭并保存以清除，再开启登记当前程序。'+target,
       on:exe?'快捷方式已登记。请在 Windows 设置 → 应用 → 启动中核对是否允许。':'已登记系统登录项。',
       off:'登录后以普通方式打开挂件。'
     }
-    loginSwitch.disabled=busy||!['on','off','approval','missing'].includes(state)
+    loginSwitch.disabled=busy||!['on','off','approval','missing','duplicate'].includes(state)
     loginSwitch.setAttribute('aria-checked',String(draft?!registered:registered))
     save.hidden=cancel.hidden=!draft
     save.disabled=cancel.disabled=retry.disabled=manage.disabled=busy
     manage.hidden=!!exe||!state||state==='preview'
     retry.hidden=draft
-    const hint=draft?(registered?'保存后将移除登录项。':'确认将此程序用作日用版本，保存后登记登录项。'):messages[state]
+    const hint=draft?(state==='duplicate'?'保存后将移除两个登录项。':registered?'保存后将移除登录项。':'确认将此程序用作日用版本，保存后登记登录项。'):messages[state]
     detail.textContent=[error,hint,exe&&('当前程序：'+exe)].filter(Boolean).join(' ')
   }
   async function refreshLogin(args={}){

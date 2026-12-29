@@ -526,6 +526,16 @@ mod desktop {
     fn renderer_ready(app: tauri::AppHandle) {
         if smoke_test() {
             if let Some(path) = std::env::var_os("QUOTA_DECK_SMOKE_READY_FILE") {
+                // Exercise the installed-copy gate in the actual packaged binary.
+                // Never query or mutate the user's login items in smoke mode.
+                if crate::login::preview(false, false)
+                    || !crate::login::preview(true, false)
+                    || !crate::login::preview(false, true)
+                {
+                    eprintln!("Unexpected packaged login startup availability");
+                    app.exit(1);
+                    return;
+                }
                 let root = std::env::var_os("QUOTA_DECK_USER_DATA_DIR");
                 if root.as_ref().is_none_or(|root| {
                     smoke_proof(Path::new(root), Path::new(&path)).is_err()

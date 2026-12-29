@@ -5,6 +5,11 @@ mod apple;
 #[cfg(windows)]
 mod shortcut;
 
+// The CLI enables tauri/custom-protocol directly, without our forwarding feature.
+pub(super) fn preview(temporary: bool, smoke: bool) -> bool {
+    cfg!(any(debug_assertions, test)) || tauri::is_dev() || temporary || smoke
+}
+
 // Only accept a snapshot for comparison. The renderer never supplies a path to write.
 #[tauri::command]
 pub fn login_item(
@@ -16,15 +21,13 @@ pub fn login_item(
         return Err("仅可从设置窗口操作".into());
     }
     let exe = std::env::current_exe().map_err(|_| "无法定位程序")?;
-    if cfg!(debug_assertions)
-        || !cfg!(feature = "custom-protocol")
-        || exe
-            .canonicalize()
+    if preview(
+        exe.canonicalize()
             .ok()
             .zip(std::env::temp_dir().canonicalize().ok())
-            .is_some_and(|(p, tmp)| p.starts_with(tmp))
-        || std::env::args_os().any(|a| a == "--smoke-test")
-    {
+            .is_none_or(|(p, tmp)| p.starts_with(tmp)),
+        std::env::args_os().any(|a| a == "--smoke-test"),
+    ) {
         return Ok(json!({"state":"preview"}));
     }
     #[cfg(windows)]
