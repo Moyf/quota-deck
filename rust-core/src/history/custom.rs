@@ -130,7 +130,9 @@ pub(crate) fn supplier_rows(
         }
     }
     if !batch.is_empty() {
-        format::append_records(&mut file, partial, &batch, current)?;
+        format::append_records(&mut file, partial, &batch, current, crate::diagnostics::Source::Extra)?;
+    } else if !fresh.is_empty() {
+        crate::diagnostics::log(crate::diagnostics::Source::Extra, crate::diagnostics::Event::Duplicate, 0);
     }
     // Match the existing in-memory supplier limit.
     rows.drain(..rows.len().saturating_sub(LIMIT));

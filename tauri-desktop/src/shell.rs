@@ -119,7 +119,8 @@ pub(crate) fn restore(window: &WebviewWindow) {
     }
 }
 
-pub(crate) fn quit(app: &AppHandle) {
+pub(crate) fn quit(app: &AppHandle, source: quota_deck_rust::diagnostics::Event) {
+    quota_deck_rust::diagnostics::app(source);
     for label in ["main", "settings"] {
         if let Some(window) = app.get_webview_window(label) {
             let _ = save(&window);
@@ -136,7 +137,7 @@ pub(crate) fn watch(app: AppHandle, instance: crate::instance::Instance) {
         while let Ok(command) = instance.wait(2000) {
             let handle = app.clone();
             let dispatch = app.run_on_main_thread(move || match command {
-                Command::Quit => quit(&handle),
+                Command::Quit => quit(&handle, quota_deck_rust::diagnostics::Event::ExternalQuit),
                 Command::Show => show(&handle),
                 Command::Maintain => {
                     if let Some(main) = handle.get_webview_window("main") {
@@ -228,7 +229,7 @@ fn tray(app: &App) -> tauri::Result<()> {
                     let _ = w.emit("quota-tray-refresh", ());
                 }
             }
-            "quit" => quit(app),
+            "quit" => quit(app, quota_deck_rust::diagnostics::Event::TrayQuit),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -306,6 +307,8 @@ pub fn setup(app: &mut App) {
             // If the tray cannot be created, closing must still quit the app.
             if can_hide && observed.hide().is_ok() {
                 api.prevent_close();
+            } else {
+                quota_deck_rust::diagnostics::app(quota_deck_rust::diagnostics::Event::WindowClose);
             }
         }
     });

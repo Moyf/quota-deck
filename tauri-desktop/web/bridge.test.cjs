@@ -260,7 +260,9 @@ function mock(response,storage=new Map(),openSettings=()=>{}) {
       for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
     }
   }
-  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return openSettings();if(name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
+  const diagnostics=[]
+  let heartbeat
+  const fakeWindow={setInterval(fn,ms){if(ms===60_000 && !heartbeat)heartbeat=fn},BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='runtime_event'){diagnostics.push(args);return}if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return openSettings();if(name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
@@ -268,7 +270,7 @@ function mock(response,storage=new Map(),openSettings=()=>{}) {
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/early-reset.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
-  return { classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
+  return { diagnostics,heartbeat,classes,settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
 test('settings errors survive refresh independently and clear on successful retry',async()=>{
   const message='设置窗口创建失败：WebView2 初始化失败（0x8007139F），请重启 Quota Deck 后重试'
@@ -2099,4 +2101,21 @@ test('timeline credit marker shares local expiry text with keyboard users',()=>{
     assert.equal(marker['aria-label'],expected)
     assert.equal(marker.tabindex,'0')
   }
+})
+
+test('independent heartbeat reports a pending refresh and busy skip without error details',async()=>{
+  let reject
+  const blocked = new Promise((_,fail)=>{reject=fail})
+  const {bridge,live,heartbeat,diagnostics}=mock(name=>name==='refresh'?blocked:[])
+  const pending=live.events.click()
+  await new Promise(resolve=>setImmediate(resolve))
+  heartbeat()
+  await bridge.refresh()
+  reject(new Error('private fixture'))
+  await pending
+  heartbeat()
+  for(const event of ['waiting','busy','failed','finished','scheduled','beat']){
+    assert.ok(diagnostics.some(row=>row.event===event),event)
+  }
+  assert.ok(!JSON.stringify(diagnostics).includes('private'))
 })
