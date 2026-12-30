@@ -230,7 +230,7 @@ mod format {
             file.read_exact(&mut b)?;
             partial = b[0] != b'\n';
         }
-        append_records(file, partial, [record], still_current)
+        append_records(file, partial, [record], still_current, crate::diagnostics::Source::Glm)
     }
 
     pub(super) fn append_records<'a>(
@@ -238,6 +238,7 @@ mod format {
         partial: bool,
         records: impl IntoIterator<Item = &'a Value>,
         still_current: impl FnOnce() -> bool,
+        source: crate::diagnostics::Source,
     ) -> io::Result<()> {
         let mut encoded = Vec::new();
         if partial {
@@ -254,8 +255,12 @@ mod format {
         if !still_current() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        use crate::diagnostics::{log, Event};
+        let started = std::time::Instant::now();
         file.write_all(&encoded)?;
-        file.sync_data()
+        file.sync_data()?;
+        log(source, Event::Synced, started.elapsed().as_millis() as u64);
+        Ok(())
     }
 
     // One bounded scan of the existing file; never compact, truncate, or rewrite
@@ -342,8 +347,10 @@ mod format {
                 .zip(next.as_ref())
                 .is_some_and(|(last, next)| last["data"] == next["data"])
         });
-        if !duplicate {
-            append_records(file, incomplete_tail, [&record], || true)?;
+        if duplicate {
+            crate::diagnostics::log(crate::diagnostics::Source::Codex, crate::diagnostics::Event::Duplicate, 0);
+        } else {
+            append_records(file, incomplete_tail, [&record], || true, crate::diagnostics::Source::Codex)?;
             if let Some(row) = next {
                 if rows.len() == ROW_LIMIT {
                     rows.pop_front();

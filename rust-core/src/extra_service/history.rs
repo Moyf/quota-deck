@@ -79,6 +79,11 @@ impl History {
                 minutes.clamp(1, 60) * 60_000,
                 || super::current(profile, source.id, &source.revision),
             )
+            .inspect_err(|_| {
+                if success {
+                    crate::diagnostics::log(crate::diagnostics::Source::Extra, crate::diagnostics::Event::HistoryError, 0);
+                }
+            })
             .unwrap_or_default()
         };
         #[cfg(not(any(windows, target_os = "macos")))]

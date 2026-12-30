@@ -30,6 +30,13 @@ mod window_layout;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::charts;
+    use quota_deck_rust::diagnostics::{self as diag, Event as E};
+
+    #[tauri::command]
+    fn runtime_event(event: String, ms: u64) {
+        diag::web(&event, ms);
+    }
+
     use quota_app::{Options, supplier::Suppliers};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
@@ -60,10 +67,11 @@ mod desktop {
             cache.remove(id);
         };
     }
-    struct Busy<'a>(&'a AtomicBool);
+    struct Busy<'a>(&'a AtomicBool, std::time::Instant);
     impl Drop for Busy<'_> {
         fn drop(&mut self) {
             self.0.store(false, Ordering::Release);
+            diag::log(diag::Source::App, E::CollectEnd, self.1.elapsed().as_millis() as u64);
         }
     }
     #[tauri::command]
@@ -381,9 +389,11 @@ mod desktop {
         automatic: Option<bool>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
+            diag::app(E::Busy);
             return Err("已有额度查询在运行");
         }
-        let _guard = Busy(&state.busy);
+        diag::app(E::CollectStart);
+        let _guard = Busy(&state.busy, std::time::Instant::now());
         let changed = state.snapshot.begin_refresh()?;
         if changed {
             crate::weekly_report::expire_window(&app);
@@ -391,11 +401,13 @@ mod desktop {
         let profile = profile_dir(&app)?;
         use quota_app::collector::Turn;
         let (lease, wait_until) =
-            match state.collector.turn(&profile, automatic.unwrap_or(false))? {
+            match state.collector.turn(&profile, automatic.unwrap_or(false))
+                .inspect_err(|_| diag::app(E::LockError))? {
                 Turn::Collect(lease) => (Some(lease), None),
                 Turn::Follow => (None, None),
                 Turn::WaitUntil(at) => (None, Some(at)),
             };
+        diag::app(if lease.is_some() { E::Owner } else if wait_until.is_some() { E::TakeoverWait } else { E::Follow });
         if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
@@ -582,6 +594,11 @@ mod desktop {
                 }
                 #[cfg(windows)]
                 app.manage(crate::settings::StartupWebview(tauri::webview_version().ok()));
+                if !smoke_test() {
+                    if let Ok(profile) = profile_dir(app.handle()) {
+                        diag::start(&profile);
+                    }
+                }
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {
@@ -599,6 +616,7 @@ mod desktop {
                 suppliers: Mutex::default(),
             })
             .invoke_handler(tauri::generate_handler![
+                runtime_event,
                 refresh,
                 test_source,
                 codex_network,
@@ -642,7 +660,11 @@ mod desktop {
         builder.build(tauri::generate_context!())
             .expect("start Quota Deck")
             .run(|app, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    diag::finish();
+                }
                 if let tauri::RunEvent::ExitRequested { .. } = event {
+                    diag::app(E::ExitRequested);
                     // Remove on the UI thread while Explorer can still reach the tray window.
                     // A pending menu refresh may briefly retain its own handle.
                     if let Some(tray) = app.remove_tray_by_id("widget") {
@@ -657,10 +679,12 @@ mod desktop {
         builder.build(tauri::generate_context!())
             .expect("start Quota Deck")
             .run(|app, event| match event {
+                tauri::RunEvent::Exit => diag::finish(),
                 tauri::RunEvent::Reopen { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
                     super::shell::show(app);
                 }
                 tauri::RunEvent::ExitRequested { .. } if app.try_state::<crate::mac_profile::Instance>().is_some() => {
+                    diag::app(E::ExitRequested);
                     for label in ["main", "settings"] {
                         if let Some(window) = app.get_webview_window(label) {
                             let _ = super::shell::save(&window);

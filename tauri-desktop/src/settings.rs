@@ -288,7 +288,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
         "hide" => {
             let _ = main.close();
         }
-        "quit" => shell::quit(&app),
+        "quit" => shell::quit(&app, quota_deck_rust::diagnostics::Event::WidgetQuit),
         #[cfg(any(windows, target_os = "macos"))]
         "app" | "data" | "config" | "github" | "glm" | "tibo" => {
             #[cfg(windows)]

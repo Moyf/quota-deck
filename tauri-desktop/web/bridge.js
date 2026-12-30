@@ -298,7 +298,18 @@
   function doWindow(fn, respectLock=true) {
     if ((!respectLock || !state.locked) && appWindow) void fn(appWindow).catch(()=>{})
   }
-  const poll = () => refresh(true)
+  // Fire and forget. A pending refresh must not suppress the heartbeat.
+  function trace(event, ms=0) {
+    try { void invoke?.('runtime_event',{event,ms:Math.max(0,Math.round(ms))})?.catch(()=>{}) }
+    catch {}
+  }
+  let startedAt = 0
+  const elapsed = () => startedAt ? Date.now()-startedAt : 0
+  window.setInterval?.(() => trace(state.refreshing?'waiting':'beat',elapsed()),60_000)
+  const poll = () => {
+    trace('fired', Date.now()-(state.nextRefreshAt ?? Date.now()))
+    return refresh(true)
+  }
   function schedule() {
     clearTimeout(timer)
     state.nextRefreshAt = null
@@ -308,10 +319,13 @@
         : state.observer ? 30_000 : state.intervalMinutes * 60_000
       state.nextRefreshAt = now+ms
       timer = setTimeout(poll,ms)
-    }
+      trace('scheduled',ms)
+    } else trace(state.disconnected?'offline':'busy')
   }
   async function refresh(automatic=false) {
-    if (state.refreshing) return
+    if (state.refreshing) { trace('busy'); return }
+    startedAt = Date.now()
+    trace(state.disconnected?'offline':automatic===true?'auto':'manual')
     clearTimeout(timer)
     ++chartVersion
     hasSnapshot = false
@@ -366,6 +380,7 @@
       state.fetchedAt = Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
     } catch {
       if (state.observer) { extraResults.clear(); extraPlots.clear(); state.extraProviders=[] }
+      trace('failed',elapsed())
       // Don't retain a previous account after an unsuccessful refresh.
       early.bind(null)
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
@@ -379,6 +394,8 @@
       state.charts = []
       ++chartVersion
     } finally {
+      trace('finished',elapsed())
+      startedAt = 0
       state.refreshing=false
       chart()
       schedule()

@@ -349,6 +349,7 @@ async fn glm(client: Option<&Client>) -> (Value, Option<zeroize::Zeroizing<Strin
     (result, credential)
 }
 async fn codex(
+    started: std::time::Instant,
     profile: Result<&Path, &'static str>,
     interval: u64,
     login: &Result<Auth, &'static str>,
@@ -367,6 +368,7 @@ async fn codex(
     {
         let cooldown = USAGE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(wait) = cooldown.as_ref().filter(|c| c.applies(&key, clock())) {
+            crate::diagnostics::log(crate::diagnostics::Source::Codex, crate::diagnostics::Event::Cooldown, 0);
             return (Err(Failure::Stale(wait.message)), vec![], None);
         }
     }
@@ -403,6 +405,8 @@ async fn codex(
     if !still_active(a) {
         return (Err(Failure::Stop(LOGIN_CHANGED)), vec![], None);
     }
+    crate::diagnostics::log(crate::diagnostics::Source::Codex, crate::diagnostics::Event::SampleOk,
+        started.elapsed().as_millis() as u64);
     #[cfg(not(any(windows, target_os = "macos")))]
     let history: Result<Vec<Value>, &'static str> = {
         let _ = (profile, interval);
@@ -428,7 +432,11 @@ async fn codex(
     })();
     match history {
         Ok(rows) => (Ok(sample(Ok(data))), rows, None),
-        Err(note) => (Ok(sample(Ok(data))), vec![], Some(note)),
+        Err(note) => {
+            use crate::diagnostics::{log, Source, Event};
+            log(Source::Codex, if a.member.is_none() { Event::NoScope } else { Event::HistoryError }, 0);
+            (Ok(sample(Ok(data))), vec![], Some(note))
+        }
     }
 }
 /// An ephemeral local pipe name and challenge, unrelated to provider keys.
@@ -486,8 +494,21 @@ pub async fn refresh_scoped(
 ) -> (Value, Option<Scope>) {
     let interval = interval_minutes.clamp(1, 60) * 60_000;
     let login = auth();
-    let ((codex, rows, note), (glm, glm_key)) =
-        tokio::join!(codex(profile, interval, &login), glm(client));
+    use crate::diagnostics::{log, Source, Event, failure};
+    let started = std::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let ((codex, rows, note), (glm, glm_key)) = tokio::join!(async {
+        let result = codex(started, profile, interval, &login).await;
+        if let Err(e) = &result.0 {
+            log(Source::Codex, failure(e.message()), elapsed());
+        }
+        result
+    }, async {
+        let result = glm(client).await;
+        let event = result.0["error"].as_str().map(failure).unwrap_or(Event::SampleOk);
+        log(Source::Glm, event, elapsed());
+        result
+    });
     // Both reads have finished, so the two writers in this refresh cannot
     // contend for the same append lock. Do not write after a GLM key change.
     #[cfg(any(windows, target_os = "macos"))]
@@ -497,6 +518,7 @@ pub async fn refresh_scoped(
         })
         .is_err()
         {
+            log(Source::Glm, Event::HistoryError, elapsed());
             note.or(Some("无法写入 GLM 额度历史；额度刷新正常"))
         } else {
             note

@@ -7,6 +7,7 @@ fn isolate_test_file_locks() -> std::sync::MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+pub mod diagnostics;
 pub mod credentials;
 pub mod custom_source;
 #[cfg(feature = "providers")]

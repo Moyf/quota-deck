@@ -30,6 +30,17 @@ macOS 的 Tauri 数据保存在应用专用的 Application Support 目录。可�
 
 在同一 Tauri 数据目录内升级时，已有的兼容历史和设置继续生效。历史分组依赖本机密钥，请勿拼接不同目录的采样文件或覆盖分组密钥。切换客户端前请从托盘或菜单栏退出旧版，避免重复查询。
 
+### Tauri 本地运行诊断
+
+数据目录下的 `diagnostics` 只在本机保留 `runtime.jsonl`、`runtime.1.jsonl`、`runtime.2.jsonl`（从新到旧，各最多 256 KiB），以及一字节或空的 `active` 标记。诊断不上传。每行仅含 Unix 毫秒时间 `at`、本次启动时间 `run`、固定来源 `source`、固定事件 `event` 和数字 `ms`。不记录账户、供应商名称或地址、额度值、密钥、错误原文、请求、响应或文件路径。自定义来源统一标为 `Extra`。
+
+发现断档时尽快复制这三个日志文件，按旧到新查看，记录断档的本地时间和时区。无需提供认证文件或用量历史。
+
+- 按 `run` 分组。`TrayQuit`、`WidgetQuit`、`ExternalQuit` 或 `WindowClose` 指示退出来源，`ExitRequested` 仅表示已请求，`ExitComplete` 表示到达退出回调。`PreviousIncomplete` 表示上次没有清除运行标记，断电、强制结束或写入失败都可能导致这种情况。`Panic` 只记录源码行号（复用 `ms`），也可能来自已捕获的 panic。
+- `App` 和 `Web` 每分钟独立发心跳。`Scheduled` 的 `ms` 是预定延迟，`Fired` 是迟到时长，`Waiting` 是刷新已等待时长，`Finished` 是刷新结束（包括失败）。如果只有后端继续，检查 WebView 或 IPC。两边同时中断也可能是休眠。`CollectStart` 到 `CollectEnd` 标示原生刷新范围，`Owner` 表示拿到采集权，`Follow`、`TakeoverWait`、`Busy` 和 `Offline` 可解释未采集。
+- 按来源分别找最后的 `SampleOk` 和 `Synced`。前者表示取得有效采样，后者仅在历史追加且 `sync_data` 成功后产生。`Duplicate`、`NoScope`、`Cooldown`、`Stale` 或 `HistoryError` 可能解释缺样。`last-poll` 不能证明落盘。耗时单位是毫秒。
+- 后台写入采用有界队列，磁盘故障、队列满或进程突然结束时可能缺行。缺少事件本身不能证明进程崩溃。
+
 ## Electron 旧版资料
 
 以下路径、设置和算法仅适用于 v0.4.0 及以前的 Electron 版。Tauri 的图表选项见[客户端说明](../tauri-desktop/README.md#周额度报告和显示)。

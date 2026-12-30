@@ -397,7 +397,13 @@ impl ExtraService {
         minutes: u64,
         manual: bool,
     ) -> Result<Value, &'static str> {
-        self.query(profile, id, revision, None, Some((minutes, manual))).await
+        let started = std::time::Instant::now();
+        let result = self.query(profile, id, revision, None, Some((minutes, manual))).await;
+        if let Err(error) = &result {
+            crate::diagnostics::log(crate::diagnostics::Source::Extra, crate::diagnostics::failure(error),
+                started.elapsed().as_millis() as u64);
+        }
+        result
     }
 
     async fn query(
@@ -408,6 +414,7 @@ impl ExtraService {
         draft: Option<&Value>,
         collect: Option<(u64, bool)>,
     ) -> Result<Value, &'static str> {
+        let started = std::time::Instant::now();
         let name = target(id)?;
         let l = self.lock(id)?;
         let _guard = l.lock().await;
@@ -453,6 +460,15 @@ impl ExtraService {
             let Some((minutes, _)) = collect else {
                 return reply.map_err(|e| e.message());
             };
+            use crate::diagnostics::{log, Source, Event, failure};
+            let event = match &reply {
+                Ok(v) if v["provider"]["stale"] == true => Event::Stale,
+                Ok(_) => Event::SampleOk,
+                // Stop propagates to collect(), which logs it once.
+                Err(Failure::Stop(_)) => return self.history.resolve(profile, &s, &row, minutes, reply),
+                Err(e) => failure(e.message()),
+            };
+            log(Source::Extra, event, started.elapsed().as_millis() as u64);
             self.history.resolve(profile, &s, &row, minutes, reply)
         };
         // Resolve every time; comparison and TLS pinning both use this snapshot.
