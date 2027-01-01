@@ -141,16 +141,16 @@ window.quotaCharts = (() => {
 
   const en = /^en/i.test(window.document?.documentElement?.lang)
   // Keep every midnight divider. Thin only the labels, anchored on today.
-  function fitDates(row) {
+  function fitDates(row, labelWidth = 1.5) {
     if (!row.classList.contains('compact-dates')) {
       row.classList.add('compact-dates')
-      new ResizeObserver(() => fitDates(row)).observe(row)
+      new ResizeObserver(() => fitDates(row, labelWidth)).observe(row)
     }
     const bounds = row.getBoundingClientRect()
     if (!bounds.width || !row.children.length) return
     const days = Array.from(row.children)
     const anchor = Math.max(0, days.findIndex(day => day.classList.contains('is-today')))
-    const spacing = 1.5 * parseFloat(getComputedStyle(row).fontSize)
+    const spacing = labelWidth * parseFloat(getComputedStyle(row).fontSize)
     const centers = days.map(day => {
       const {left, width} = day.getBoundingClientRect()
       // The first and last day can be only a few minutes wide.

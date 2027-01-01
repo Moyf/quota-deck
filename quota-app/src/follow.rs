@@ -78,7 +78,11 @@ fn display(p: &Value, glm: bool, now: u64) -> Option<Value> {
             .take(32)
             .filter_map(|w| {
                 let id = w["id"].as_str().filter(|s| s.len() <= 80)?;
-                let mut value = window(w)?;
+                let mut value = if w.get("balance").is_some() {
+                    quota_deck_core::custom_source::prepaid_reading(w)?
+                } else {
+                    window(w)?
+                };
                 value["id"] = json!(id);
                 Some(value)
             })
@@ -382,6 +386,17 @@ mod tests {
         assert!(sample["data"]["tokenWindow"].is_null());
         assert_eq!(sample["data"]["weeklyWindow"],
             json!({"usedPercent":32.0,"periodMs":604800000,"resetAt":200}));
+    }
+
+    #[test]
+    fn prepaid_relay_only_forwards_absolute_meter_numbers() {
+        let provider = json!({"dataAt":100,"data":{"windows":[{"id":"primary",
+            "used":110,"total":200,"balance":90,"label":"private","details":"private"}]}});
+        let sample = display(&provider, false, 110).unwrap();
+        assert_eq!(
+            sample["data"]["windows"][0],
+            json!({"id":"primary","balance":90.0,"used":110.0,"total":200.0})
+        );
     }
 
     #[test]
