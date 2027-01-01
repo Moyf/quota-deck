@@ -12,6 +12,34 @@ function createElement() {
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'), {window,document:{createElement}})
 const charts = window.quotaCharts, hour = 3600000, week = 168*hour
 
+test('balance and rate grids follow interior bar boundaries through refreshes and range changes',()=>{
+  const plot = () => ({
+    querySelector(){return this.grid},
+    prepend(grid){this.grid=grid; grid.remove=()=>delete this.grid}
+  })
+  const plots = [plot(),plot()]
+  const parent = {querySelectorAll:()=>plots}
+  const svgEl = (tag,cls,attrs) => ({tag,cls,...attrs,getAttribute(k){return this[k]},setAttribute(k,v){this[k]=v}})
+  const end = new Date(2026,6,8,9,17).getTime()
+  for (const [duration,short] of [[week,false],[5*hour,true],[31*24*hour,false]]) {
+    const segments = charts.ticks(end,duration,short)
+    const positions = Array.from(segments.slice(0,-1),s=>(s.end-(end-duration))/duration*1000)
+    charts.syncDividers(parent,segments,svgEl)
+    for (const svg of plots) {
+      assert.equal(svg.grid.cls,'chart-dividers')
+      assert.deepEqual(svg.grid.d.split('M').slice(1).map(parseFloat),positions)
+      assert.equal(svg.grid['vector-effect'],'non-scaling-stroke')
+    }
+    const first = plots[0].grid
+    plots[1] = plot()
+    charts.syncDividers(parent,segments,svgEl)
+    assert.equal(plots[0].grid,first)
+    assert.equal(plots[1].grid.d,first.d)
+  }
+  charts.syncDividers(parent,[],svgEl)
+  assert.ok(plots.every(svg=>!svg.grid))
+})
+
 test('balance markers distinguish observations, scheduled dates and gaps without claiming coupon use',()=>{
   const t = new Date(2026,11,15,0,3).getTime()
   const markers = []

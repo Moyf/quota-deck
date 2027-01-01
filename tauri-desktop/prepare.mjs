@@ -75,6 +75,15 @@ if (legacyWidget) {
 adapt('window.quotaDeck.onDock(({ edge, folded, length }) => {',
       'window.quotaDeck.onDock(({ edge, folded, length, collapse }) => {')
 adapt('  edgeTab.hidden = !folded', '  window.quotaDockTab(edge, folded, collapse)')
+adapt("  const ids = visible.includes('codex') ? ['codex', ...visible.filter(id => id !== 'codex')] : visible",
+  `  const [sourceId, slotId] = (state.edgeSource || 'auto').split(':')
+  const pinned = slotId && visible.includes(sourceId)
+  const ids = pinned ? [sourceId] : visible.includes('codex') ? ['codex', ...visible.filter(id => id !== 'codex')] : visible
+  delete edgeTab.dataset.balance`)
+adapt('    const quota = weekly ?? data?.tokenWindow ?? data?.windows?.[0]',
+  `    const quota = pinned
+      ? (id === 'glm' ? data?.[slotId] : data?.windows?.find(win => win.id === slotId))
+      : weekly ?? data?.tokenWindow ?? data?.windows?.[0]`)
 adapt("  const meter = edgeTab.querySelector('.edge-meter')", `  let edgeUsed = null
   const meter = edgeTab.querySelector('.edge-meter')`)
 adapt('    percent = displayPercent(quota.usedPercent)', `    edgeUsed = Math.min(100, Math.max(0, quota.usedPercent))
@@ -82,13 +91,14 @@ adapt('    percent = displayPercent(quota.usedPercent)', `    edgeUsed = Math.mi
 adapt('  edgeTab.dataset.level = level', `  edgeTab.dataset.level = level
   // Usage and remaining start at opposite ends of the meter. Keep the displayed
   // metric on the selected side by mirroring the meter and its ticks together.
-  const reverse = state.edgeReverse === true
+  const vertical = ['left','right'].includes(document.body.dataset.dock)
+  const reverse = vertical ? state.edgeBottom === true : state.edgeLeft === true
   edgeTab.dataset.reverse = String(prefs().showRemaining ? reverse : !reverse)
   edgeTab.dataset.power = String(state.edgePower === true)
   if (state.edgePower) window.quotaPowerMeter(meter, edgeUsed)`)
 adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quota Deck')",
   `  const caption = label + ' ' + value + '，展开 Quota Deck'
-  const credits = state.edgePower && visible.includes('codex') ? state.providers?.codex?.data : null
+  const credits = state.edgePower && ids.includes('codex') ? state.providers?.codex?.data : null
   window.quotaCreditTimer(edgeTab, credits, now, caption)`)
 // Native moves can consume pointerup. Clear a stale gesture before the
 // next press reaches a grip or the surface, even without an intervening move.
@@ -178,6 +188,7 @@ adapt('  updateCardBody(card, provider, now)',`  const primary = provider?.data?
   } else window.quotaLayout.summary(card, provider, state, usedPercent)
   updateCardBody(card, provider, now)`)
 adapt('    if (!Number.isFinite(quota?.usedPercent)) continue',`    if (Number.isFinite(quota?.balance)) {
+      edgeTab.dataset.balance = provider.error ? 'stale' : 'true'
       const source = state.extraProviders.find(s => s.id === id)
       label = provider.error ? '旧数据' : '余额'
       value = quota.balance.toFixed(source?.display?.decimals ?? 2) + ' ' + (source?.prepaid?.unit ?? '')
@@ -260,6 +271,10 @@ adapt("node.append(el('div', 'window-label', win.label + ' · 上周'))",
       "node.append(weekNav ?? el('div', 'window-label', win.label + ' · 上周'))")
 adapt('上周暂无记录', '该周暂无记录')
 adapt('上周暂无连续有效采样', '该周暂无连续有效采样')
+adapt('    for (const day of format.daySegments(series.end, duration)) {',
+      `    const segments = format.daySegments(series.end, duration)
+    window.quotaCharts.syncDividers(node, segments, svgEl)
+    for (const day of segments) {`)
 adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const cutoff = window.quotaCharts.weekCutoff(win, options, now, state.earlyResetAt)
   if (options.codex && win.periodMs === 7 * format.DAY_MS) node.dataset.earlyWeek = '1'
@@ -294,7 +309,8 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   if (!preview) updateTimeProgress(node, now)
   const segments = node.classList.contains('window-daily')
     ? window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly)) : []`)
-adapt("  if (days) {", `  if (days && segments[0]?.clock) {
+adapt("  if (days) {", `  if (seps) window.quotaCharts.syncDividers(node, segments, svgEl)
+  if (days && segments[0]?.clock) {
     window.quotaCharts.clockLabels(days, segments, now)
   } else if (days) {`)
 adapt("  const resets = node.querySelector('.bar-resets')", `  if (days && periodMs > 10 * format.DAY_MS) window.quotaCharts.fitDates(days)
@@ -340,7 +356,7 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
     card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
 adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric",
-      "label = provider.error ? '旧数据' : weekly ? (state.edgePower && prefs().showRemaining ? '周余' : '周') : metric")
+      "label = provider.error ? '旧数据' : quota === weekly ? (state.edgePower && prefs().showRemaining ? '周余' : '周') : pinned && quota.periodMs === 5 * 3600000 ? '5h' : metric")
 adapt("  node.dataset.level = format.levelForUsed(win.usedPercent)", `  node.dataset.level = format.levelForUsed(win.usedPercent)
   node.dataset.used = Number.isFinite(win.usedPercent) ? String(win.usedPercent) : ''`)
 adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (percent === null) return
@@ -414,9 +430,28 @@ settings=section(settings,'    panel.append(row, info)','\n  }\n}\n\nfunction ab
     panel.append(info)`)
 settings=replace(settings,'  pages[page](items)',`  if (api.providerId) api.providerPage(model, group, controls)
   else pages[page](items)`)
+settings=replace(settings,"  const options = element('div', 'choices')",`  row.append(choiceButtons(title, items))
+  return row
+}
+
+function choiceButtons(title, items) {
+  const options = element('div', 'choices')`)
+settings=replace(settings,'  row.append(options)\n  return row','  return options')
+settings=replace(settings,'    if (item.symbols) button.title = item.label',`    if (item.symbols) button.title = item.label
+    if (item.trailingIcon) {
+      const icon = element('span', 'option-icon', item.trailingIcon)
+      icon.setAttribute('aria-hidden', 'true')
+      button.append(' ', icon)
+    }`)
 settings=replace(settings,'    else if (item.children) panel.append(choices(item.label, item.children))',
-  `    else if (item.id === 'rateMode') panel.append(api.rateMode(item))
-    else if (item.id === 'weekStart') panel.append(api.rateMode(item))
+  `    else if (['rateMode','weekStart','edgeSource','edgeTheme'].includes(item.id)) panel.append(api.rateMode(item))
+    else if (item.id === 'edgeDirection') {
+      const row = element('div', 'row')
+      const axes = element('div', 'edge-directions')
+      for (const axis of item.children) axes.append(choiceButtons(axis.label, axis.children))
+      row.append(element('span', '', item.label), axes)
+      panel.append(row)
+    }
     else if (item.id === 'decimals') panel.append(api.decimalPlaces(item))
     else if (item.id === 'barMode') panel.append(choices(item.label, item.children), api.percentTemplates(model.percentTemplates))
     else if (item.children) panel.append(choices(item.label, item.children))`)

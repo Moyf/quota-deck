@@ -78,6 +78,16 @@
 [data-dock='top'] #edge-tab[data-power='true'] .edge-meter { top: 9px; }
 [data-dock='bottom'] #edge-tab[data-power='true'] .edge-meter { top: calc(100% - 9px); }
 
+/* Give an absolute balance and its unit the long axis on every edge. */
+#edge-tab[data-balance] svg,
+#edge-tab[data-balance='true'] .edge-label {display:none}
+#edge-tab[data-balance] .edge-value {
+  max-inline-size:calc(var(--edge-length) - 10px);line-height:16px;overflow:hidden;text-overflow:ellipsis;
+}
+:is([data-dock='left'],[data-dock='right']) #edge-tab[data-balance] .edge-value {
+  writing-mode:vertical-rl;
+}
+#edge-tab[data-balance][data-power='true']::before {display:none}
 /* Reserve the readout lane for a coupon only while it is counting down. */
 #edge-tab:has(.edge-credit) { gap: 3px; }
 #edge-tab:has(.edge-credit) svg { display: none; }

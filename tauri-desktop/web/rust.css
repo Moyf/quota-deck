@@ -12,13 +12,35 @@
   background:rgb(var(--ink-rgb) / .055);
 }
 .settings .rate-mode:hover {border-color:var(--card-border-hover)}
-.settings .decimal-places {
-  width:78px;height:30px;padding:0 6px 0 10px;border-radius:8px;
-  background:rgb(var(--ink-rgb) / .055);border:1px solid var(--card-border);
-  font:inherit;color:inherit;font-variant-numeric:tabular-nums;
+.settings .rate-mode:is([data-key="edgeSource"],[data-key="edgeTheme"]) {
+  width:240px;min-width:0;text-overflow:ellipsis;
 }
-.settings .decimal-places:focus-visible {outline:2px solid var(--green);outline-offset:1px}
-.settings .decimal-places::-webkit-inner-spin-button {opacity:1;cursor:pointer}
+.settings .rate-mode[data-key="edgeSource"] option {overflow-wrap:anywhere;white-space:normal}
+.decimal-stepper {
+  display:grid;grid-template-columns:28px 38px 28px;align-items:center;
+  border-radius:8px;padding:2px;background:rgb(var(--ink-rgb) / .055);
+}
+.decimal-stepper button {
+  display:grid;place-items:center;height:26px;border-radius:6px;color:var(--muted);
+}
+.decimal-stepper button::before,.decimal-stepper button:last-child::after {
+  content:"";grid-area:1/1;width:12px;height:2px;border-radius:1px;background:currentColor;
+}
+.decimal-stepper button:last-child::after {transform:rotate(90deg)}
+.decimal-stepper button:enabled:hover {
+  color:var(--green);background:color-mix(in srgb,var(--green) 14%,transparent);
+}
+.decimal-stepper button:enabled:active {background:color-mix(in srgb,var(--green) 24%,transparent)}
+.decimal-stepper button:disabled {opacity:.32}
+.decimal-places {
+  appearance:textfield;min-width:0;width:100%;height:24px;padding:0;
+  text-align:center;font:600 14px/1 var(--font-sans);font-variant-numeric:tabular-nums;
+  color:var(--foreground);background:transparent;border:0;border-inline:1px solid var(--card-border);
+}
+.decimal-places::-webkit-inner-spin-button,.decimal-places::-webkit-outer-spin-button {
+  appearance:none;margin:0;
+}
+.decimal-stepper :focus-visible {outline:2px solid var(--green);outline-offset:-2px;border-radius:6px}
 .settings .rate-mode:focus-visible {outline:2px solid var(--muted);outline-offset:-2px}
 .settings .rate-mode option {color:var(--foreground);background:rgb(var(--tooltip-rgb));font-weight:400}
 @supports (appearance:base-select) {
@@ -79,8 +101,18 @@
   background:color-mix(in srgb,var(--green) 88%,var(--foreground));
 }
 .settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
-.settings .option[data-key^="edgeDirection:"] {
+.settings .edge-directions {
+  display:grid;grid-template-columns:1fr 1fr;gap:10px;width:240px;max-width:62%;
+}
+.settings .edge-directions .choices {flex-wrap:nowrap}
+.settings .edge-directions .option {
+  flex:1 1 0;min-width:0;padding-inline:0;
+}
+.settings .edge-directions .option,.settings .option-icon {
   font:400 17px/18px "Segoe UI Symbol","Apple Symbols",sans-serif;
+}
+.settings .option[data-key^="barMode:"] {
+  display:flex;align-items:center;justify-content:center;gap:5px;padding-inline:3px;
 }
 /* Each input sits directly below the mode it formats, even at narrow widths. */
 .settings .row:has([data-key="barMode:used"]), .settings .percent-templates {
@@ -329,7 +361,7 @@ body[data-theme=light] .target-pace {color:#936115}
 .prepaid-plots{display:flex;flex-direction:column;gap:3px}
 .prepaid .chart-plot{--chart-now-top:0%;--chart-zero:100%}
 .prepaid-time{width:var(--time-progress);height:100%;background:rgb(var(--ink-rgb)/.42)}
-.prepaid-divider{stroke:var(--card-border)}
+.chart-dividers{stroke:var(--card-border);fill:none;pointer-events:none}
 .prepaid-gain{background:var(--foreground);border-radius:50%}
 .prepaid .window-meta{flex-wrap:wrap;overflow-wrap:anywhere}
 .prepaid .meta-reset-at{margin-left:auto}

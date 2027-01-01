@@ -99,6 +99,26 @@ window.quotaCharts = (() => {
     return result
   }
 
+  // Use the bar's actual time segments, including partial days and clock ticks.
+  function syncDividers(parent, segments, svgEl) {
+    const plots = parent.querySelectorAll('.chart-plot > svg')
+    if (!plots.length) return
+    let d = ''
+    if (segments.length > 1) {
+      const start = segments[0].start
+      const duration = segments.at(-1).end - start
+      d = segments.slice(1).map(seg => 'M' + (seg.start - start) / duration * 1000 + ' 0V100').join(' ')
+    }
+    for (const svg of plots) {
+      const grid = svg.querySelector('.chart-dividers')
+      if (!d) grid?.remove()
+      else if (!grid) svg.prepend(svgEl('path','chart-dividers',{
+        d, 'vector-effect':'non-scaling-stroke', 'aria-hidden':'true'
+      }))
+      else if (grid.getAttribute('d') !== d) grid.setAttribute('d',d)
+    }
+  }
+
   // Clock labels mark boundaries, including both ends of the visible window.
   function clockLabels(row, segments, now) {
     if (!row.classList.contains('clock-ticks')) {
@@ -425,5 +445,5 @@ window.quotaCharts = (() => {
     return edges.join(' ')
   }
 
-  return {weekCutoff,until,axis,ticks,clockLabels,fitDates,weekNav,switcher,guidance,rateAt,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
+  return {weekCutoff,until,axis,ticks,syncDividers,clockLabels,fitDates,weekNav,switcher,guidance,rateAt,pace,origin,settle,progressTooltip,dayHoverRect,balanceEvents,rateGapEdges}
 })()
