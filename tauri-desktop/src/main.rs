@@ -317,6 +317,33 @@ mod desktop {
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
         let mut samples = result.as_object_mut().and_then(|r| r.remove("samples"));
+        if result["source"]["prepaid"].is_object() {
+            // The prepaid plot has no reset boundary. Send only compact numeric
+            // observations, never the mapping, credentials or API response.
+            let points: Vec<_> = samples
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let w = &row["data"]["windows"][0];
+                    Some(json!([
+                        row["timestampMs"].as_u64()?,
+                        w["balance"].as_f64()?,
+                        w["used"].as_f64(),
+                        row["sampleIntervalMs"].as_u64()?
+                    ]))
+                })
+                .collect();
+            result["prepaidSamples"] = Value::Array(points);
+            if result["source"]["viewSlots"]
+                .as_array()
+                .is_some_and(|s| s.len() == 1)
+            {
+                cache.remove(&id);
+                return Ok(result);
+            }
+        }
         let dataset = cache.record_with_samples(
             &result["source"],
             &result["provider"],
@@ -432,7 +459,7 @@ mod desktop {
                 cards.push(
                     json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
                     "hasWebsite":item.meta["hasWebsite"],"revision":item.meta["revision"],
-                    "provider":item.provider}),
+                    "prepaid":item.meta["prepaid"],"provider":item.provider}),
                 );
             }
             data.display["followed"] = Value::Array(cards);
@@ -626,6 +653,7 @@ mod desktop {
                 save_provider_network,
                 test_provider_network,
                 crate::settings::open_settings,
+                crate::settings::open_provider_settings,
                 crate::login::login_item,
                 crate::settings::add_source,
                 crate::settings::source_draft,

@@ -23,6 +23,7 @@ pub struct SupplierDraft {
     pub allow_local: bool,
     pub header: AuthHeader,
     pub primary: SlotDraft,
+    pub prepaid: Option<Value>,
     pub weekly: Option<SlotDraft>,
     pub monthly: Option<SlotDraft>,
 }
@@ -105,7 +106,11 @@ impl SlotDraft {
                 .unwrap_or_default()
         };
         Self {
-            used: path("used"),
+            used: if slot["prepaid"]["mode"] == "balance" {
+                path("balance")
+            } else {
+                path("used")
+            },
             limit: path("limit"),
             reset: path("reset"),
             hours: slot["period"]["value"]
@@ -123,6 +128,7 @@ impl SupplierDraft {
             name: source.name.into(),
             url: source.url.into(),
             allow_local: source.loopback,
+            prepaid: entry["slots"][0].get("prepaid").cloned(),
             header: match (source.header, source.prefix) {
                 ("Authorization", "Bearer ") => AuthHeader::Bearer,
                 ("Authorization", "") => AuthHeader::Authorization,
@@ -202,14 +208,29 @@ impl SupplierDraft {
         {
             return Err("请使用 HTTPS 域名接口，不带账号、端口、查询参数或密钥");
         }
-        let mut slots = vec![self.primary.slot("primary", "额度")?];
+        let primary = if let Some(spec) = &self.prepaid {
+            let mut row = json!({"id":"primary","label":"充值余额","prepaid":spec});
+            let key = if spec["mode"] == "balance" {
+                "balance"
+            } else {
+                "used"
+            };
+            row[key] = json!({"path":fields(&self.primary.used)?,"unit":"count"});
+            if spec["mode"] == "api" {
+                row["limit"] = json!({"path":fields(&self.primary.limit)?,"unit":"count"});
+            }
+            row
+        } else {
+            self.primary.slot("primary", "额度")?
+        };
+        let mut slots = vec![primary];
         if let Some(w) = &self.weekly {
             slots.push(w.slot("weekly", "周额度")?);
         }
         if let Some(w) = &self.monthly {
             slots.push(w.slot("monthly", "月额度")?);
         }
-        let chart = slots
+        let chart = self.prepaid.is_some() || slots
             .iter()
             .any(|s| s["period"]["value"].as_u64().is_some_and(|h| h <= 168));
         let (header, prefix) = match self.header {
@@ -421,6 +442,65 @@ fn modify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prepaid_drafts_preserve_absolute_values_and_isolate_history() {
+        let mut draft = SupplierDraft {
+            name: "Example".into(),
+            url: "https://example.org/usage".into(),
+            primary: SlotDraft {
+                used: "data.used".into(),
+                ..Default::default()
+            },
+            prepaid: Some(json!({"mode":"manual","total":250,"unit":"核时"})),
+            ..Default::default()
+        };
+        let mut config = draft.declaration().unwrap();
+        let source = custom_source::parse(&config).unwrap();
+        let scope = source.history_revision();
+        let identity = source.request_identity();
+        let sample = json!({"data":{"used":125.25,"total":200}});
+        let w = &source.map(&sample, 1).unwrap()["windows"][0];
+        assert_eq!(w["balance"], 124.75);
+        assert_eq!(w["used"], 125.25);
+        assert!(w.get("usedPercent").is_none());
+        assert_eq!(
+            SupplierDraft::decode(&config).unwrap().prepaid,
+            draft.prepaid
+        );
+        draft.prepaid = Some(json!({"mode":"manual","total":12,"unit":"核时"}));
+        draft.apply(&mut config).unwrap();
+        let next = custom_source::parse(&config).unwrap();
+        assert_eq!(next.history_revision(), scope);
+        assert_eq!(next.request_identity(), identity);
+        assert_eq!(next.map(&sample, 1).unwrap()["windows"][0]["balance"], 0.);
+        draft.primary.limit = "data.total".into();
+        draft.prepaid = Some(json!({"mode":"api","unit":"核时"}));
+        draft.apply(&mut config).unwrap();
+        let api = custom_source::parse(&config).unwrap();
+        assert_ne!(api.history_revision(), scope);
+        assert_eq!(api.map(&sample, 1).unwrap()["windows"][0]["balance"], 74.75);
+        draft.prepaid = Some(json!({"mode":"balance","unit":"积分"}));
+        draft.apply(&mut config).unwrap();
+        let direct = custom_source::parse(&config).unwrap();
+        assert_eq!(
+            direct.map(&sample, 1).unwrap()["windows"][0]["balance"],
+            125.25
+        );
+        assert!(direct.map(&json!({"data":{"used":-1}}), 1).is_err());
+        assert_eq!(
+            SupplierDraft::decode(&config).unwrap().primary.used,
+            "data.used"
+        );
+        for bad in [
+            json!({"mode":"manual","unit":"积分","total":-1}),
+            json!({"mode":"api","unit":""}),
+            json!({"mode":"other","unit":"积分"}),
+        ] {
+            draft.prepaid = Some(bad);
+            assert!(draft.declaration().is_err());
+        }
+    }
+
     #[test]
     fn loopback_editor_requires_opt_in_and_round_trips() {
         let mut draft = SupplierDraft {

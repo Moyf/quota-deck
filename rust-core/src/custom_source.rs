@@ -74,6 +74,54 @@ fn read<'a>(v: &'a Value, p: &Value) -> Option<&'a Value> {
 fn amount(v: &Value) -> Option<f64> {
     v.as_f64().filter(|x| x.is_finite() && *x >= 0.)
 }
+
+fn prepaid_slot(s: &Value) -> bool {
+    let spec = &s["prepaid"];
+    let count = |key: &str| object(&s[key], &["path", "unit"]) && typed(&s[key], &["count"]);
+    if s["id"] != "primary"
+        || string(&s["label"], 120).is_none()
+        || string(&spec["unit"], 32).is_none()
+        || !object(spec, &["mode", "unit", "total"])
+        || !object(s, &["id", "label", "prepaid", "balance", "used", "limit"])
+    {
+        return false;
+    }
+    match spec["mode"].as_str() {
+        Some("balance") => {
+            count("balance")
+                && s.get("used").is_none()
+                && s.get("limit").is_none()
+                && spec.get("total").is_none()
+        }
+        Some("manual") => {
+            count("used")
+                && s.get("balance").is_none()
+                && s.get("limit").is_none()
+                && amount(&spec["total"]).is_some()
+        }
+        Some("api") => {
+            count("used")
+                && count("limit")
+                && s.get("balance").is_none()
+                && spec.get("total").is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Only these numeric fields may cross the history or observer boundary.
+pub fn prepaid_reading(w: &Value) -> Option<Value> {
+    if w["id"] != "primary" {
+        return None;
+    }
+    let balance = amount(&w["balance"])?;
+    let mut row = json!({"id":"primary","balance":balance});
+    if w.get("used").is_some() || w.get("total").is_some() {
+        row["used"] = json!(amount(&w["used"])?);
+        row["total"] = json!(amount(&w["total"])?);
+    }
+    Some(row)
+}
 fn typed(v: &Value, units: &[&str]) -> bool {
     object(v, &["path", "unit", "legacyNumber", "optional"])
         && ["optional", "legacyNumber"]
@@ -283,6 +331,12 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         "gigabytes",
     ];
     for (i, s) in slots.iter().enumerate() {
+        if i == 0 && s.get("prepaid").is_some() {
+            if !prepaid_slot(s) {
+                return Err(INVALID);
+            }
+            continue;
+        }
         let id = s["id"].as_str().ok_or(INVALID)?;
         if (i == 0 && id != "primary")
             || (i > 0 && !matches!(id, "weekly" | "monthly"))
@@ -339,6 +393,36 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
 }
 
 impl Source<'_> {
+    // The revision used for editing still covers the entire declaration. History
+    // follows the provider ID and meter, independently of presentation changes.
+    #[cfg(feature = "providers")]
+    pub(crate) fn history_revision(&self) -> String {
+        let mut slots = self.config["slots"].clone();
+        for slot in slots.as_array_mut().expect("validated slots") {
+            slot.as_object_mut().expect("validated slot").remove("label");
+            if slot["prepaid"]["mode"] == "manual" {
+                slot["prepaid"]["total"] = Value::Null;
+            }
+        }
+        let mut identity = json!([
+            "supplier-meter-v2", self.id, self.config["request"], self.config["auth"],
+            self.config["success"], slots
+        ]);
+        identity.sort_all_objects();
+        format!("{:x}", Sha256::digest(identity.to_string()))
+    }
+
+    // For reading existing histories before the first successful upgraded poll.
+    #[cfg(all(feature = "providers", any(windows, target_os = "macos")))]
+    pub(crate) fn legacy_history_revision(&self) -> String {
+        if self.config["slots"][0]["prepaid"]["mode"] != "manual" {
+            return self.revision.clone();
+        }
+        let mut config = self.config.clone();
+        config["slots"][0]["prepaid"]["total"] = Value::Null;
+        format!("{:x}", Sha256::digest(config.to_string()))
+    }
+
     pub fn map(&self, data: &Value, now: u64) -> Result<Value, &'static str> {
         if let Some(s) = self.config.get("success") {
             let value = read(data, &s["path"]).ok_or(RESPONSE)?;
@@ -354,6 +438,26 @@ impl Source<'_> {
         let mut rows = Vec::new();
         for s in self.config["slots"].as_array().ok_or(RESPONSE)? {
             let field = |k: &str| read(data, &s[k]["path"]);
+            if let Some(spec) = s.get("prepaid") {
+                let value = |key: &str| field(key).and_then(amount).ok_or(RESPONSE);
+                let mut row = json!({"id":"primary","label":s["label"]});
+                let balance = if spec["mode"] == "balance" {
+                    value("balance")?
+                } else {
+                    let used = value("used")?;
+                    let total = if spec["mode"] == "manual" {
+                        amount(&spec["total"]).ok_or(RESPONSE)?
+                    } else {
+                        value("limit")?
+                    };
+                    row["used"] = json!(used);
+                    row["total"] = json!(total);
+                    (total - used).max(0.)
+                };
+                row["balance"] = json!(balance);
+                rows.push(row);
+                continue;
+            }
             let used_field = field("used");
             if used_field.is_none() && s["optional"] == true {
                 continue;
@@ -496,12 +600,16 @@ impl Source<'_> {
             .flatten()
             .map(|slot| json!({"id":slot["id"],"label":slot["label"]}))
             .collect();
-        json!({"id":self.id,"name":self.name,"url":self.url,"loopback":self.loopback,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
+        let mut meta = json!({"id":self.id,"name":self.name,"url":self.url,"loopback":self.loopback,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
         "display":{
             "daily":self.config["display"]["daily"]==true,
             "balance":self.config["display"]["balance"]==true,
             "rate":self.config["display"]["rate"]==true
-        }})
+        }});
+        if let Some(spec) = self.config["slots"][0].get("prepaid") {
+            meta["prepaid"] = spec.clone();
+        }
+        meta
     }
 }
 
@@ -550,6 +658,28 @@ mod tests {
         "request":{"url":"https://quota.example.org/usage"},"success":{"path":["ok"],"equals":true},
         "slots":[{"id":"primary","label":"调用","used":{"path":["used"],"unit":"count"},
             "limit":{"path":["limit"],"unit":"count"},"reset":{"path":["reset"],"unit":"in-seconds"}}]})
+    }
+    #[cfg(feature = "providers")]
+    #[test]
+    fn names_do_not_split_history_but_distinct_meters_stay_separate() {
+        let mut entry = config();
+        let original = parse(&entry).unwrap();
+        let revision = original.revision.clone();
+        let scope = original.history_revision();
+        entry["name"] = json!("Renamed");
+        entry["slots"][0]["label"] = json!("New label");
+        let renamed = parse(&entry).unwrap();
+        assert_ne!(renamed.revision, revision);
+        assert_eq!(renamed.history_revision(), scope);
+        for (path, value) in [
+            ("/id", "different"),
+            ("/request/url", "https://other.example.org/usage"),
+            ("/slots/0/used/path/0", "other"),
+        ] {
+            let mut different = entry.clone();
+            *different.pointer_mut(path).unwrap() = json!(value);
+            assert_ne!(parse(&different).unwrap().history_revision(), scope);
+        }
     }
     #[test]
     fn loopback_calendar_period_tracks_month_length() {

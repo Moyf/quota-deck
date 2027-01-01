@@ -44,7 +44,7 @@
             "core:window:allow-set-always-on-top"
           ]
         },
-        { "identifier":"settings-window", "windows":["settings"], "permissions":["core:window:allow-close","core:window:allow-start-dragging"] }
+        { "identifier":"settings-window", "windows":["settings","provider-*"], "permissions":["core:window:allow-close","core:window:allow-start-dragging"] }
       ]
     }
   },

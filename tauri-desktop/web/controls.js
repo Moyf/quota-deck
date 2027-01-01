@@ -28,6 +28,13 @@ window.quotaControls = function (host) {
     return group('edgeDirection','进度条方向',options.map(item=>({...item,symbols:sides[item.id].symbols})))
   }
   const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],...host.sources.map(x=>[x.id,x.name])]
+  const testConnection=source=>{
+    const pending=host.testing.has(source.id)
+    const label=s.observer?'请在采集端测试连接':pending?'测试中…':'测试连接'
+    const enabled=!pending&&!s.observer&&!s.refreshing&&
+      (source.id==='glm'||source.id==='codex'||(source.saved&&!source.needsReview))
+    return {...item(source.id+':test',label,()=>host.test(source),!!enabled),id:'test'}
+  }
   const visible=(id,label)=>check('visible-'+id,label,p.visible.includes(id),()=>patch({
     visible:p.visible.includes(id)?p.visible.filter(k=>k!==id):[...p.visible,id]
   }),!p.visible.includes(id)||p.visible.length>1)
@@ -70,7 +77,8 @@ window.quotaControls = function (host) {
       {...item('weeklyExport','导出',()=>host.weeklyReport(true),reportEnabled),settingsOnly:true}]),
     group('extra','额外供应商',[
       group('provider-codex','OpenAI Codex',[
-        {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
+        {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'},
+        testConnection({id:'codex',name:'OpenAI Codex'})
       ]),
       item('openConfig','打开配置文件',()=>shell('config')),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
@@ -80,6 +88,8 @@ window.quotaControls = function (host) {
         const plots=host.plots.get(id)??[]
         const hasCycle=plots.some(plot=>plot.naturalDay)
         const natural=host.overrides.get(id)?.naturalDay===true || !hasCycle
+        const range=(key,label,values)=>group(key,label,radios(id+':'+key,values,view[key],
+          value=>setDisplay(source,key,value)))
         const period=(key,label,active,enabled)=>({
           ...option('period:'+key,label,()=>setDisplay(source,'naturalDay',key==='day'),enabled),
           type:'radio',checked:active
@@ -89,14 +99,25 @@ window.quotaControls = function (host) {
           ...(source.loopback ? [] : [option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
             id,name,revision:source.revision??'',authorized:id==='glm'||(source.saved&&!source.needsReview)
           }),!s.observer)]),
-          option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
+          testConnection(source),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
-            group('chartPeriod','图表周期',[
-              period('cycle','重置周期',!natural,hasCycle),
-              period('day','自然日',natural,true)
+            ...(source.prepaid?[
+              group('decimals','小数位数',radios(id+':decimals',
+                Object.fromEntries([0,1,2,3,4,5,6].map(n=>[n,n+' 位'])),view.decimals,
+                value=>setDisplay(source,'decimals',Number(value)))),
+              range('range','图表范围',{week:'周',around:'±周',month:'月'}),
+              ...(view.range==='week'?[range('weekStart','起始日期',
+                {rolling:'滚动',mon:'一',tue:'二',wed:'三',thu:'四',fri:'五',sat:'六',sun:'日'})]:[]),
+              ...(view.range==='month'?[range('monthRange','月份范围',{calendar:'自然月',around:'±15 天'})]:[]),
+              check(id+':daily','按天分隔',view.daily,()=>setDisplay(source,'daily',!view.daily))
+            ]:[
+              group('chartPeriod','图表周期',[
+                period('cycle','重置周期',!natural,hasCycle),
+                period('day','自然日',natural,true)
+              ]),
+              check(id+':daily',natural?'按天分隔（仅限重置周期）':'按天分隔',
+                !natural && view.daily,()=>setDisplay(source,'daily',!view.daily),!natural)
             ]),
-            check(id+':daily',natural?'按天分隔（仅限重置周期）':'按天分隔',
-              !natural && view.daily,()=>setDisplay(source,'daily',!view.daily),!natural),
             ...[['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
@@ -139,6 +160,10 @@ window.quotaControls = function (host) {
     item('quit','退出',()=>shell('quit'))
   ]
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
+    supplierSettings:Object.fromEntries(ids.map(([id,name])=>[id,{
+      name,revision:host.sources.find(x=>x.id===id)?.revision,readOnly:s.observer,
+      authorized:id==='glm'||host.sources.some(x=>x.id===id&&x.saved&&!x.needsReview)
+    }])),
     ...host.view,version:host.version,repositoryUrl:'https://github.com/Moyf/quota-deck',
     appearance:{...appearanceValues(p),edgeLength:host.edgeLength},percentTemplates:s.percentTemplates,
     ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:Math.max(96,host.edgeMin),min:host.edgeMin,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
