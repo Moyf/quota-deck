@@ -110,3 +110,66 @@
   background: none;
   margin-right: 2px;
 }
+
+/* Each lane owns the entire long axis, including its meter and time markers. */
+body[data-dock] #edge-tab[data-multiple] {
+  padding:0;gap:0;align-items:stretch;flex-direction:row;
+  width:min(100vw,calc(44px * var(--edge-lanes)));height:var(--edge-length);
+}
+body:is([data-dock='top'],[data-dock='bottom']) #edge-tab[data-multiple] {
+  flex-direction:column;width:var(--edge-length);height:min(100vh,calc(40px * var(--edge-lanes)));
+}
+#edge-tab[data-multiple]::before,
+#edge-tab[data-multiple] > :is(svg,.edge-label,.edge-value,.edge-meter) { display:none }
+#edge-tab[data-multiple] .edge-credit { flex:none }
+.edge-reading {
+  position:relative;flex:1 1 0;min-width:0;min-height:0;
+  display:flex;align-items:center;justify-content:center;
+}
+.edge-reading[data-level='yellow'] { --level:var(--yellow) }
+.edge-reading[data-level='red'] { --level:var(--red) }
+.edge-reading + .edge-reading { border-left:1px solid var(--card-border-hover) }
+#edge-tab[data-multiple] .edge-reading :is(.edge-label,.edge-value) {
+  max-inline-size:100%;white-space:nowrap;
+  line-height:11px;overflow:hidden;text-overflow:ellipsis;
+}
+:is([data-dock='left'],[data-dock='right']) .edge-reading :is(.edge-value,.edge-label) {
+  writing-mode:vertical-rl;
+}
+#edge-tab[data-multiple] { --readout-inset:9px }
+#edge-tab[data-multiple][data-power='false'] .edge-reading :is(.edge-label,.edge-value) { line-height:14px }
+#edge-tab[data-multiple][data-power='true'] { --readout-inset:18px }
+[data-dock='left'] .edge-reading { padding-left:var(--readout-inset) }
+[data-dock='right'] .edge-reading { padding-right:var(--readout-inset) }
+:is([data-dock='top'],[data-dock='bottom']) .edge-reading {
+  flex-wrap:wrap;align-content:center;column-gap:6px;padding-inline:2px;
+  container-type:inline-size;
+}
+/* Use the side padding for long balances before truncating the unit. */
+@container (max-width: 84px) {
+  #edge-tab[data-multiple] .edge-reading[data-balance] .edge-value {
+    max-inline-size:calc(100% + 4px);word-spacing:-1.5px;
+  }
+}
+:is([data-dock='top'],[data-dock='bottom']) .edge-reading + .edge-reading {
+  border-left:0;border-top:1px solid var(--card-border-hover)
+}
+[data-dock='top'] .edge-reading { padding-top:var(--readout-inset) }
+[data-dock='bottom'] .edge-reading { padding-bottom:var(--readout-inset) }
+/* Leave two text lines below or above the 18px power meter when needed. */
+:is([data-dock='top'],[data-dock='bottom']) #edge-tab[data-multiple][data-power='true'] .edge-reading
+  :is(.edge-label,.edge-value,.edge-credit),
+:is([data-dock='top'],[data-dock='bottom']) #edge-tab[data-multiple] .edge-credit::before {
+  line-height:10px;
+}
+#edge-tab[data-multiple] .edge-value { flex-shrink:0 }
+:is([data-dock='left'],[data-dock='right']) .edge-reading:has(.edge-credit) {
+  flex-direction:column;gap:4px
+}
+:is([data-dock='left'],[data-dock='right']) .edge-reading:has(.edge-credit) :is(.edge-label,.edge-value) {
+  writing-mode:horizontal-tb
+}
+:is([data-dock='left'],[data-dock='right']) .edge-reading:has(.edge-credit) .edge-label {font-size:0}
+:is([data-dock='left'],[data-dock='right']) .edge-reading:has(.edge-credit) .edge-label::after {
+  content:attr(data-period);font-size:10px;
+}

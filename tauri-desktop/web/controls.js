@@ -1,4 +1,36 @@
 'use strict'
+// Keep menu order, source names and the folded tab in sync, even during a reconnect.
+window.quotaEdgeOptions = function (state,sources) {
+  const options = new Map()
+  for (const id of state.preferences.order) {
+    if (!state.preferences.visible.includes(id)) continue
+    const source=sources.find(x=>x.id===id)
+    const name=id==='codex'?'OpenAI Codex':id==='glm'?'GLM Coding Plan':source?.name
+    if (!name) continue
+    const data=state.providers[id]?.data
+    const slots=id==='glm'
+      ? ['tokenWindow','weeklyWindow'].filter(key=>data?.[key]).map(key=>({id:key}))
+      : source?.viewSlots??data?.windows??[]
+    const add=(key,metric)=>{
+      const short=id==='codex'?'Codex':id==='glm'?'GLM':name
+      options.set(key,{id:key,label:name+'（'+metric+'）',checked:state.edgeSources.includes(key),
+        caption:short+(metric==='余额'?'':' '+({'周额度':'周','5 小时':'5h'}[metric]??metric))})
+    }
+    for (const slot of slots) {
+      if (!slot.id) continue
+      const reading=data?.windows?.find(w=>w.id===slot.id)??data?.[slot.id]
+      const label=slot.id==='primary'&&source?.prepaid?'余额':
+        source&&slot.label?slot.label:
+        reading?.periodMs===7*86400000||slot.id==='weeklyWindow'?'周额度':
+        reading?.periodMs===5*3600000||slot.id==='tokenWindow'?'5 小时':
+        slot.label||'额度'
+      add(id+':'+slot.id,label)
+    }
+    for (const key of state.edgeSources)
+      if (key.startsWith(id+':')&&!options.has(key)) add(key,'暂无数据')
+  }
+  return [...options.values()]
+}
 // The settings page and tray consume one menu tree. Only opaque action IDs
 // cross window boundaries. Rebuild before dispatch to recheck current state.
 window.quotaControls = function (host) {
@@ -31,32 +63,11 @@ window.quotaControls = function (host) {
   }
   const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],...host.sources.map(x=>[x.id,x.name])]
   function edgeSource(){
-    const choices={auto:'自动'}
-    for(const id of p.order){
-      if(!p.visible.includes(id))continue
-      const source=host.sources.find(x=>x.id===id)
-      const name=id==='codex'?'OpenAI Codex':id==='glm'?'GLM Coding Plan':source?.name
-      if(!name)continue
-      const data=s.providers[id]?.data
-      const slots=id==='glm'
-        ? ['tokenWindow','weeklyWindow'].filter(key=>data?.[key]).map(key=>({id:key}))
-        : source?.viewSlots??data?.windows??[]
-      for(const slot of slots){
-        if(!slot.id)continue
-        const reading=data?.windows?.find(w=>w.id===slot.id)??data?.[slot.id]
-        const label=slot.id==='primary'&&source?.prepaid?'余额':
-          source&&slot.label?slot.label:
-          reading?.periodMs===7*86400000||slot.id==='weeklyWindow'?'周额度':
-          reading?.periodMs===5*3600000||slot.id==='tokenWindow'?'5 小时':
-          slot.label||'额度'
-        choices[id+':'+slot.id]=name+'（'+label+'）'
-      }
-      // Preserve the pinned window across temporary failures and reconnects.
-      if(s.edgeSource.startsWith(id+':')&&!Object.hasOwn(choices,s.edgeSource))
-        choices[s.edgeSource]=name+'（暂无数据）'
-    }
-    const selected=Object.hasOwn(choices,s.edgeSource)?s.edgeSource:'auto'
-    return group('edgeSource','选择数据源',radios('edgeSource',choices,selected,host.setEdgeSource))
+    const options=window.quotaEdgeOptions(s,host.sources)
+    const auto={id:'auto',label:'自动',checked:!options.some(option=>option.checked)}
+    return group('edgeSource','选择数据源',[auto,...options].map(({id,label,checked})=>({
+      ...check('edgeSource:'+id,label,checked,()=>host.toggleEdgeSource(id)),id
+    })))
   }
   const testConnection=source=>{
     const pending=host.testing.has(source.id)
@@ -200,7 +211,7 @@ window.quotaControls = function (host) {
     ...host.view,version:host.version,repositoryUrl:'https://github.com/Moyf/quota-deck',
     appearance:{...appearanceValues(p),edgeLength:host.edgeLength},percentTemplates:s.percentTemplates,
     ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:Math.max(96,host.edgeMin),min:host.edgeMin,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
-      hint:'左右贴边时调节高度，上下贴边时调节宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
+      hint:'左右贴边时调节每条的高度，上下贴边时调节每条的宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
     tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}
   return {model,select:key=>actions.get(key)?.()}
 }
