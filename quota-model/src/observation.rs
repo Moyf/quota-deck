@@ -3,6 +3,10 @@
 use crate::history::{RESET_TOLERANCE_MS, WEEK};
 use serde_json::Value;
 
+// Matches rust-core's history filter. A rolling deadline is useful evidence
+// of a full balance, but cannot anchor a measured interval or a forecast.
+const IDLE_WEEK_SKEW_MS: u64 = 10_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Codex,
@@ -87,6 +91,7 @@ pub fn plan(v: &Value) -> Option<&str> {
 pub struct Observations {
     codex: bool,
     rows: Vec<(Observation, Option<usize>)>,
+    balance_only: Vec<Observation>,
     // Most rows repeat the same few dates. Keep a new list only when they change.
     credit_sets: Vec<Vec<CreditExpiry>>,
 }
@@ -104,6 +109,7 @@ impl Observations {
     }
     pub fn parse(rows: &[Value], source: Source, meters: &[crate::Meter]) -> Self {
         let mut out = Vec::new();
+        let mut balance_only: Vec<Observation> = Vec::new();
         let mut credit_sets = Vec::new();
         for row in rows {
             if source == Source::Codex && row["provider"] != "codex" {
@@ -128,6 +134,7 @@ impl Observations {
                         && w["usedPercent"].as_f64() == Some(100.)
                 });
             let base = out.len();
+            let balance_base = balance_only.len();
             for w in windows {
                 let (Some(id), Some(period), Some(used)) = (
                     w["id"].as_str().filter(|s| !s.is_empty()),
@@ -149,12 +156,30 @@ impl Observations {
                 }) else {
                     continue;
                 };
-                if time < reset.saturating_sub(period.saturating_add(RESET_TOLERANCE_MS))
+                let lead = reset.saturating_sub(period).saturating_sub(time);
+                let idle_week = source == Source::Codex && period == WEEK && used == 0.;
+                if (lead > RESET_TOLERANCE_MS && !(idle_week && lead <= IDLE_WEEK_SKEW_MS))
                     || time > reset.saturating_add(RESET_TOLERANCE_MS)
+                    || balance_only[balance_base..].iter().any(|o| o.id == id)
                     || out[base..]
                         .iter()
                         .any(|(o, _): &(Observation, Option<usize>)| o.id == id)
                 {
+                    continue;
+                }
+                let observation = Observation {
+                    id: id.into(),
+                    period,
+                    reset,
+                    time,
+                    used,
+                    interval: interval.unwrap_or(300_000),
+                    valid_interval,
+                    plan: plan(&data["planType"]).map(str::to_owned),
+                    short_capped,
+                };
+                if lead > RESET_TOLERANCE_MS {
+                    balance_only.push(observation);
                     continue;
                 }
                 let credit_set = if source == Source::Codex && period == WEEK {
@@ -170,29 +195,20 @@ impl Observations {
                 } else {
                     None
                 };
-                out.push((
-                    Observation {
-                        id: id.into(),
-                        period,
-                        reset,
-                        time,
-                        used,
-                        interval: interval.unwrap_or(300_000),
-                        valid_interval,
-                        plan: plan(&data["planType"]).map(str::to_owned),
-                        short_capped,
-                    },
-                    credit_set,
-                ));
+                out.push((observation, credit_set));
             }
         }
         Self {
             codex: source == Source::Codex,
             rows: out,
+            balance_only,
             credit_sets,
         }
     }
     pub(crate) fn is_codex(&self) -> bool { self.codex }
+    pub(crate) fn balance_points(&self) -> impl Iterator<Item = &Observation> {
+        self.iter().chain(&self.balance_only)
+    }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Observation> {
         self.rows.iter().map(|(row, _)| row)
     }
@@ -285,6 +301,25 @@ impl LiveQuota {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn idle_week_skew_is_only_accepted_for_the_codex_balance_plot() {
+        let row = |period: u64, used: u64, skew: u64| {
+            json!({"provider":"codex","timestampMs":1000,"data":{"windows":[{
+                "id":"test","periodMs":period,"usedPercent":used,"resetAt":1000+period+skew
+            }]}})
+        };
+        let rows = [
+            row(WEEK, 0, 10_000), row(WEEK, 0, 10_001),
+            row(WEEK, 1, 5_001), row(18_000_000, 0, 5_001),
+        ];
+        let input = Observations::parse(&rows, Source::Codex, &[]);
+        assert_eq!(input.balance_points().count(), 1);
+        assert_eq!(input.iter().count(), 0);
+        assert_eq!(input.with_credits().count(), 0);
+        assert_eq!(Observations::parse(&rows, Source::Custom, &[]).balance_points().count(), 0);
+    }
+
     #[test]
     fn credit_metadata_stays_with_its_own_week_and_sample() {
         let row = |credits| {

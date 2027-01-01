@@ -54,7 +54,14 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             candidate = None;
             recovery = None;
         }
-        if let (Some(old), Some(window)) = (previous, active) {
+        if let Some(old) = previous.filter(|old| {
+            p.period == super::WEEK && p.used == 0. && same_scope(old, p)
+                && super::is_balance_rise(old.used)
+        }) {
+            // The refill can precede the first stable deadline, including
+            // after a scheduled expiry or a single prior weekly reading.
+            recovery = Some((old, i));
+        } else if let (Some(old), Some(window)) = (previous, active) {
             // A five-minute poll can miss the actual full balance. For a
             // partial recovery, require a transition out of the confirmed
             // deadline, with the inferred new start between these samples.
@@ -94,9 +101,16 @@ fn confirm(points: &[&Observation]) -> Boundaries {
             continue;
         };
         has_usage |= p.used > 0.;
-        // Two different queries, and evidence that this is an active window,
-        // not two idle snapshots that happen to carry the same deadline.
-        if p.time <= first.time || !has_usage {
+        // A weekly counter can still round to zero after the first request.
+        // Require a real refill followed by a deadline that stopped rolling.
+        // Idle readings alone are never evidence of a new cycle.
+        let stable_after_refill = p.period == super::WEEK
+            && p.time > first.time.saturating_add(RESET_TOLERANCE_MS)
+            && recovery.is_some_and(|(old, idx)| {
+                points[idx].used == 0. && points[idx].time <= first.time
+                    && first.reset > old.reset.saturating_add(RESET_TOLERANCE_MS)
+            });
+        if p.time <= first.time || !(has_usage || stable_after_refill) {
             continue;
         }
         let Some(start) = first.reset.checked_sub(first.period) else {
@@ -166,7 +180,7 @@ pub(super) fn balance(
     span: Span,
     gap_factor: f64,
 ) -> CodexBalance {
-    let mut points: Vec<_> = input.iter().filter(|p| p.id == id).collect();
+    let mut points: Vec<_> = input.balance_points().filter(|p| p.id == id).collect();
     points.sort_by_key(|p| p.time);
     // A duplicate timestamp is not an independent query.
     points.dedup_by_key(|p| p.time);
@@ -188,6 +202,8 @@ pub(super) fn balance(
     let marker_visible = |time| {
         (span.start..=span.end).contains(&time)
             || (live_start && time < span.start && span.start - time <= RESET_TOLERANCE_MS)
+            || (span.previous && period == super::WEEK && time > span.end
+                && time - span.end <= RESET_TOLERANCE_MS)
     };
     let mut out = CodexBalance {
         cycles: boundaries
@@ -311,13 +327,16 @@ mod tests {
             (zero + 20 * MIN, start + WEEK, 0),
             (zero + 25 * MIN, start + WEEK, 0),
         ];
+        let rolling = chart(&rows[..6], WEEK, zero - MIN);
+        assert!(rolling.cycles.is_empty());
+        assert_eq!(rolling.breaks.len(), 1);
         let idle = chart(&rows, WEEK, zero - MIN);
-        assert!(idle.cycles.is_empty());
+        assert_eq!(idle.cycles, [CycleMarker::Started { at: start }]);
         assert_eq!(idle.breaks.len(), 1);
         assert!(matches!(
             idle.breaks[0].kind,
             BreakKind::Event {
-                event: BalanceEvent::Restored,
+                event: BalanceEvent::InCycleReset,
                 ..
             }
         ));
@@ -449,6 +468,20 @@ mod tests {
         assert_eq!(displayed.runs.len(), 1);
         assert_eq!(displayed.runs[0].len(), 2);
         assert!(displayed.breaks.is_empty() && displayed.cycles.is_empty());
+    }
+
+    #[test]
+    fn a_weekly_refill_can_follow_scheduled_expiry_before_usage_is_visible() {
+        let due = 2 * WEEK;
+        let start = due + 6 * MIN;
+        let rows = [
+            (due - 6 * MIN, due, 60),
+            (due - MIN, due, 62),
+            (due + MIN, due + MIN + WEEK + 6_000, 0),
+            (start, start + WEEK, 0),
+            (start + 5 * MIN, start + WEEK, 0),
+        ];
+        assert_eq!(chart(&rows, WEEK, start).cycles, [CycleMarker::Started { at: start }]);
     }
 
     #[test]

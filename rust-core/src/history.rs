@@ -15,6 +15,9 @@ mod format {
     const HISTORY_MS: u64 = 8 * WEEK_MS;
     // Keep the input filter aligned with quota_model::history::RESET_TOLERANCE_MS.
     const RESET_TOLERANCE_MS: u64 = 5_000;
+    // An idle weekly deadline can roll with the server clock. Keep the
+    // observed refill for the balance chart even with a small clock skew.
+    const IDLE_WEEK_SKEW_MS: u64 = 10_000;
     // One scoped row per minute for eight weeks, still bounded by MAX_TAIL_BYTES.
     const ROW_LIMIT: usize = 56 * 24 * 60 + 1;
 
@@ -69,9 +72,14 @@ mod format {
             ) else {
                 continue;
             };
+            let lead = if period == WEEK_MS && used == 0.0 {
+                IDLE_WEEK_SKEW_MS
+            } else {
+                RESET_TOLERANCE_MS
+            };
             if !(0.0..=100.0).contains(&used)
                 || !(1..=WEEK_MS).contains(&period)
-                || ts < reset.saturating_sub(period + RESET_TOLERANCE_MS)
+                || ts < reset.saturating_sub(period + lead)
                 || ts > reset.saturating_add(RESET_TOLERANCE_MS)
             {
                 continue;
@@ -450,6 +458,20 @@ mod format {
                 scope(&[0x42; 32], "工作区", "user-1"),
                 "v2:6a826eb43e15e6b78510459ae908f0e0c59c7064d91696b2a402e42377328166"
             );
+        }
+
+        #[test]
+        fn only_full_weekly_readings_allow_extra_clock_skew() {
+            let accepts = |period: u64, used: u64, skew: u64| {
+                let row = json!({"timestampMs":NOW,"provider":"codex","historyScope":"a",
+                    "data":{"windows":[{"id":"secondary_window","periodMs":period,
+                    "usedPercent":used,"resetAt":NOW+period+skew}]}});
+                chart_row(&row, "a", NOW).is_some()
+            };
+            assert!(accepts(WEEK_MS, 0, 10_000));
+            assert!(!accepts(WEEK_MS, 0, 10_001));
+            assert!(!accepts(WEEK_MS, 1, 5_001));
+            assert!(!accepts(18_000_000, 0, 5_001));
         }
 
         #[test]
