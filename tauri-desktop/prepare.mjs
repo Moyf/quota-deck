@@ -10,7 +10,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','edge-power.js','edge-power.css','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
+for (const name of ['prepaid.js','bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','edge-power.js','edge-power.css','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
@@ -47,7 +47,11 @@ for (const page of ['index','settings']) {
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n  <link rel="stylesheet" href="edge-power.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
   if (widget) await put('early-reset.js', await local('early-reset.js'))
-  const scripts=widget?['upstream.js','early-reset.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  if (!widget) {
+    const gear=(await read('index.html')).split('id="settings"')[1].match(/<svg[^]*?<\/svg>/)[0]
+    html=replace(html,'<main></main>','<main></main><template id="provider-gear">'+gear+'</template>')
+  }
+  const scripts=widget?['upstream.js','early-reset.js','controls.js','bridge.js','chart-view.js','prepaid.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -162,7 +166,32 @@ adapt('  head.append(chevron, title, chip, summary)', `  const identity = el('sp
 adapt('    level: format.levelForUsed(window.usedPercent)', `    usedPercent: window.usedPercent,
     level: format.levelForUsed(window.usedPercent)`)
 adapt('  const { text, level } = providerSummary(provider)', '  const { text, level, usedPercent } = providerSummary(provider)')
-adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, state, usedPercent)\n  updateCardBody(card, provider, now)')
+adapt("  const chipText = id === 'glm' ? provider?.data?.level : provider?.data?.planType",`  const prepaidSource = state.extraProviders?.find(s => s.id === id)
+  const prepaid = prepaidSource?.prepaid
+  const chipText = prepaid ? '充值制' : id === 'glm' ? provider?.data?.level : provider?.data?.planType`)
+adapt("  if (!window) return { text: '—', level: null }",`  if (!window) return { text: '—', level: null }
+  if (Number.isFinite(window.balance)) return { text: '', level: window.balance > 0 ? 'green' : 'red' }`)
+adapt('  updateCardBody(card, provider, now)',`  const primary = provider?.data?.windows?.[0]
+  if (prepaid && Number.isFinite(primary?.balance)) {
+    summary.textContent = window.quotaPrepaid.text(state, primary, prepaid.unit, prepaidSource.display.decimals)
+    summary.toggleAttribute('data-custom-percent', true)
+  } else window.quotaLayout.summary(card, provider, state, usedPercent)
+  updateCardBody(card, provider, now)`)
+adapt('    if (!Number.isFinite(quota?.usedPercent)) continue',`    if (Number.isFinite(quota?.balance)) {
+      const source = state.extraProviders.find(s => s.id === id)
+      label = provider.error ? '旧数据' : '余额'
+      value = quota.balance.toFixed(source?.display?.decimals ?? 2) + ' ' + (source?.prepaid?.unit ?? '')
+      level = quota.balance > 0 ? 'green' : 'red'
+      break
+    }
+    if (!Number.isFinite(quota?.usedPercent)) continue`)
+adapt('function updateWindowMeta(node, now) {',`function updateWindowMeta(node, now) {
+  if (node.updatePrepaid) return node.updatePrepaid(now)`)
+adapt('    for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(windowBlock(win, now, {',`    const source = state.extraProviders.find(item => item.id === id)
+    for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(
+      source?.prepaid && Number.isFinite(win.balance)
+        ? window.quotaPrepaid.block(state, source, provider, win, now, el, svgEl)
+        : windowBlock(win, now, {`)
 adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.quotaLayout.render(state, now)')
 adapt("  hideTooltip()\n  window.quotaDeck.openSettings()", "  hideTooltip()\n  window.quotaDeck.contextMenu()")
 adapt("  const label = balance ? '余额' : '消耗'", "  const label = (balance ? '余额' : '消耗') + (series.calendar ? ' · 自然日' : '')")
@@ -370,12 +399,25 @@ settings=replace(settings,'  controls(group(items.window.label), items.window.ch
   `  controls(group(items.window.label), items.window.children)
   controls(group(items.edge.label), items.edge.children)
   api.login(group("启动"))`)
-settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
-settings=replace(settings,"matches('.range-control input')","matches('.range-control input, .percent-templates textarea')")
+settings=replace(settings,"matches('.range-control input')","matches('.range-control input, .percent-templates textarea, .supplier-meter input, .decimal-places')")
+settings=section(settings,'    panel.append(row, info)','\n  }\n}\n\nfunction about()',`    api.providerGear(panel, row, id, model.supplierSettings[id])
+    const test = options.find(item => item.id === 'test')
+    if (test) {
+      const actions = element('div', 'actions')
+      const button = action(test)
+      button.setAttribute('aria-label', provider.label + ' ' + test.label)
+      actions.append(button)
+      info.append(actions)
+    }
+    panel.append(info)`)
+settings=replace(settings,'  pages[page](items)',`  if (api.providerId) api.providerPage(model, group, controls)
+  else pages[page](items)`)
 settings=replace(settings,'    else if (item.children) panel.append(choices(item.label, item.children))',
   `    else if (item.id === 'rateMode') panel.append(api.rateMode(item))
+    else if (item.id === 'weekStart') panel.append(api.rateMode(item))
+    else if (item.id === 'decimals') panel.append(api.decimalPlaces(item))
     else if (item.id === 'barMode') panel.append(choices(item.label, item.children), api.percentTemplates(model.percentTemplates))
     else if (item.children) panel.append(choices(item.label, item.children))`)
 settings=replace(settings,"content.querySelectorAll('button')","content.querySelectorAll('button, select')")

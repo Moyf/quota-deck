@@ -67,12 +67,24 @@
   let weeklyOffset = 0 // Temporary arrow navigation always starts on this week.
   let timer, pendingMove = null, chartVersion = 0, hasSnapshot = false
   const extraResults = new Map(), extraPlots = new Map()
+  // Numeric history is immutable until the next poll. Avoid cloning weeks
+  // of samples every time a preference changes or another card refreshes.
+  const prepaidSamples = new WeakMap()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let sourceGeneration=0, reloadAfterRefresh=false
   const displayFor = source => {
     const values = extraDisplay.get(source.id)
-    return Object.fromEntries(['daily','balance','rate'].map(k=>[k,
+    const display=Object.fromEntries(['daily','balance','rate'].map(k=>[k,
       typeof values?.[k] === 'boolean' ? values[k] : source.display?.[k] === true]))
+    if(source.prepaid){
+      const choice=(key,options)=>options.includes(values?.[key])?values[key]:options[0]
+      display.range=choice('range',['week','around','month'])
+      display.weekStart=choice('weekStart',['rolling','mon','tue','wed','thu','fri','sat','sun'])
+      display.monthRange=choice('monthRange',['calendar','around'])
+      display.decimals=choice('decimals',[2,0,1,3,4,5,6])
+      if(typeof values?.daily!=='boolean')display.daily=true
+    }
+    return display
   }
   function clearExtra(id) {
     extraResults.delete(id)
@@ -92,7 +104,8 @@
       const next=enabled.find(s=>s.id===old.id)
       if (!next || next.revision!==old.revision) clearExtra(old.id)
     }
-    state.extraProviders=sources.map(s=>({id:s.id,name:s.name,revision:s.revision,hasWebsite:s.hasWebsite===true,display:displayFor(s)}))
+    state.extraProviders=sources.map(s=>({id:s.id,name:s.name,revision:s.revision,hasWebsite:s.hasWebsite===true,display:displayFor(s),
+      ...(s.prepaid?{prepaid:s.prepaid}:{})}))
     state.preferences=normalizePreferences(state.preferences,knownSources.map(s=>s.id))
     for (let i=0;i<enabled.length;i+=4) {
       await Promise.all(enabled.slice(i,i+4).map(async source=>{
@@ -103,6 +116,7 @@
             smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning()
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
+          if(source.prepaid)prepaidSamples.set(result.provider,result.prepaidSamples??[])
           extraResults.set(source.id,result.provider)
           state.providers[source.id]=result.provider
           extraPlots.set(source.id,result.charts ?? [])
@@ -189,6 +203,9 @@
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
     state.appearance=window.QdPrefs.appearanceValues(state.preferences)
     const result=structuredClone(state)
+    for(const [id,provider] of Object.entries(state.providers)){
+      if(prepaidSamples.has(provider))result.providers[id].prepaidSamples=prepaidSamples.get(provider)
+    }
     result.earlyResetAt = early.inWeek()?.at ?? null
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
@@ -543,6 +560,7 @@
       await invoke('open_weekly_report',{week:weeklyOffset||1,exportDialog,smoothMinutes,light:state.resolvedTheme==='light',weighted:{gapFactor,rateRadius}})
     } catch { state.historyNotice='无法打开用量历史';emit() }
   }
+  const testing=new Set()
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
@@ -551,11 +569,21 @@
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
+      testing,
       async test(source){
+        testing.add(source.id)
+        publish()
         try{
+          if(source.id==='codex'){
+            const config=await invoke('codex_network')
+            const result=await invoke('test_codex_network',{config})
+            send('codexTest',result)
+            return
+          }
           await invoke('test_source',{id:source.id,revision:source.revision||''})
           send('notice',source.name+' · 连接成功')
         }catch{send('notice',source.name+' · 连接失败，请核对配置与授权')}
+        finally{testing.delete(source.id);publish()}
       }
     })
   }
@@ -575,7 +603,10 @@
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
       if(!name)continue
       let value=p?.error?'离线':state.disconnected?'未连接':'…'
-      if(Number.isFinite(w?.usedPercent)){
+      if(Number.isFinite(w?.balance)){
+        const source=state.extraProviders.find(s=>s.id===id)
+        value='余 '+w.balance.toFixed(source?.display?.decimals??2)+' '+(source?.prepaid?.unit??'')+(p.error?'（沿用旧数据）':'')
+      }else if(Number.isFinite(w?.usedPercent)){
         value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
         const until=w.resetAt-Date.now()
         const earlyAt=id==='codex' && w.periodMs===7*86400000 && early.inWeek()?.at

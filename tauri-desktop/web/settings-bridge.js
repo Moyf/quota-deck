@@ -18,10 +18,186 @@
     notice.hidden=false;notice.textContent=text
     clearTimeout(timer);timer=setTimeout(()=>{notice.hidden=true},5000)
   }
+  const networkResults={
+    connected:'连接成功，可以查询额度。',
+    login:'网络已连通，请使用 Codex CLI 登录 ChatGPT。',
+    denied:'服务拒绝访问，请检查账号权限或网络环境。',
+    limited:'请求过于频繁，请稍后重试。',
+    proxy:'通过代理连接失败，请检查代理服务和端口。',
+    network:'直连失败，请检查网络或尝试手动代理。',
+    service:'服务响应异常，请稍后重试。'
+  }
   function el(tag,text){
     const n=document.createElement(tag)
     if(text!==undefined)n.textContent=text
     return n
+  }
+  // The connection editor and the supplier window use the same mapping.
+  function meterFields(parent,initial,refresh){
+    const row=(label,input)=>{
+      const line=el('label',label)
+      line.className='meter-field'
+      input.setAttribute('aria-label',label)
+      line.append(input)
+      parent.append(line)
+      return line
+    }
+    const select=(label,values,value)=>{
+      const input=el('select')
+      for(const [key,text] of values){
+        const option=el('option',text)
+        option.value=key
+        input.append(option)
+      }
+      input.className='rate-mode'
+      input.value=value
+      input.addEventListener('change',update)
+      return [input,row(label,input)]
+    }
+    const [kind]=select('额度类型',[['cycle','周期重置'],['prepaid','充值制']],initial?'prepaid':'cycle')
+    const [mode,methodRow]=select('余额计算方式',[
+      ['manual','手动总额 − 累计已用'],['api','接口总额 − 累计已用'],['balance','接口直接返回余额']
+    ],initial?.mode??'manual')
+    const units=['元','美元','积分','核时','Token']
+    const [preset,unitRow]=select('额度单位',[...units.map(u=>[u,u]),['custom','自定义']],
+      units.includes(initial?.unit)?initial.unit:'custom')
+    const custom=el('input'),total=el('input')
+    custom.value=initial?.unit??''
+    custom.maxLength=32
+    custom.placeholder='例如 点数'
+    const customRow=row('自定义单位',custom)
+    total.type='number';total.min='0';total.step='any';total.value=initial?.total??''
+    const totalRow=row('额度总额',total)
+    function update(){
+      const active=kind.value==='prepaid'
+      methodRow.hidden=unitRow.hidden=!active
+      customRow.hidden=!active||preset.value!=='custom'
+      totalRow.hidden=!active||mode.value!=='manual'
+      refresh(active?mode.value:null)
+    }
+    update()
+    return ()=>{
+      if(kind.value!=='prepaid')return null
+      const unit=preset.value==='custom'?custom.value.trim():preset.value
+      if(!unit||new TextEncoder().encode(unit).length>32)throw '请填写不超过 32 字节的额度单位'
+      const spec={mode:mode.value,unit}
+      if(mode.value==='manual'){
+        if(total.value===''||!Number.isFinite(Number(total.value))||Number(total.value)<0)throw '请填写非负额度总额'
+        spec.total=Number(total.value)
+      }
+      return spec
+    }
+  }
+  // Each supplier has its own native window. Only the main settings window
+  // receives tray requests for the connection editor.
+  const providerId=current.label?.startsWith('provider-')?current.label.slice(9):null
+  if(providerId)document.body.classList.add('provider-window')
+  function providerGear(parent,row,id,meta){
+    const line=el('div'),gear=el('button')
+    line.className='provider-heading'
+    gear.className='footer-button provider-gear'
+    gear.type='button'
+    gear.setAttribute('aria-label',meta.name+' 设置')
+    gear.title=meta.name+' 设置'
+    gear.append(document.querySelector('#provider-gear').content.cloneNode(true))
+    gear.addEventListener('click',async()=>{
+      if(gear.disabled)return
+      gear.disabled=true
+      try{await invoke('open_provider_settings',{id})}
+      catch(error){toast(error?.settingsError||'无法打开供应商设置')}
+      finally{gear.disabled=false}
+    })
+    line.append(row,gear)
+    parent.append(line)
+  }
+  let editor
+  async function loadMeter(id,revision,form){
+    const message=el('small','正在读取配置…')
+    message.setAttribute('role','status')
+    form.append(message)
+    try{
+      const draft=await invoke('source_draft',{id,revision})
+      if(editor?.form!==form)return
+      form.replaceChildren()
+      const path=(label,value)=>{
+        const line=el('label'),name=el('span',label),input=el('input')
+        line.className='meter-field'
+        input.value=value
+        line.append(name,input)
+        return {line,name,input}
+      }
+      const used=path('已用字段',draft.primary.used)
+      const limit=path('总量字段',draft.primary.limit)
+      const spec=meterFields(form,draft.prepaid,mode=>{
+        used.name.textContent=mode==='balance'?'余额字段':'已用字段'
+        limit.line.hidden=!!mode&&mode!=='api'
+        limit.input.placeholder=mode?'data.total':'已用为百分比时留空'
+      })
+      const save=el('button','保存额度'),actions=el('div')
+      save.className='action'
+      actions.className='meter-actions'
+      actions.append(message,save)
+      message.textContent=''
+      form.append(used.line,limit.line,actions)
+      form.addEventListener('submit',async event=>{
+        event.preventDefault()
+        if(save.disabled)return
+        save.disabled=true
+        try{
+          const prepaid=spec()
+          const primary={...draft.primary,used:used.input.value.trim(),limit:limit.input.value.trim()}
+          if(!primary.used||prepaid?.mode==='api'&&!primary.limit)throw '请填写所需的接口字段'
+          if(prepaid){
+            primary.hours=primary.reset=''
+            if(prepaid.mode!=='api')primary.limit=''
+          }
+          const next={...draft,primary}
+          if(prepaid)next.prepaid=prepaid
+          else delete next.prepaid
+          await invoke('edit_source',{id,revision,draft:next})
+          message.textContent='已保存'
+          send('changed',id)
+        }catch(error){message.textContent=typeof error==='string'?error:'配置保存失败'}
+        finally{save.disabled=false}
+      })
+    }catch(error){message.textContent=typeof error==='string'?error:'无法读取供应商配置'}
+  }
+  function providerPage(model,group,controls){
+    const id=providerId,meta=model.supplierSettings[id]
+    const options=model.items.find(item=>item.id==='extra')?.children.find(item=>item.id==='provider-'+id)?.children
+    if(!meta||!options){void current.close();return}
+    document.querySelector('h1').textContent=meta.name+' 设置'
+    document.title=meta.name+' 设置 · Quota Deck'
+    if(id==='codex'){
+      if(meta.readOnly)group('网络设置').append(el('p','请在采集端设置网络'))
+      else if(!panel.open)void dialog('codex')
+      return
+    }
+    const connections=group('连接')
+    const line=el('div')
+    line.className='row actions'
+    const connection=item=>['configure','network','test'].includes(item.id)
+    for(const item of options.filter(connection)){
+      if(item.id==='test')continue
+      const button=el('button',item.label)
+      button.className='action'
+      button.disabled=!item.enabled
+      button.addEventListener('click',()=>{
+        const target=item.id==='configure'?id:{id,name:meta.name,revision:meta.revision??'',authorized:meta.authorized}
+        void dialog(target).catch(()=>toast('无法读取供应商配置'))
+      })
+      line.append(button)
+    }
+    connections.append(line)
+    if(id!=='glm'&&!meta.readOnly){
+      if(editor?.revision!==meta.revision||!editor){
+        editor={revision:meta.revision,form:el('form')}
+        editor.form.className='supplier-meter'
+        void loadMeter(id,meta.revision,editor.form)
+      }
+      group('额度').append(editor.form)
+    }else editor=null
+    controls(group('显示'),options.filter(item=>!connection(item)))
   }
   // A native dialog also targets itself on its backdrop. Check the bounds so
   // padding, scrollbars and drags out of an input aren't mistaken for a click.
@@ -50,7 +226,11 @@
     backdropPointer=null
     ++generation
     for(const field of panel.querySelectorAll('input'))field.value=''
-    panel.close()
+    if(providerId){
+      panel.open=false
+      document.querySelector('main').hidden=false
+      if(providerId==='codex')void current.close()
+    }else panel.close()
     panel.replaceChildren()
   }
   panel.addEventListener('cancel',e=>{e.preventDefault();close()})
@@ -58,7 +238,7 @@
     if(e.key==='Escape'&&panel.open){e.preventDefault();e.stopImmediatePropagation();close()}
   },true)
   async function dialog(target,edit=null,removing=null){
-    send('opened')
+    if(!providerId)send('opened')
     const source=typeof target==='object'?target:null
     const id=source?source.id:target
     const network=!!source||id==='codex'
@@ -105,7 +285,11 @@
     panel.setAttribute('aria-labelledby',title.id)
     if(styled)actions.append(buttons)
     panel.append(title,body,status,actions)
-    panel.showModal()
+    if(providerId){
+      document.querySelector('main').hidden=true
+      panel.open=true
+      panel.scrollTop=0
+    }else panel.showModal()
     const reopen=(sourceId=id,draft=null,remove=null)=>{
       if(rev!==generation)return
       close()
@@ -133,15 +317,6 @@
         '供应商 DNS 超时','GLM 代理环境变量无效','认证失败（HTTP 401）','访问被拒绝（HTTP 403）',
         '请求太频繁，请稍后重试'
       ])
-      const results={
-        connected:'连接成功，可以查询额度。',
-        login:'网络已连通，请使用 Codex CLI 登录 ChatGPT。',
-        denied:'服务拒绝访问，请检查账号权限或网络环境。',
-        limited:'请求过于频繁，请稍后重试。',
-        proxy:'通过代理连接失败，请检查代理服务和端口。',
-        network:'直连失败，请检查网络或尝试手动代理。',
-        service:'服务响应异常，请稍后重试。'
-      }
       const row=el('div'),choices=el('div'),hint=el('small'),manual=el('div')
       row.className='row'
       choices.className='choices'
@@ -192,7 +367,7 @@
             else changed()
           }else{
             const result=await request('test_',config)
-            if(rev===generation)status.textContent=results[result]??results.service
+            if(rev===generation)status.textContent=networkResults[result]??networkResults.service
           }
         }catch(error){
           if(rev===generation)status.textContent=safeErrors.has(error)?error:
@@ -254,6 +429,9 @@
       }
       const line=el('label','认证方式');line.append(header);body.append(line)
       header.value=initial?.header??'bearer'
+      const meter=el('div')
+      body.append(meter)
+      let primaryFields
       const windowFields=(slot,label)=>{
         const previous=initial?.[slot]
         const group=el('div')
@@ -273,6 +451,7 @@
           hours:field('周期小时','1–8784，留空按自然日绘图','number',group,label)
         }
         fields.hours.min=1;fields.hours.max=8784
+        if(!optional)primaryFields=fields
         for(const [k,input] of Object.entries(fields))input.value=previous?.[k]??''
         return ()=>{
           if(optional&&!enabled.checked)return null
@@ -281,12 +460,29 @@
         }
       }
       const primary=windowFields('primary','主窗口')
+      const spec=meterFields(meter,initial?.prepaid,mode=>{
+        const {used,limit,reset,hours}=primaryFields
+        if(!used.parentElement)return
+        const fieldName=mode==='balance'?'余额字段':'已用字段'
+        used.parentElement.firstChild.textContent=fieldName
+        used.setAttribute('aria-label','主窗口'+fieldName)
+        used.placeholder=mode==='balance'?'data.balance':'data.used'
+        limit.parentElement.hidden=!!mode&&mode!=='api'
+        limit.placeholder=mode?'data.total':'留空则已用字段为百分比'
+        reset.parentElement.hidden=hours.parentElement.hidden=!!mode
+      })
       const weekly=windowFields('weekly','周额度')
       const monthly=windowFields('monthly','月额度')
       status.textContent='请勿在这里填写 Key。'+(edit?'更改接口或认证方式会清除旧授权。取消勾选会移除对应窗口。':'保存后请核对地址并单独授权。')
       button(edit?'保存配置':'保存并核对',async()=>{
         const draft={name:name.value.trim(),url:url.value.trim(),header:header.value,
           primary:primary(),weekly:weekly(),monthly:monthly()}
+        const prepaid=spec()
+        if(prepaid){
+          draft.prepaid=prepaid
+          draft.primary.hours=draft.primary.reset=''
+          if(prepaid.mode!=='api')draft.primary.limit=''
+        }
         if(local.checked)draft.allowLocal=true
         let sourceId=id
         if(edit)await invoke('edit_source',{id,revision:edit.revision,draft})
@@ -401,8 +597,9 @@
     if(type==='model'){
       first(value)
       for(const listener of listeners)listener(value)
-    }else if(type==='notice')toast(value)
-    else if(type==='dialog')void dialog(value).catch(()=>toast('无法读取供应商配置'))
+    }else if(type==='codexTest'&&!providerId)toast('OpenAI Codex · '+(networkResults[value]??networkResults.service))
+    else if(type==='notice')toast(value)
+    else if(type==='dialog'&&!providerId)void dialog(value).catch(()=>toast('无法读取供应商配置'))
   }
   document.querySelector('header').addEventListener('mousedown',e=>{
     if(e.button===0&&!e.target.closest('button'))void current.startDragging()
@@ -477,6 +674,7 @@
   manage.onclick=()=>refreshLogin({manage:true})
   window.addEventListener('focus',()=>{if(loginSwitch.isConnected&&!draft)void refreshLogin()})
   window.settings={
+    providerId,providerGear,providerPage,
     percentTemplates(templates){
       const row=el('div'),fields=el('div')
       row.className='row percent-templates'
@@ -488,9 +686,9 @@
         input.spellcheck=false
         input.maxLength=80
         input.value=templates[mode]
-        input.placeholder='{'+mode+'}%'
+        input.placeholder=mode==='used'?'已用 {used} {unit}':'余 {remaining} {unit}'
         input.setAttribute('aria-label',label+'模式显示模板')
-        input.title='已用 {used}% 余 {remaining}%\n留空恢复默认显示'
+        input.title='已用 {used} {unit} 余 {remaining} {unit}\n周期制单位为 %，充值制使用供应商单位。留空恢复默认显示'
         const save=()=>{
           if(input.value.includes('\n'))input.value=input.value.replaceAll('\n',' ')
           send('percentTemplate',{mode,text:input.value})
@@ -502,6 +700,30 @@
         })
         fields.append(input)
       }
+      return row
+    },
+    decimalPlaces(item){
+      const row=el('label'),input=el('input')
+      row.className='row'
+      input.className='decimal-places'
+      input.type='number'
+      input.min=item.children[0].id
+      input.max=item.children.at(-1).id
+      input.step='1'
+      input.disabled=!item.enabled
+      let selected=item.children.find(choice=>choice.checked)
+      input.value=selected.id
+      input.addEventListener('input',()=>{
+        const next=item.children.find(choice=>choice.id===input.value)
+        if(!next||!next.enabled||next===selected)return
+        selected=next
+        send('select',next.key)
+      })
+      input.addEventListener('blur',()=>{input.value=selected.id})
+      input.addEventListener('keydown',event=>{
+        if(event.key==='Enter')input.blur()
+      })
+      row.append(el('span',item.label),input)
       return row
     },
     rateMode(item){
@@ -544,6 +766,6 @@
     resetTuning(){send('reset')},
     navigate(page,chartPage){send('navigate',{page,chartPage})},
     open(action){void invoke('widget_action',{action}).catch(()=>toast('无法打开目标'))},
-    close(){close();void current.close()}
+    close(){if(!providerId)close();if(!savingNetwork)void current.close()}
   }
 })()
