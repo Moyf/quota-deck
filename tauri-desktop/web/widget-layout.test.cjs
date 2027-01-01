@@ -61,6 +61,8 @@ test('card templates show both integer percentages and fall back independently',
   assert.equal(render(false,100),'已用 100% 余 0%')
   assert.equal(render(false,25.5),'已用 26% 余 74%')
   assert.equal(render(true,25.5),'余 74% / 26%')
+  state.percentTemplates.remaining='余 {remaining} {unit}'
+  assert.equal(render(true,25.5),'余 74 %')
   state.percentTemplates.remaining=' '
   assert.equal(render(true,25.5),'75%')
   state.percentTemplates.used='<b>{used}</b> {used} {other}'

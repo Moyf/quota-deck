@@ -37,13 +37,16 @@ impl History {
     ) -> Result<Value, &'static str> {
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = minutes;
-        let scope = Scope {
-            profile: profile.to_owned(),
-            identity: Sha256::new()
-                .chain_update(source.revision.as_bytes())
+        let identity = |revision: String| -> [u8; 32] {
+            Sha256::new()
+                .chain_update(revision.as_bytes())
                 .chain_update(credential)
                 .finalize()
-                .into(),
+                .into()
+        };
+        let scope = Scope {
+            profile: profile.to_owned(),
+            identity: identity(source.history_revision()),
         };
         // Serialize the scan and append across concurrent supplier completions.
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,6 +77,7 @@ impl History {
             crate::history::supplier_rows(
                 profile,
                 &scope.identity,
+                &identity(source.legacy_history_revision()),
                 &result["source"],
                 fresh,
                 minutes.clamp(1, 60) * 60_000,
@@ -104,8 +108,75 @@ impl History {
         if !rows.is_empty() && (success || result["samples"].is_null()) {
             result["samples"] = Value::Array(rows);
         }
+        // An offline reading can predate a manual total edit. Rebase only
+        // its display value; the saved history retains the original total.
+        let spec = &result["source"]["prepaid"];
+        if spec["mode"] == "manual" {
+            if let (Some(total), Some(used)) = (
+                spec["total"].as_f64(),
+                result["provider"]["data"]["windows"][0]["used"].as_f64(),
+            ) {
+                let meter = &mut result["provider"]["data"]["windows"][0];
+                meter["total"] = json!(total);
+                meter["balance"] = json!((total - used).max(0.));
+            }
+        }
         Ok(result)
     }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn prepaid_history_retains_old_totals_after_edit_and_rebases_offline_balance() {
+    use std::fs;
+    let _guard = crate::isolate_test_file_locks();
+    let now = providers::clock();
+    let dir = std::env::temp_dir().join(format!("qd-prepaid-{}-{now}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut cfg = json!({"id":"example","name":"Fixture",
+        "auth":{"env":"TEST_KEY","header":"X-API-Key"},
+        "request":{"url":"https://example.org/usage"},
+        "slots":[{"id":"primary","label":"Quota","used":{"path":["used"],"unit":"count"},
+            "prepaid":{"mode":"manual","unit":"credits","total":200}}]});
+    let collect = |entry: &Value, at, used, credential: &[u8]| {
+        fs::write(dir.join("extra-providers.json"), json!([entry]).to_string()).unwrap();
+        let source = crate::custom_source::parse(entry).unwrap();
+        let reply = if at == 0 {
+            Err(Failure::Stale("offline"))
+        } else {
+            let data = source.map(&json!({"used":used}), at).unwrap();
+            Ok(json!({"source":source.meta(),"provider":{"dataAt":at,"data":data}}))
+        };
+        History::default().resolve(&dir, &source, credential, 5, reply)
+    };
+    let key = b"synthetic";
+    // Seed the exact pre-upgrade identity. Even a duplicate first poll must
+    // carry that sample forward for a subsequent rename and offline restart.
+    let legacy = crate::custom_source::parse(&cfg).unwrap();
+    let old_identity = Sha256::new()
+        .chain_update(legacy.legacy_history_revision().as_bytes())
+        .chain_update(key)
+        .finalize()
+        .into();
+    let sample = json!({"timestampMs":now-300_000,
+        "data":legacy.map(&json!({"used":112}), now-300_000).unwrap()});
+    crate::history::supplier_rows(&dir, &old_identity, &[0;32], &legacy.meta(),
+        &[sample], 300_000, || true).unwrap();
+    assert_eq!(collect(&cfg, 0, 0, key).unwrap()["samples"][0]["data"]["windows"][0]["used"], 112.);
+    collect(&cfg, now - 300_000, 112, key).unwrap();
+    cfg["name"] = json!("Renamed");
+    cfg["slots"][0]["prepaid"]["total"] = json!(250);
+    let offline = collect(&cfg, 0, 0, key).unwrap();
+    assert_eq!(offline["provider"]["data"]["windows"][0]["balance"], 138.);
+    assert_eq!(offline["samples"][0]["data"]["windows"][0]["balance"], 88.);
+    assert!(collect(&cfg, 0, 0, b"different").is_err());
+    let next = collect(&cfg, now, 114, key).unwrap();
+    assert_eq!(next["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(next["samples"][1]["data"]["windows"][0]["balance"], 136.);
+    let saved = fs::read_to_string(dir.join("quota-history.jsonl")).unwrap();
+    assert_eq!(saved.lines().count(), 3);
+    assert!(!saved.contains("synthetic") && !saved.contains("example.org"));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(all(test, windows))]

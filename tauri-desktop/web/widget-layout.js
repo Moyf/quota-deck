@@ -73,7 +73,7 @@
     const template = state.percentTemplates[remaining ? 'remaining' : 'used'].trim()
     if (!template) return
     const used = Math.round(Math.min(100, Math.max(0, usedPercent)))
-    return template.replaceAll('{used}', String(used)).replaceAll('{remaining}', String(100 - used))
+    return template.replaceAll('{used}', String(used)).replaceAll('{remaining}', String(100 - used)).replaceAll('{unit}', '%')
   }
 
   function applyPercentTemplate(head, state, usedPercent) {

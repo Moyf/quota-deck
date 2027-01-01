@@ -20,6 +20,10 @@ fn observation(row: &Value, slots: &[Value], now: u64, interval: u64) -> Option<
     let mut slots = slots.iter();
     for w in windows {
         let slot = slots.find(|slot| slot["id"] == w["id"])?;
+        if w.get("balance").is_some() {
+            clean.push(crate::custom_source::prepaid_reading(w)?);
+            continue;
+        }
         let used = w["usedPercent"]
             .as_f64()
             .filter(|v| (0.0..=100.0).contains(v))?;
@@ -72,6 +76,7 @@ fn restore_grid(rows: &mut [Value], declared: Option<u64>) {
 pub(crate) fn supplier_rows(
     profile: &Path,
     identity: &[u8; 32],
+    legacy_identity: &[u8; 32],
     meta: &Value,
     fresh: &[Value],
     interval: u64,
@@ -83,8 +88,15 @@ pub(crate) fn supplier_rows(
     let slots = meta["viewSlots"]
         .as_array()
         .ok_or(io::ErrorKind::InvalidData)?;
-    let (rows, mut newest, partial) = format::scan(&mut file, LIMIT, |row| {
-        if row["provider"] != "extra" || row["historyScope"] != scope {
+    // Prepaid views can span multiple months. Match the shared eight-week cutoff
+    // at one-minute polling without increasing the old cycle view limit.
+    let limit = if meta["prepaid"].is_object() {
+        56 * 1440 + 1
+    } else {
+        LIMIT
+    };
+    let scan = |file: &mut std::fs::File, expected: &str| format::scan(file, limit, |row| {
+        if row["provider"] != "extra" || row["historyScope"] != expected {
             return None;
         }
         let mut sample = observation(row, slots, now, 0)?;
@@ -92,7 +104,23 @@ pub(crate) fn supplier_rows(
             sample["imported"] = Value::Bool(true);
         }
         Some(sample)
-    })?;
+    });
+    let (mut rows, mut newest, partial) = scan(&mut file, &scope)?;
+    // A legacy scope can only be recovered for this exact declaration and
+    // credential. Copy its validated samples once, without rewriting old rows.
+    let mut batch = Vec::new();
+    if rows.is_empty() {
+        let legacy = format::scope(&key, "extra-v1", &format::hex(legacy_identity));
+        (rows, newest, _) = scan(&mut file, &legacy)?;
+        if !fresh.is_empty() {
+            for row in &rows {
+                let mut record = row.clone();
+                record["provider"] = json!("extra");
+                record["historyScope"] = json!(scope);
+                batch.push(record);
+            }
+        }
+    }
     let mut rows: Vec<_> = rows.into();
     rows.sort_by_key(|row| row["timestampMs"].as_u64());
     let imported = fresh.len() > 1 && fresh[0]["sampleIntervalMs"].is_u64();
@@ -112,7 +140,6 @@ pub(crate) fn supplier_rows(
         }
     }
     // A local endpoint may resend its entire series on every poll.
-    let mut batch = Vec::new();
     for sample in fresh {
         if sample["timestampMs"].as_u64() <= newest {
             continue;
@@ -134,8 +161,8 @@ pub(crate) fn supplier_rows(
     } else if !fresh.is_empty() {
         crate::diagnostics::log(crate::diagnostics::Source::Extra, crate::diagnostics::Event::Duplicate, 0);
     }
-    // Match the existing in-memory supplier limit.
-    rows.drain(..rows.len().saturating_sub(LIMIT));
+    // Reapply the limit after appending the current batch.
+    rows.drain(..rows.len().saturating_sub(limit));
     if let Some(windows) = rows
         .last_mut()
         .and_then(|r| r["data"]["windows"].as_array_mut())

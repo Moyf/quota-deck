@@ -243,14 +243,14 @@ test('early reset expires by announcement time even when inactive or beyond the 
   assert.equal(timers.size,0)
   assert.equal(Object.keys(source.serialize()).length,0)
 })
-function mock(response,storage=new Map(),openSettings=()=>{}) {
+function mock(response,storage=new Map(),openSettings=()=>{},windowLabel='settings') {
   const calls=[],trays=[],timers=new Map(),native=new Map()
   const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
   const classes=new Set()
-  const body=Object.assign(element(),{classList:{toggle:(name,active)=>active?classes.add(name):classes.delete(name)}})
-  const document={body,createElement:element,querySelector:()=>footer,getElementById:()=>surface}
+  const body=Object.assign(element(),{classList:{add:name=>classes.add(name),toggle:(name,active)=>active?classes.add(name):classes.delete(name)}})
+  const document={body,createElement:element,querySelector:key=>key==='#provider-gear'?{content:{cloneNode:element}}:footer,getElementById:()=>surface}
   const events = new Map()
   const peers=[],messages=[]
   class BroadcastChannel {
@@ -263,8 +263,8 @@ function mock(response,storage=new Map(),openSettings=()=>{}) {
   const diagnostics=[]
   let heartbeat
   const fakeWindow={setInterval(fn,ms){if(ms===60_000 && !heartbeat)heartbeat=fn},BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='runtime_event'){diagnostics.push(args);return}if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return openSettings();if(name==='watch_resize_hover')return;calls.push([name,args]);return response(name,args)}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
-  const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
+    window:{getCurrentWindow:()=>({label:windowLabel,close:()=>calls.push(['close']),setAlwaysOnTop:async()=>{},startResizeDragging:async direction=>{calls.push(["native_resize",direction])},listen:async(name,cb)=>{native.set(name,cb)}})}}}
+  const globals={window:fakeWindow,document,structuredClone,TextEncoder,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
@@ -983,6 +983,91 @@ test('upstream pages and new source form stay local until explicitly authorized'
   assert.equal(read('dist/settings.css'),read('../desktop/settings.css'))
 })
 
+test('supplier gears open native windows and leave no duplicate actions in the list',async()=>{
+  const {settings,calls,dialog}=mock(name=>assert.equal(name,'open_provider_settings'))
+  const list=read('dist/settings.js').split('function providers(items) {')[1].split('function about()')[0]
+  assert.doesNotMatch(list,/controls\(|isConnection|source_draft/)
+  assert.match(list,/options.find\(item => item.id === 'test'\)/)
+  for(const id of ['codex','glm','example']){
+    const nodes=[]
+    settings.providerGear({append:n=>nodes.push(n)},{},id,{name:'Example'})
+    await nodes[0].children[1].click()
+    assert.equal(calls.at(-1)[1].id,id)
+    assert.ok(!dialog.open)
+  }
+})
+
+test('independent supplier windows keep drafts without repeating the list test action',async()=>{
+  for(const id of ['codex','glm','example']){
+    const {settings,calls,dialog,classes}=mock(name=>{
+      if(name==='source_draft')return {primary:{used:'data.used',limit:''},prepaid:{mode:'manual',unit:'核时',total:100}}
+      if(name==='codex_network')return {mode:'auto',address:''}
+      assert.fail(name)
+    },undefined,undefined,'provider-'+id)
+    assert.ok(classes.has('provider-window'))
+    const options=['configure',...(id==='example'?[]:['network']),'test','balance']
+      .map(key=>({id:key,key,label:key,enabled:true}))
+    const model={supplierSettings:{[id]:{revision:'a',name:'Example'}},
+      items:[{id:'extra',children:[{id:'provider-'+id,children:options}]}]}
+    const render=()=>{
+      const root={children:[],append(n){this.children.push(n)}}
+      settings.providerPage(model,()=>root,(_,items)=>assert.deepEqual(items.map(x=>x.id),['balance']))
+      return root
+    }
+    const root=render()
+    await tick()
+    if(id==='codex'){
+      assert.ok(dialog.open)
+      assert.equal(calls.filter(([n])=>n==='codex_network').length,1)
+    }else{
+      assert.equal(label(root,'test'),undefined)
+      assert.equal(!!label(root,'network'),id==='glm')
+      if(id==='example'){
+        assert.equal(label(root,'额度单位').children[0].value,'核时')
+        assert.equal(label(root,'自定义单位').hidden,true)
+        const total=label(root,'额度总额').children[0]
+        total.value='123'
+        assert.equal(label(render(),'额度总额').children[0].value,'123')
+        assert.equal(calls.filter(([n])=>n==='source_draft').length,1)
+      }
+    }
+  }
+})
+
+test('new prepaid source requires a unit and total and sends only the selected mapping',async()=>{
+  const {settings,dialog,calls}=mock(name=>{
+    if(name==='list_electron_sources')return []
+    if(name==='add_source')return {id:'wallet'}
+    assert.fail(name)
+  })
+  await settings.read()
+  settings.select('addSource')
+  await tick()
+  const input=title=>label(dialog,title).children[0]
+  input('名称').value='Example'
+  input('HTTPS 接口').value='https://example.org/usage'
+  input('额度类型').value='prepaid'
+  input('额度类型').events.change()
+  input('已用字段').value='data.used'
+  input('总量字段').value='data.old'
+  input('周期小时').value='168'
+  const save=()=>label(dialog,'保存并核对').events.click()
+  await save()
+  assert.ok(!calls.some(([n])=>n==='add_source'))
+  const unit=input('额度单位')
+  assert.equal(label(unit,'核时').value,'核时')
+  unit.value='核时'
+  unit.events.change()
+  assert.equal(label(dialog,'自定义单位').hidden,true)
+  await save()
+  assert.ok(!calls.some(([n])=>n==='add_source'))
+  input('额度总额').value='200.25'
+  await save()
+  const draft=calls.find(([n])=>n==='add_source')[1].draft
+  assert.deepEqual(structuredClone(draft.prepaid),{mode:'manual',total:200.25,unit:'核时'})
+  assert.deepEqual(structuredClone(draft.primary),{used:'data.used',limit:'',hours:'',reset:''})
+})
+
 test('custom editor preserves enabled windows, drops consent and confirms deletion at the current revision',async()=>{
   const source={id:'new',name:'Example',url:'https://example.org/usage',revision:'first',saved:true}
   const primary={used:'data.used',limit:'data.limit',reset:'data.reset',hours:'5'}
@@ -1328,8 +1413,8 @@ test('the two percent template fields persist separately without changing modes 
   settings.subscribe(next=>{model=next})
   const fields=()=>settings.percentTemplates(model.percentTemplates).children[1].children
   const [used,remaining]=fields()
-  assert.equal(used.placeholder,'{used}%')
-  assert.equal(remaining.placeholder,'{remaining}%')
+  assert.equal(used.placeholder,'已用 {used} {unit}')
+  assert.equal(remaining.placeholder,'余 {remaining} {unit}')
   assert.equal(used.value,'')
   assert.equal(remaining.value,'')
   settings.select('barMode:remaining')
@@ -1351,6 +1436,61 @@ test('the two percent template fields persist separately without changing modes 
   second.value=''
   second.events.input({isComposing:false})
   assert.deepEqual((await restart.bridge.state()).percentTemplates,{used:used.value,remaining:''})
+})
+
+test('prepaid range choices are per source, local and independent of reset cycles',async()=>{
+  const display={balance:true,rate:true}
+  const prepaid={mode:'manual',unit:'核时',total:200}
+  const sources=[{id:'wallet',name:'Example',prepaid},{id:'cycle',name:'Other'}]
+    .map(s=>({...s,saved:true,revision:'r',display}))
+  const {bridge,events,calls,settings,storage,messages}=mock((name,args)=>{
+    if(name==='smoke_test')return false
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return sources
+    if(name==='refresh_extra_source')return {source:sources.find(s=>s.id===args.id),
+      provider:{data:{windows:[]}},prepaidSamples:[[123,86.4,113.6,60000]]}
+    if(name==='codex_charts')return []
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const ids=id=>messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='extra')
+    .children.find(x=>x.id==='provider-'+id).children.map(o=>o.id)
+  assert.ok(ids('cycle').includes('chartPeriod'))
+  assert.ok(!ids('cycle').includes('range'))
+  assert.ok(!ids('cycle').includes('decimals'))
+  assert.ok(ids('wallet').includes('decimals'))
+  assert.equal((await bridge.state()).extraProviders.find(s=>s.id==='wallet').display.decimals,2)
+  const decimals=messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='extra')
+    .children.find(x=>x.id==='provider-wallet').children.find(o=>o.id==='decimals')
+  const spin=settings.decimalPlaces(decimals).children[1]
+  assert.equal(spin.type,'number')
+  assert.deepEqual([spin.min,spin.max,spin.step,spin.value],['0','6','1','2'])
+  spin.value='0'
+  spin.events.input()
+  assert.equal((await bridge.state()).extraProviders.find(s=>s.id==='wallet').display.decimals,0)
+  for(const invalid of ['','-1','1.5','7']){
+    spin.value=invalid
+    spin.events.input()
+    spin.events.blur()
+    assert.equal(spin.value,'0')
+  }
+  spin.value='6'
+  spin.events.input()
+  assert.ok(ids('wallet').includes('weekStart'))
+  settings.select('wallet:weekStart:mon')
+  settings.select('wallet:range:around')
+  assert.ok(!ids('wallet').includes('weekStart'))
+  assert.ok(!ids('wallet').includes('monthRange'))
+  settings.select('wallet:range:month')
+  assert.ok(ids('wallet').includes('monthRange'))
+  settings.select('wallet:monthRange:around')
+  const state=await bridge.state()
+  assert.deepEqual(state.providers.wallet.prepaidSamples,[[123,86.4,113.6,60000]])
+  assert.equal(state.providers.cycle.prepaidSamples,undefined)
+  assert.equal(state.extraProviders.find(s=>s.id==='wallet').display.monthRange,'around')
+  const saved=JSON.parse(storage.get('quota-deck-rust-display-v1')).extraDisplay
+  assert.deepEqual(saved.wallet,{decimals:6,range:'month',weekStart:'mon',monthRange:'around'})
+  assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,2)
 })
 
 test('remaining mode, edge length and native actions are display-only',async()=>{
@@ -1650,6 +1790,43 @@ test('coupon countdown skips used or expired entries, changes precision and rele
   assert.equal(job,null)
 })
 
+test('list tests use saved settings and prevent duplicate requests without collecting samples',async()=>{
+  let finish
+  const {settings,events,messages,calls}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [{id:'local',name:'Local',saved:true,loopback:true,revision:'v1'},
+      {id:'offline',name:'Offline',saved:false}]
+    if(name==='refresh')return {providers:{}}
+    if(name==='refresh_extra_source')return {source:{revision:'v1'},provider:{data:{windows:[]}}}
+    if(name==='codex_charts')return []
+    if(name==='codex_network')return {mode:'direct',address:''}
+    if(name==='test_codex_network')return 'login'
+    if(name==='test_source')return new Promise(resolve=>{finish=resolve})
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  const testFor=id=>messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='extra')
+    .children.find(x=>x.id==='provider-'+id).children.find(x=>x.id==='test')
+  const before=calls.length
+  assert.equal(testFor('offline').enabled,false)
+  for(const id of ['glm','local']){
+    const item=testFor(id)
+    assert.equal(item.label,'测试连接')
+    settings.select(item.key)
+    assert.equal(testFor(id).enabled,false)
+    settings.select(item.key)
+    finish()
+    await tick()
+    assert.equal(testFor(id).enabled,true)
+  }
+  settings.select(testFor('codex').key)
+  await tick()
+  assert.deepEqual(structuredClone(calls.slice(before)),[
+    ['test_source',{id:'glm',revision:''}],['test_source',{id:'local',revision:'v1'}],
+    ['codex_network',undefined],['test_codex_network',{config:{mode:'direct',address:''}}]])
+  assert.ok(messages.some(m=>m.type==='codexTest'&&m.value==='login'))
+})
+
 test('Codex network drafts stay in settings; testing is read-only and save refreshes once',async()=>{
   const {settings,dialog,calls,messages,storage,events}=mock((name,args)=>{
     if(name==='smoke_test')return false
@@ -1760,7 +1937,7 @@ test('GLM and authorized custom network controls test their own drafts and save 
   await events.get('DOMContentLoaded')()
   const model=await settings.read()
   const groups=model.items.find(item=>item.id==='extra').children
-  assert.match(read('dist/settings.js'),/\['configure','network','test'\]\.includes\(item.id\)/)
+  assert.match(read('dist/settings-bridge.js'),/\['configure','network','test'\]\.includes\(item.id\)/)
   const click=text=>label(dialog,text).events.click()
   for(const [id,revision,title] of [['glm','','GLM Coding Plan'],['example','r1','Example']]){
     const group=groups.find(item=>item.id==='provider-'+id)

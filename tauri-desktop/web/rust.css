@@ -12,6 +12,13 @@
   background:rgb(var(--ink-rgb) / .055);
 }
 .settings .rate-mode:hover {border-color:var(--card-border-hover)}
+.settings .decimal-places {
+  width:78px;height:30px;padding:0 6px 0 10px;border-radius:8px;
+  background:rgb(var(--ink-rgb) / .055);border:1px solid var(--card-border);
+  font:inherit;color:inherit;font-variant-numeric:tabular-nums;
+}
+.settings .decimal-places:focus-visible {outline:2px solid var(--green);outline-offset:1px}
+.settings .decimal-places::-webkit-inner-spin-button {opacity:1;cursor:pointer}
 .settings .rate-mode:focus-visible {outline:2px solid var(--muted);outline-offset:-2px}
 .settings .rate-mode option {color:var(--foreground);background:rgb(var(--tooltip-rgb));font-weight:400}
 @supports (appearance:base-select) {
@@ -43,6 +50,26 @@
   gap:8px 12px;margin-bottom:16px;
 }
 .settings .provider-toolbar h2 {padding-bottom:0}
+.provider-heading{position:relative}
+.provider-heading .toggle{gap:46px}
+.provider-heading .provider-gear{position:absolute;right:54px;top:50%;transform:translateY(-50%);width:28px;height:28px}
+.provider-window nav{display:none}
+.provider-window h1{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.provider-window header button{flex:none}
+.provider-window .row.actions{padding-block:10px}
+.settings.provider-window dialog[open]{
+  position:static;flex:1;min-height:0;width:auto;max-width:none;max-height:none;
+  margin:0;border:0;border-radius:0;box-shadow:none;padding:12px 20px 18px
+}
+.supplier-meter{padding:5px 13px}
+.supplier-meter:empty,.settings .meter-field[hidden],.settings dialog[data-kind=editor] label[hidden]{display:none}
+.supplier-meter .meter-field,.meter-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:39px}
+.supplier-meter .meter-field :is(input,select){width:60%;min-width:0;max-width:240px}
+.supplier-meter input{height:29px;background:rgb(var(--ink-rgb)/.055);border:1px solid var(--card-border);border-radius:7px;color:inherit;font:inherit;padding:4px 9px}
+.supplier-meter small{color:var(--muted)}
+.supplier-meter .meter-actions{padding-block:6px;justify-content:space-between}
+.supplier-meter .meter-actions button{flex:none;color:var(--green)}
+.settings dialog .meter-field .rate-mode{width:100%;max-width:none}
 .settings .provider-toolbar .actions {display:flex;gap:8px;justify-content:flex-end;margin-left:auto}
 .settings .provider-toolbar .action {min-height:32px;font-weight:500}
 .settings .provider-toolbar [data-key="addSource"] {
@@ -74,7 +101,6 @@
 .settings .percent-templates textarea:focus {outline:none;border-color:var(--green)}
 .settings .app-actions [data-key="inherit"] {margin-right:auto}
 .settings .row.actions [data-key="weeklyReport"] {margin-inline-start:auto}
-.settings .provider-info .actions {justify-content:flex-end}
 .settings .codex-actions {display:flex;margin-inline-start:auto;align-items:center;gap:8px;justify-content:flex-end}
 .settings .codex-actions .action {min-width:calc(4em + 20px)}
 .settings .codex-actions .tibo-profile {
@@ -96,7 +122,6 @@
   .settings .range-control {grid-template-columns:minmax(0,1fr) 24px 84px;row-gap:0}
   .settings .range-control .slider {grid-column:1/-1;grid-row:2}
   .settings .range-control .value-box {grid-column:3;grid-row:1}
-  .settings .provider-info .actions .action {padding-inline:6px}
   .settings dialog:is([data-kind="editor"],[data-kind="glm"]) label:not(:has([type="checkbox"])) {
     grid-template-columns:minmax(0,1fr);gap:4px;
   }
@@ -301,6 +326,15 @@ body[data-theme=light] .actual-pace {color:#1564ad}
 body[data-theme=light] .target-pace {color:#936115}
 .chart-caption {align-items:baseline;flex-wrap:wrap}
 .chart-caption .chart-value {margin-left:auto}
+.prepaid-plots{display:flex;flex-direction:column;gap:3px}
+.prepaid .chart-plot{--chart-now-top:0%;--chart-zero:100%}
+.prepaid-time{width:var(--time-progress);height:100%;background:rgb(var(--ink-rgb)/.42)}
+.prepaid-divider{stroke:var(--card-border)}
+.prepaid-gain{background:var(--foreground);border-radius:50%}
+.prepaid .window-meta{flex-wrap:wrap;overflow-wrap:anywhere}
+.prepaid .meta-reset-at{margin-left:auto}
+.prepaid .week-nav{grid-template-columns:24px auto 24px}
+.prepaid .week-nav span{min-width:3em}
 .chart-gap-line.chart-backfill {stroke-dasharray:2 1.5}
 .chart-credit-mean {stroke:#d39a39;stroke-opacity:.58;stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
 .chart-gap-edge {stroke-width:1;stroke-dasharray:2 2;pointer-events:none}

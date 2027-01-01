@@ -149,6 +149,61 @@ pub async fn open_settings(app: AppHandle) -> Result<(), Value> {
     show_settings(&popup)
 }
 
+fn provider_label(id: &str) -> Option<String> {
+    (id.len() <= 40
+        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && id != "constructor")
+        .then(|| format!("provider-{id}"))
+}
+
+#[tauri::command]
+pub async fn open_provider_settings(window: tauri::WebviewWindow, id: String) -> Result<(), Value> {
+    let app = window.app_handle();
+    let label = provider_label(&id)
+        .filter(|_| window.label() == "settings")
+        .ok_or_else(|| json!({"settingsError":"无效的供应商设置请求"}))?;
+    if let Some(w) = app.get_webview_window(&label) {
+        w.unminimize().map_err(|e| settings_error("窗口还原失败", e))?;
+        return show_settings(&w);
+    }
+    let height = match id.as_str() {
+        "codex" => 340.,
+        "glm" => 300.,
+        _ => 650.,
+    };
+    let popup = WebviewWindowBuilder::new(app, label, WebviewUrl::App("settings.html".into()))
+        .title("Quota Deck · 供应商设置")
+        .inner_size(472., height)
+        .min_inner_size(360., 260.)
+        .decorations(false)
+        .visible(false)
+        .build()
+        .map_err(|e| create_error(app, e))?;
+    if let (Ok(Some(m)), Ok(p), Ok(s)) = (
+        window.current_monitor(),
+        window.outer_position(),
+        window.outer_size(),
+    ) {
+        let a = m.work_area();
+        let scale = m.scale_factor();
+        let width = ((472. * scale) as u32).min(a.size.width);
+        let height = ((height * scale) as u32).min(a.size.height);
+        let right = a.position.x + (a.size.width - width) as i32;
+        let bottom = a.position.y + (a.size.height - height) as i32;
+        let gap = (10. * scale) as i32;
+        let x = p.x + s.width as i32 + gap;
+        let left = p.x - width as i32 - gap;
+        let x = if x > right && left >= a.position.x { left } else { x };
+        let _ = popup.set_size(PhysicalSize::new(width, height));
+        let _ = popup.set_position(PhysicalPosition::new(
+            x.clamp(a.position.x, right),
+            p.y.clamp(a.position.y, bottom),
+        ));
+    }
+    show_settings(&popup)
+}
+
 // The editor exchanges only the fields supported by the shared lossless draft.
 // Missing fields must not silently disable a previously configured window.
 fn parse_draft(draft: &Value) -> Result<SupplierDraft, &'static str> {
@@ -184,6 +239,7 @@ fn parse_draft(draft: &Value) -> Result<SupplierDraft, &'static str> {
         allow_local: draft["allowLocal"] == true,
         header,
         primary: slot(&draft["primary"])?,
+        prepaid: draft.get("prepaid").cloned(),
         weekly: optional("weekly")?,
         monthly: optional("monthly")?,
     })
@@ -205,6 +261,9 @@ fn editor_fields(draft: &SupplierDraft) -> Value {
     });
     if draft.allow_local {
         fields["allowLocal"] = json!(true);
+    }
+    if let Some(spec) = &draft.prepaid {
+        fields["prepaid"] = spec.clone();
     }
     fields
 }
@@ -427,6 +486,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supplier_windows_are_keyed_by_provider_id_only() {
+        for id in ["codex", "glm", "custom-123"] {
+            assert_eq!(provider_label(id), Some(format!("provider-{id}")));
+        }
+        for id in ["", "constructor", "../settings", "bad?id", "1", &"a".repeat(41)] {
+            assert_eq!(provider_label(id), None);
+        }
+    }
+
+    #[test]
     fn settings_errors_only_expose_safe_details() {
         let inner = std::io::Error::other("WebView2 error: private-profile (0x8007139F)");
         let err = tauri::Error::Runtime(tauri_runtime::Error::CreateWebview(Box::new(inner)));
@@ -471,5 +540,10 @@ mod tests {
         assert!(parse_draft(&fields).is_err());
         fields["weekly"] = Value::Null;
         assert_eq!(editor_fields(&parse_draft(&fields).unwrap()), fields);
+        fields["prepaid"] = json!({"mode":"manual","total":200,"unit":"核时"});
+        fields["primary"] = json!({"used":"data.used","limit":"","reset":"","hours":""});
+        let wallet = parse_draft(&fields).unwrap();
+        assert_eq!(editor_fields(&wallet), fields);
+        assert_eq!(wallet.preview().unwrap()["prepaid"], fields["prepaid"]);
     }
 }
