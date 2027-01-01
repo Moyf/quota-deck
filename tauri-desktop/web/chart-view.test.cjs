@@ -2,7 +2,14 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm')
 const window = { QuotaFormat:require('../../desktop/quota-format.js') }
-vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'), {window,document:{createElement:()=>({})}})
+function createElement() {
+  return {
+    children:[], textContent:'',
+    append(el){this.children.push(el); this.textContent+=el.textContent},
+    replaceChildren(el){this.children=[el]; this.textContent=el.textContent}
+  }
+}
+vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'), {window,document:{createElement}})
 const charts = window.quotaCharts, hour = 3600000, week = 168*hour
 
 test('balance markers distinguish observations, scheduled dates and gaps without claiming coupon use',()=>{
@@ -110,19 +117,29 @@ test('coupon view clips forecasts to the same endpoint without changing the unde
   assert.equal(charts.until(plot,17*hour).projection.depleted,true)
 })
 function caption(plot,now) {
-  const title={children:[],append(el){this.children.push(el.textContent)}}
+  const title=createElement()
   charts.pace({firstElementChild:title},plot,now,60000)
-  return [title.textContent,...title.children]
+  return title.children.map(el=>el.textContent)
 }
+
+test('pace values share one styled unit after the last number, before any time hint',()=>{
+  const title=createElement(), plot={guideMode:'mean',rate:[[[hour,0]]],guide:[[hour,1],[2*hour,1]],
+    end:3*hour,forecastRate:1,projection:{depleted:true,end:2*hour}}
+  charts.pace({firstElementChild:title},plot,hour,60000)
+  const units=()=>title.children.map(item=>item.children.find(el=>el.className==='pace-unit')?.textContent)
+  assert.deepEqual(units(),[undefined,' % / h',undefined])
+  charts.pace({firstElementChild:title},plot,hour+60001,60000)
+  assert.deepEqual(units(),[undefined,' % / h',undefined])
+})
 
 test('recommendation captions use the same current rate as the tooltip, including between samples',()=>{
   const points=[[0,1],[hour,5],[4*hour,2]]
   const plot={start:0,end:week,guideMode:'advanced',guide:points,rate:[[[2*hour,7.9]]]}
-  assert.deepEqual(caption(plot,2*hour),['实测 7.9','推荐 4.0'])
-  assert.deepEqual(caption(charts.until(plot,3*hour),2*hour),['实测 7.9','推荐 4.0'])
-  assert.deepEqual(caption({...plot,guideMode:'flat',guide:[[0,3.2],[4*hour,3.2]]},2*hour),['实测 7.9','推荐 3.2'])
-  assert.deepEqual(caption(plot,3*hour),['实测 —','推荐 3.0'])
-  assert.deepEqual(caption({...plot,guide:[]},2*hour),['实测 7.9'])
+  assert.deepEqual(caption(plot,2*hour),['实测 7.9','推荐 4.0 % / h'])
+  assert.deepEqual(caption(charts.until(plot,3*hour),2*hour),['实测 7.9','推荐 4.0 % / h'])
+  assert.deepEqual(caption({...plot,guideMode:'flat',guide:[[0,3.2],[4*hour,3.2]]},2*hour),['实测 7.9','推荐 3.2 % / h'])
+  assert.deepEqual(caption(plot,3*hour),['实测 —','推荐 3.0 % / h'])
+  assert.deepEqual(caption({...plot,guide:[]},2*hour),['实测 7.9 % / h'])
   assert.equal(charts.rateAt(points,-1),1)
   assert.equal(charts.rateAt(points,4*hour+1),2)
 })
@@ -131,19 +148,19 @@ test('mean consumption captions only announce depletion inside the visible inter
   const end=new Date(2026,11,16,23,0).getTime(), now=end-hour
   const plot={guideMode:'mean',start:now-hour,end:end+hour,guide:[[now,3.2],[end,3.2]],
     rate:[[[now,7.9]]],forecastRate:3.2,projection:{start:now,end,remaining:0,depleted:true}}
-  assert.deepEqual(caption(plot,now),['实测 7.9','预测均速 3.2','预计 12-16 23:00 耗尽'])
-  assert.deepEqual(caption(charts.until(plot,end-hour/2),now),['实测 7.9','预测均速 3.2'])
-  assert.deepEqual(caption(charts.until(plot,end),now),['实测 7.9','预测均速 3.2'])
-  assert.deepEqual(caption({...plot,forecastRate:0,projection:{depleted:false}},now),['实测 7.9','预测均速 0.0'])
+  assert.deepEqual(caption(plot,now),['实测 7.9','预测 3.2 % / h','预计 12-16 23:00 耗尽'])
+  assert.deepEqual(caption(charts.until(plot,end-hour/2),now),['实测 7.9','预测 3.2 % / h'])
+  assert.deepEqual(caption(charts.until(plot,end),now),['实测 7.9','预测 3.2 % / h'])
+  assert.deepEqual(caption({...plot,forecastRate:0,projection:{depleted:false}},now),['实测 7.9','预测 0.0 % / h'])
 })
 
 test('a shortened adaptive forecast uses the duration-weighted mean of the visible guide',()=>{
   const plot={start:0,end:week,guideMode:'adaptive',rate:[[[hour,1]]],
     budget:{meanPerHour:0.5,targetAt:4*hour,depletionAt:null,adviceActive:false},
     guide:[[hour,1],[2*hour,3],[6*hour,3],[week,0]]}
-  assert.deepEqual(caption(plot,hour),['实测 1.0','预测均速 0.5'])
+  assert.deepEqual(caption(plot,hour),['实测 1.0','预测 0.5 % / h'])
   const view=charts.until(plot,4*hour,'提前重置')
-  assert.deepEqual(caption(view,hour),['实测 1.0','预测均速 2.7'])
+  assert.deepEqual(caption(view,hour),['实测 1.0','预测 2.7 % / h'])
   assert.equal(view.budget,null)
   assert.equal(plot.budget.meanPerHour,0.5)
 })
@@ -152,9 +169,9 @@ test('coupon caption keeps the gold depletion time, separate from the green proj
   const depletionAt=new Date(2026,11,16,23,0).getTime()
   const render=budget=>caption({budget,cutoffLabel:'券到期',guide:[[hour,1],[2*hour,3]],
     rate:[[[hour,3]]],projection:{end:depletionAt-hour}},hour).slice(1)
-  assert.deepEqual(render({meanPerHour:2,depletionAt,targetAt:depletionAt+hour}),['预测均速 2.0','预计 12-16 23:00 耗尽'])
-  assert.deepEqual(render({meanPerHour:2}),['预测均速 2.0'])
-  assert.deepEqual(render({meanPerHour:2,depletionAt,targetAt:depletionAt-hour,adviceActive:true}),['建议均速 2.0'])
+  assert.deepEqual(render({meanPerHour:2,depletionAt,targetAt:depletionAt+hour}),['预测 2.0 % / h','预计 12-16 23:00 耗尽'])
+  assert.deepEqual(render({meanPerHour:2}),['预测 2.0 % / h'])
+  assert.deepEqual(render({meanPerHour:2,depletionAt,targetAt:depletionAt-hour,adviceActive:true}),['预测 2.0 % / h'])
   assert.equal(charts.guidance({depletionAt,targetAt:depletionAt-hour}), '')
   assert.match(charts.guidance({depletionAt,targetAt:depletionAt-hour,adviceActive:true}), /建议.*22:00/)
   assert.deepEqual(render(null),[])
