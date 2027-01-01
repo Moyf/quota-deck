@@ -673,7 +673,91 @@
   save.onclick=()=>refreshLogin({expected:snapshot})
   manage.onclick=()=>refreshLogin({manage:true})
   window.addEventListener('focus',()=>{if(loginSwitch.isConnected&&!draft)void refreshLogin()})
+  // Each selection rebuilds the settings page. Keep the checklist outside
+  // that subtree so mouse and keyboard users can continue selecting.
+  let sourceMenu
+  function edgeSource(item){
+    const row=el('div'),trigger=el('button')
+    row.className='row'
+    trigger.className='rate-mode edge-source'
+    trigger.type='button'
+    trigger.disabled=!item.enabled
+    const checked=item.children.filter(c=>c.checked).map(c=>c.label)
+    const summary=checked.length>1?'已选 '+checked.length+' 个数据源':checked[0]
+    trigger.append(el('span',summary))
+    trigger.title=checked.join('、')
+    trigger.setAttribute('aria-label',item.label+'，'+trigger.title)
+    trigger.setAttribute('aria-expanded',String(!!sourceMenu))
+    row.append(el('span',item.label),trigger)
+    function refresh(){
+      const menu=sourceMenu
+      menu.trigger=trigger
+      const signature=JSON.stringify(item.children.map(c=>[c.key,c.label,c.enabled]))
+      if(menu.signature!==signature){
+        menu.signature=signature
+        const active=document.activeElement.value
+        menu.replaceChildren(...item.children.map(c=>{
+          const label=el('label'),input=el('input')
+          input.type='checkbox'
+          input.value=c.key
+          input.disabled=!c.enabled
+          input.addEventListener('change',()=>send('select',c.key))
+          label.append(el('span',c.label),input)
+          return label
+        }))
+        const inputs=[...menu.querySelectorAll('input')]
+        ;(inputs.find(input=>input.value===active)??inputs[0])?.focus({preventScroll:true})
+      }
+      menu.querySelectorAll('input').forEach((input,i)=>{input.checked=item.children[i].checked})
+      requestAnimationFrame(menu.position)
+    }
+    if(sourceMenu)refresh()
+    trigger.addEventListener('click',()=>{
+      if(sourceMenu)return sourceMenu.close()
+      const menu=sourceMenu=el('div')
+      menu.className='edge-source-menu'
+      menu.setAttribute('role','group')
+      menu.setAttribute('aria-label',item.label)
+      trigger.setAttribute('aria-expanded','true')
+      document.body.append(menu)
+      const controller=new AbortController()
+      const options={capture:true,signal:controller.signal}
+      menu.close=()=>{
+        controller.abort()
+        menu.trigger.setAttribute('aria-expanded','false')
+        sourceMenu=null
+        menu.remove()
+      }
+      menu.position=()=>{
+        if(!menu.isConnected)return
+        if(!menu.trigger.isConnected)return menu.close()
+        const rect=menu.trigger.getBoundingClientRect()
+        const below=innerHeight-rect.bottom-10,above=rect.top-10
+        const up=below<Math.min(240,menu.scrollHeight+2)&&above>below
+        Object.assign(menu.style,{left:rect.left+'px',width:rect.width+'px',
+          top:up?'auto':rect.bottom+4+'px',bottom:up?innerHeight-rect.top+4+'px':'auto',
+          maxHeight:Math.min(260,up?above:below)+'px'})
+      }
+      const outside=e=>{if(!menu.contains(e.target)&&!menu.trigger.contains(e.target))menu.close()}
+      window.addEventListener('pointerdown',outside,options)
+      window.addEventListener('focusin',outside,options)
+      window.addEventListener('resize',menu.position,options)
+      document.querySelector('main').addEventListener('scroll',menu.position,options)
+      window.addEventListener('keydown',e=>{
+        if(e.key==='Escape'){
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          menu.close()
+          menu.trigger.focus({preventScroll:true})
+        }
+      },options)
+      refresh()
+      menu.position()
+    })
+    return row
+  }
   window.settings={
+    edgeSource,
     providerId,providerGear,providerPage,
     percentTemplates(templates){
       const row=el('div'),fields=el('div')

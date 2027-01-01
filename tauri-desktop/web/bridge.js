@@ -39,7 +39,8 @@
       remaining:templateText(saved.percentTemplates?.remaining)
     },
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
-    edgeSource:typeof saved.edgeSource==='string'&&/^[a-z][a-z0-9-]{0,39}:[a-zA-Z_]{1,32}$/.test(saved.edgeSource)?saved.edgeSource:'auto',
+    edgeSources:[...new Set((Array.isArray(saved.edgeSources)?saved.edgeSources:[saved.edgeSource])
+      .filter(id=>typeof id==='string'&&/^[a-z][a-z0-9-]{0,39}:[a-zA-Z0-9_-]{1,32}$/.test(id)))],
     // The original switch paired left with bottom and right with top.
     edgeLeft:typeof saved.edgeLeft==='boolean'?saved.edgeLeft:saved.edgeReverse===true,
     edgeBottom:typeof saved.edgeBottom==='boolean'?saved.edgeBottom:saved.edgeReverse===true,
@@ -194,7 +195,7 @@
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       earlyResets:early.serialize(),
       percentTemplates:state.percentTemplates,
-      edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,edgeSource:state.edgeSource,
+      edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,edgeSources:state.edgeSources,
       edgeLeft:state.edgeLeft,edgeBottom:state.edgeBottom,edgePower:state.edgePower,
       showWeekNav:state.showWeekNav,showWeekEndpoint:state.showWeekEndpoint,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
@@ -221,9 +222,11 @@
     result.preferences.order=result.preferences.order.filter(id=>active.has(id))
     result.preferences.visible=result.preferences.visible.filter(id=>active.has(id))
     if(!result.preferences.visible.length)result.preferences.visible=['codex']
+    result.edgeReadings=window.quotaEdgeOptions(result,knownSources).filter(option=>option.checked)
     return result
   }
   function emit() {
+    if(state.edgeAutoHide && configuredLanes!=null && configuredLanes!==edgeLanes())void dock('configure')
     const notices=[state.settingsNotice,state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
     note.hidden = !notices.length
     note.textContent = notices.join(' · ')
@@ -456,10 +459,15 @@
     if (toggledChart || changedPlot) updatePlots(toggledChart && !changedPlot)
     emit()
   }
-  // Keep a short standard length intact when the power tube needs more room.
+  // Stack visible readings across the short axis. Auto and single mode share one lane.
+  let configuredLanes
+  const edgeLanes = () => Math.max(1,window.quotaEdgeOptions(state,knownSources).filter(item=>item.checked).length)
   const edgeMin = () => state.edgePower ? 112 : 80
   const edgeLength = () => Math.max(edgeMin(), state.edgeLength)
-  const requestDock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
+  const requestDock = action=>{
+    configuredLanes=edgeLanes()
+    return invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength(),lanes:configuredLanes})
+  }
   const dock = action=>requestDock(action)
     .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
   function lock(enabled) {
@@ -568,7 +576,12 @@
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
-      setEdgeSource(id){state.edgeSource=id;persisted();emit()},
+      toggleEdgeSource(id){
+        state.edgeSources=id==='auto'?[]:state.edgeSources.includes(id)
+          ?state.edgeSources.filter(key=>key!==id):[...state.edgeSources,id]
+        persisted()
+        emit()
+      },
       weeklyView,weeklyReport,displayOption,hasSnapshot,early,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},

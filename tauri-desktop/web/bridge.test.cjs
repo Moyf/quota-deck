@@ -832,7 +832,7 @@ test('rate forecast dropdown follows the saved mode and dispatches the existing 
   const controls=script.slice(script.indexOf('function controls('),script.indexOf('function general('))
   const rendered=[]
   vm.runInNewContext(controls+'\ncontrols(panel,items)',{
-    model:{ranges:{}},panel:{append:key=>rendered.push(key)},api:{rateMode:item=>item.id},
+    model:{ranges:{}},panel:{append:key=>rendered.push(key)},api:{rateMode:item=>item.id,edgeSource:item=>item.id},
     items:['rateMode','weekStart','edgeSource','edgeTheme'].map(id=>({id,children:[]}))
   })
   assert.deepEqual(rendered,['rateMode','weekStart','edgeSource','edgeTheme'])
@@ -1719,10 +1719,10 @@ test('edge source pins a visible supplier window by ID without making requests',
   const menu=selector(app)
   assert.deepEqual(menu.children.map(x=>x.label),['自动','OpenAI Codex（5 小时）','OpenAI Codex（周额度）','Example（余额）'])
   const before=app.calls.length
-  const input=app.settings.rateMode(menu).children[1]
-  input.value='edgeSource:wallet:primary'
-  input.events.change()
-  assert.equal((await app.bridge.state()).edgeSource,'wallet:primary')
+  assert.ok(menu.children.every(item=>item.type==='checkbox'))
+  app.settings.select('edgeSource:wallet:primary')
+  assert.deepEqual((await app.bridge.state()).edgeSources,['wallet:primary'])
+  assert.equal(app.settings.edgeSource(selector(app)).children[1].title,'Example（余额）')
   assert.deepEqual(selector(app).children.map(x=>x.id),menu.children.map(x=>x.id))
   app.bridge.preferences({order:['wallet','glm','codex']})
   assert.deepEqual(selector(app).children.map(x=>x.label),['自动','Example（余额）','OpenAI Codex（5 小时）','OpenAI Codex（周额度）'])
@@ -1735,6 +1735,40 @@ test('edge source pins a visible supplier window by ID without making requests',
   next.settings.select('visible-wallet')
   assert.equal(selector(next).children.find(x=>x.checked).id,'auto')
   assert.ok(!selector(next).children.some(x=>x.id==='wallet:primary'))
+  next.settings.select('visible-wallet')
+  next.settings.select('edgeSource:codex:secondary_window')
+  const multi=mock(respond,storage)
+  await multi.events.get('DOMContentLoaded')()
+  assert.deepEqual(Array.from((await multi.bridge.state()).edgeReadings,x=>x.label),['Renamed（余额）','OpenAI Codex（周额度）'])
+  multi.settings.select('edgeSource:auto')
+  assert.equal((await multi.bridge.state()).edgeReadings.length,0)
+})
+
+test('legacy edge pin migrates and stacked readings keep the configured length in window order',async()=>{
+  const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({
+    edgeSource:'codex:secondary_window',edgeLength:100
+  })]])
+  const app=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources'||name==='codex_charts')return []
+    if(name==='refresh')return {providers:{codex:{data:{windows:[
+      {id:'primary_window',periodMs:5*HOUR,usedPercent:20},
+      {id:'secondary_window',periodMs:168*HOUR,usedPercent:70}]}}}}
+    if(name!=='dock_widget')assert.fail(name)
+  },storage)
+  await app.events.get('DOMContentLoaded')()
+  await app.bridge.onDock(()=>{})
+  const select=slot=>app.settings.select('edgeSource:codex:'+slot)
+  const fields=async()=>Array.from((await app.bridge.state()).edgeReadings,x=>x.caption)
+  assert.deepEqual(await fields(),['Codex 周'])
+  select('primary_window')
+  assert.deepEqual(await fields(),['Codex 5h','Codex 周'])
+  select('secondary_window')
+  assert.deepEqual(await fields(),['Codex 5h'])
+  select('primary_window')
+  assert.deepEqual(await fields(),[])
+  assert.deepEqual(app.calls.filter(([name])=>name==='dock_widget').map(([,args])=>[args.length,args.lanes]),
+    [[100,1],[100,2],[100,1]])
 })
 
 test('edge source switches the readout, meter and coupon timer together',()=>{
@@ -1756,7 +1790,7 @@ test('edge source switches the readout, meter and coupon timer together',()=>{
     window:{quotaCreditTimer(_,data){credits=data?.credits},quotaPowerMeter(_,n){used=n}}}
   const update=vm.runInNewContext([fn('prefs'),fn('displayPercent'),fn('updateEdgeTab'),'updateEdgeTab'].join('\n'),context)
   const show=key=>{
-    state.edgeSource=key
+    state.edgeReadings=key==='auto'?[]:[{id:key}]
     update()
     return [value.textContent,used,credits]
   }
@@ -1773,6 +1807,42 @@ test('edge source switches the readout, meter and coupon timer together',()=>{
   assert.deepEqual(show('wallet:primary'),['—',null,undefined])
   state.preferences.visible=['codex']
   assert.deepEqual(show('wallet:primary'),['42%',42,1])
+})
+
+test('simultaneous edge readings keep independent meters and one Codex timer',()=>{
+  const state={preferences:{order:['wallet','codex'],visible:['wallet','codex'],showRemaining:true},
+    edgePower:true,extraProviders:[{id:'wallet',prepaid:{unit:'核时'},display:{decimals:0}}],
+    providers:{wallet:{data:{windows:[{id:'primary',balance:12,used:8,total:20}]}},
+      codex:{data:{credits:1,windows:[{id:'week',usedPercent:93},{id:'short',usedPercent:24}]}}},
+    edgeReadings:[{id:'wallet:primary',caption:'模拟'},{id:'codex:week',caption:'周'},{id:'codex:short',caption:'5h'}]}
+  const el=(_,cls)=>({cls,children:[],dataset:{},style:{setProperty(k,v){this[k]=v}},
+    append(...nodes){for(const n of nodes){this.children.push(n);n.remove=()=>this.children.splice(this.children.indexOf(n),1)}},
+    replaceChildren(){this.children=[]},
+    querySelectorAll(s){return this.children.filter(c=>'.'+c.cls===s)},
+    querySelector(s){return this.querySelectorAll(s)[0]}})
+  const edgeTab=el()
+  edgeTab.append(el('span','edge-meter'),el('span','edge-label'),el('strong','edge-value'))
+  const timers=[],window={quotaCreditTimer(_,data,now,caption,holder){timers.push([data?.credits,holder])},quotaPowerMeter(node,v){node.used=v}}
+  const source=read('dist/renderer.js')
+  const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
+  const update=vm.runInNewContext([fn('prefs'),fn('displayPercent'),fn('updateEdgeTab'),'updateEdgeTab'].join('\n'),
+    {window,state,edgeTab,el,document:{body:{dataset:{dock:'top'}}},format:require('../../desktop/quota-format.js')})
+  update()
+  const parts=edgeTab.querySelectorAll('.edge-reading')
+  assert.deepEqual(parts.map(p=>p.querySelector('.edge-value').textContent),['12 核时','7%','76%'])
+  assert.deepEqual(parts.map(p=>p.querySelector('.edge-meter').used),[40,93,24])
+  assert.equal(parts[0].style['--edge-percent'],'60%')
+  assert.equal(edgeTab.style['--edge-lanes'],3)
+  assert.equal(parts[1].dataset.level,'red')
+  assert.deepEqual(timers,[[1,parts[1]]])
+  delete state.providers.wallet
+  update()
+  assert.equal(parts[0].querySelector('.edge-value').textContent,'—')
+  assert.equal(parts[2].querySelector('.edge-value').textContent,'76%')
+  state.edgeReadings=state.edgeReadings.slice(-1)
+  update()
+  assert.equal(edgeTab.querySelectorAll('.edge-reading').length,0)
+  assert.equal(edgeTab.querySelector('.edge-value').textContent,'76%')
 })
 
 test('the mini tab anchors the displayed metric to the selected side in both themes',()=>{
