@@ -228,28 +228,41 @@ window.quotaCharts = (() => {
     return budget.nearLimit ? '预计接近截止时用完' : ''
   }
 
+  function paceItem(text, withUnit = false) {
+    const item = document.createElement('span')
+    item.textContent = text
+    if (withUnit) {
+      const unit = document.createElement('span')
+      unit.className = 'pace-unit'
+      unit.textContent = ' % / h'
+      item.append(unit)
+    }
+    return item
+  }
+
   function pace(caption, series, now, freshness, points = series.guide) {
     const latest = series.rate.at(-1)?.at(-1)
     const live = latest && now >= latest[0] && now - latest[0] <= freshness
-    const title = caption.firstElementChild
-    title.className = 'actual-pace'
-    title.textContent = '实测 ' + (live ? latest[1].toFixed(1) : '—')
-    if (!points || points.length < 2) return
-    function append(text) {
-      const target = document.createElement('span')
-      target.className = 'target-pace'
-      target.textContent = text
-      title.append(target)
-    }
-    if (series.guideMode === 'flat' || series.guideMode === 'advanced') {
-      append('推荐 ' + rateAt(points, now).toFixed(1))
-      return
-    }
+    const recommended = series.guideMode === 'flat' || series.guideMode === 'advanced'
     const b = series.budget
     const average = series.guideMode === 'mean'
-    const rate = average ? series.forecastRate : b?.meanPerHour ?? series.clippedMean
-    if (!Number.isFinite(rate)) return
-    append((b?.adviceActive ? '建议均速 ' : '预测均速 ') + rate.toFixed(1))
+    let rate
+    if (points?.length >= 2) {
+      rate = recommended ? rateAt(points, now) : average ? series.forecastRate : b?.meanPerHour ?? series.clippedMean
+    }
+    const hasReference = Number.isFinite(rate)
+    const title = caption.firstElementChild
+    title.className = 'actual-pace'
+    const actual = live ? '实测 ' + latest[1].toFixed(1) : '实测 —'
+    title.replaceChildren(paceItem(actual, live && !hasReference))
+    if (!hasReference) return
+    function append(text, withUnit = false) {
+      const target = paceItem(text, withUnit)
+      target.className = 'target-pace'
+      title.append(target)
+    }
+    append((recommended ? '推荐 ' : '预测 ') + rate.toFixed(1), true)
+    if (recommended) return
     const hint = average
       ? guidance({depletionAt:series.projection?.depleted ? series.projection.end : null, targetAt:series.end})
       : guidance(b)

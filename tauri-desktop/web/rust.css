@@ -291,9 +291,12 @@ body[data-theme='light'] #early-editor {color-scheme:light}
 .week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
 .week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
 .week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
-.actual-pace {color:#74b5ff}
-.target-pace {color:#e5bd72;margin-inline-start:7px}
-.target-pace + .target-pace {display:inline-block;white-space:nowrap}
+.actual-pace {
+  color:#74b5ff;display:flex;flex:1 1 min-content;flex-wrap:wrap;
+  column-gap:7px;align-items:baseline;white-space:nowrap
+}
+.target-pace {color:#e5bd72}
+.pace-unit {color:var(--muted)}
 body[data-theme=light] .actual-pace {color:#1564ad}
 body[data-theme=light] .target-pace {color:#936115}
 .chart-caption {align-items:baseline;flex-wrap:wrap}
