@@ -306,7 +306,23 @@ test('weekly heading arrows flank the label and disable at the history limits',(
   assert.deepEqual(calls,[1,-1,1,-1,-1,1])
 })
 
-test('only a plain cycle start exactly at the time axis origin loses its marker and hit target',()=>{
+test('the weekly origin shows only its inferred start, including in the shortened view',()=>{
+  const start = new Date(2026,11,15,8,7,23).getTime()
+  const series = {start,end:start+week,weekOffset:0,guide:[],
+    resets:[{kind:'restored',t:start-7*60000,from:23,to:100}],
+    cycleMarkers:[{kind:'cycleStarted',t:start}]}
+  for(const view of [series,charts.until(series,start+hour)]){
+    const nodes=[]
+    charts.balanceEvents({append:m=>nodes.push(m)},view,t=>(t-start)/week*1000,()=>0,
+      ()=>({style:{},dataset:{},classList:new Set(),setAttribute(k,v){this[k]=v}}))
+    assert.equal(nodes.length,1)
+    assert.equal(nodes[0].style.left,'0%')
+    assert.equal(nodes[0].tabIndex,0)
+    assert.equal(nodes[0]['aria-label'],'12-15 08:07:23 启动新周期（推算）\n首次调用后开始计时')
+  }
+})
+
+test('the short window still hides a plain cycle start exactly at the time axis origin',()=>{
   const start=Date.UTC(2026,11,15)
   function render(kind,t,plotAt=t){
     const nodes=[]
@@ -343,7 +359,7 @@ test('confirmed cycle markers use official boundary time without inventing balan
 
 test('a recovery and inferred start share one accessible marker only while their hit boxes overlap',()=>{
   const t = new Date(2026,11,15,7,26).getTime()
-  function render(minutes, kind='inCycleReset', from=73, lang='zh-CN', to=100) {
+  function render(minutes, kind='inCycleReset', from=73, lang='zh-CN', to=100, previous=false) {
     let resize
     class ResizeObserver {
       constructor(callback) { resize = width => callback([{contentRect:{width,height:52}}]) }
@@ -353,9 +369,10 @@ test('a recovery and inferred start share one accessible marker only while their
     const browser = {QuotaFormat:window.QuotaFormat,document}
     vm.runInNewContext(fs.readFileSync(path.join(__dirname,'chart-view.js'),'utf8'),{window:browser,document,ResizeObserver})
     const nodes = []
-    browser.quotaCharts.balanceEvents({append:m=>nodes.push(m)}, {start:t-hour,end:t-hour+week,
+    const end = previous ? t+minutes*60000 : t-hour+week
+    browser.quotaCharts.balanceEvents({append:m=>nodes.push(m)}, {start:end-week,end,weekOffset:previous?1:null,
       resets:[{kind,t,from,to}], cycleMarkers:[{kind:'cycleStarted',t:t+minutes*60000}]},
-      at => (at-t+hour)/week*1000, v=>97-.94*v, ()=>({style:{},dataset:{},
+      at => (at-end+week)/week*1000, v=>97-.94*v, ()=>({style:{},dataset:{},
         classList:{add(){},toggle(k,on){this[k]=on}},setAttribute(k,v){this[k]=v}}))
     resize?.(360)
     return {nodes,resize}
@@ -377,4 +394,8 @@ test('a recovery and inferred start share one accessible marker only while their
   assert.match(render(29,'restored',null).nodes[1].dataset.tooltip,/— → 100%\n/)
   assert.match(render(29,'restored',84,'en').nodes[1].dataset.tooltip,/Reset observed\n84% → 100% \(\+16%\)\n\n.*New cycle starts \(estimated\)/)
   assert.equal(render(0).nodes[0].hidden,true)
+  const [start,refill] = render(7,'inCycleReset',20,'zh-CN',100,true).nodes
+  assert.equal(start.style.left,'100%')
+  assert.equal(start.hidden,true)
+  assert.equal(refill['aria-label'],'12-15 07:26:00 观测到重置\n20% → 100%（+80%）\n\n12-15 07:33:00 启动新周期（推算）\n首次调用后开始计时')
 })

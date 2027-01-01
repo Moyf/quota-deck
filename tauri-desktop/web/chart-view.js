@@ -338,6 +338,10 @@ window.quotaCharts = (() => {
   function balanceEvents(plot, series, px, py, el) {
     const events = []
     const english = /^en/i.test(window.document?.documentElement.lang)
+    const weekly = Number.isInteger(series.weekOffset)
+    const stamp = format.formatDateTime
+    const seconds = time => stamp(time) + ':' + String(new Date(time).getSeconds()).padStart(2, '0')
+    const eventTime = weekly ? seconds : stamp
     const inferred = english ? 'New cycle starts (estimated)\nTiming begins after the first request' :
       '启动新周期（推算）\n首次调用后开始计时'
     const labels = english ? {scheduled:'Scheduled reset', earlyCycle:'Early cycle', newCycle:'New cycle',
@@ -346,7 +350,7 @@ window.quotaCharts = (() => {
     const confirmed = new Map()
     for (const {kind, t, endedAt, plotAt = t} of series.cycleMarkers || []) {
       if (plotAt < series.start || plotAt > series.end) continue
-      if (kind === 'cycleStarted' && t === series.start) continue
+      if (!weekly && kind === 'cycleStarted' && t === series.start) continue
       const label = (english ? {cycleEnded:'Previous cycle ends', cycleStarted:inferred,
         cycleHandoff:'Previous cycle ends / ' + inferred, cycleStartedEarly:'In-cycle reset / ' + inferred} :
         {cycleEnded:'旧周期结束', cycleStarted:inferred,
@@ -363,13 +367,11 @@ window.quotaCharts = (() => {
       marker.style.top = '0%'
       marker.style.height = '0%'
       marker.classList.add('event-cycle')
-      const stamp = format.formatDateTime
-      const precise = time => stamp(time) + ':' +
-        String(new Date(time).getSeconds()).padStart(2, '0') + '.' +
+      const precise = time => seconds(time) + '.' +
         String(new Date(time).getMilliseconds()).padStart(3, '0')
       marker.dataset.tooltip = endedAt !== undefined && endedAt !== t
         ? precise(endedAt) + (english ? ' · Previous cycle ends\n' : ' · 旧周期结束\n') + precise(t) + ' ' + inferred
-        : stamp(t) + (kind === 'cycleStarted' ? ' ' : ' · ') + labels.join(english ? ' / ' : '／')
+        : eventTime(t) + (kind === 'cycleStarted' ? ' ' : ' · ') + labels.join(english ? ' / ' : '／')
       marker.setAttribute('aria-label', marker.dataset.tooltip)
       marker.setAttribute('role', 'img')
       marker.tabIndex = 0
@@ -390,11 +392,10 @@ window.quotaCharts = (() => {
       marker.style.height = (gap || !known ? 0 : Math.max(0, py(from) - y)) + '%'
       if (gap) marker.classList.add('event-gap')
       if (kind === 'rise' && delta <= 1) marker.classList.add('event-small')
-      const stamp = format.formatDateTime
       const observed = english ? ' ' + labels[kind] : ' 观测到' + labels[kind]
       const when = gap && Number.isFinite(fromTime)
-        ? stamp(fromTime) + (english ? ' to ' : ' 至 ') + stamp(t) + (english ? ' · Data gap' : ' 期间缺测')
-        : stamp(t) + observed
+        ? eventTime(fromTime) + (english ? ' to ' : ' 至 ') + eventTime(t) + (english ? ' · Data gap' : ' 期间缺测')
+        : eventTime(t) + observed
       const detail = gap ? labels[kind] + ' · ' : ''
       const gain = delta < 0.01 ? '<0.01' : format.formatNumber(delta)
       const change = delta <= 0 ? '' : english ? ' (+' + gain + '%)' : '（+' + gain + '%）'

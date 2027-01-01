@@ -85,7 +85,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
             let cycle_markers: Vec<_> = markers.iter().map(|event| {
                 if let CycleMarker::Handoff { started_at, ended_at } = *event {
                     return json!({"kind":"cycleHandoff","t":started_at,"endedAt":ended_at,
-                        "plotAt":event.time().max(span.start)});
+                        "plotAt":event.time().clamp(span.start, span.end)});
                 }
                 let kind = match event {
                     CycleMarker::Started { .. } => "cycleStarted",
@@ -94,8 +94,8 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                     CycleMarker::Handoff { .. } => unreachable!(),
                 };
                 let at = event.time();
-                if at < span.start {
-                    json!({"kind":kind,"t":at,"plotAt":span.start})
+                if at < span.start || at > span.end {
+                    json!({"kind":kind,"t":at,"plotAt":at.clamp(span.start, span.end)})
                 } else {
                     json!({"kind":kind,"t":at})
                 }
@@ -373,6 +373,51 @@ mod tests {
         assert_eq!(past_reset[1]["balance"], out[1]["balance"]);
         assert_eq!(past_reset[1]["end"], now + WEEK);
         assert!(past_reset[1]["recommended"].is_null());
+    }
+
+    #[test]
+    fn weekly_refill_and_delayed_start_straddle_the_week_boundary() {
+        let start = 3 * WEEK;
+        let minute = 60_000;
+        let refill = start - 7 * minute;
+        let due = start + WEEK / 2;
+        let data = |reset: u64, used: u64| json!({"windows":[{
+            "id":"secondary_window","label":"Week","periodMs":WEEK,
+            "resetAt":reset,"usedPercent":used
+        }]});
+        let row = |time: u64, reset, used| json!({
+            "provider":"codex","timestampMs":time,"sampleIntervalMs":minute,
+            "data":data(reset, used)
+        });
+        let mut rows = vec![row(refill - 2 * minute, due, 79), row(refill - minute, due, 80)];
+        for i in 0..7 {
+            let t = refill + i * minute;
+            rows.push(row(t, t + WEEK + 5_700, 0));
+        }
+        rows.push(row(start + 300, start + WEEK, 0));
+        let now = start + minute;
+        // A one-second deadline correction must not hide either edge.
+        for (end, used) in [(start + WEEK, 0), (start + WEEK - 1_000, 0), (start + WEEK, 3)] {
+            let mut history = rows.clone();
+            history.push(row(now, end, used));
+            let input = Dataset::codex(&json!({
+                "providers":{"codex":{"dataAt":now,"data":data(end, used)}}, "history":history
+            }));
+            let chart = |offset| codex(&input, Mode::Off, offset, now, 1, Default::default(), 20).remove(0);
+            let previous = chart(1);
+            assert_eq!(previous["resets"], json!([{
+                "kind":"inCycleReset","t":refill,"fromTime":refill-minute,
+                "from":20.0,"to":100.0,"gap":false,"due":null
+            }]));
+            let marker = previous["cycleMarkers"].as_array().unwrap().last().unwrap();
+            assert_eq!(marker["t"], start);
+            assert_eq!(marker["plotAt"].as_u64().unwrap_or(start), end - WEEK);
+            let current = chart(0);
+            assert_eq!(current["start"], end - WEEK);
+            assert_eq!(current["resets"], json!([]));
+            assert_eq!(current["cycleMarkers"], json!([{"kind":"cycleStarted","t":start}]));
+            assert_eq!(current["balance"][0][0][0], start + 300);
+        }
     }
 
     #[test]
