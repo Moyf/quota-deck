@@ -631,22 +631,13 @@ function updateCardBody(card, provider, now) {
         codex: true, daily: prefs().codexDaily, creditExpiries: expiries,
         series: state.charts?.find(series => series.id === win.id)
       }))
-    if (Number.isFinite(data.credits)) {
+    if (Number.isFinite(data.credits) && data.credits > 0) {
       // 左侧是最近一张可用券的到期提示，右侧是总数；只有总数可悬浮或聚焦查看各券到期日。
       const line = el('div', 'quota-line credit-line')
       const count = el('span', 'value', `余 ${data.credits} 张可用`)
-      line.append(
-        el(
-          'span',
-          'name',
-          data.credits > 0 ? format.creditExpiryLabel(expiries) : '重置券'
-        ),
-        count
-      )
-      if (data.credits > 0) {
-        count.tabIndex = 0
-        count.dataset.tooltip = format.creditExpiryTooltip(data.credits, expiries)
-      }
+      line.append(el('span', 'name', format.creditExpiryLabel(expiries)), count)
+      count.tabIndex = 0
+      count.dataset.tooltip = format.creditExpiryTooltip(data.credits, expiries)
       body.append(line)
     }
   } else {

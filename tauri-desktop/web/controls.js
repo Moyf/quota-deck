@@ -17,17 +17,47 @@ window.quotaControls = function (host) {
   const choose=(id,label,values)=>group(id,label,radios(id,values,s.preferences[id],v=>patch({[id]:v})))
   const named=items=>Object.fromEntries(Object.entries(items).map(([id,p])=>[id,p.label]))
   const p=s.preferences, mode=host.mode, tuning=host.tuning
+  const icons={left:'◧',right:'◨',top:'⬒',bottom:'⬓'}
   function edgeDirection(){
     const metric=p.showRemaining?'余量':'用量'
-    const sides={
-      forward:{label:metric+'靠上 / 靠右',symbols:'⬒ / ◨'},
-      reverse:{label:metric+'靠下 / 靠左',symbols:'⬓ / ◧'}
-    }
-    const options=radios('edgeDirection',named(sides),s.edgeReverse?'reverse':'forward',
-      id=>host.displayOption('edgeReverse',id==='reverse'))
-    return group('edgeDirection','进度条方向',options.map(item=>({...item,symbols:sides[item.id].symbols})))
+    const axis=(key,label,values,selected,change)=>group(key,label,
+      radios(key,values,selected,change).map(option=>({...option,symbols:icons[option.id]})))
+    return group('edgeDirection','进度条方向',[
+      axis('edgeHorizontal','横向进度条',{left:metric+'靠左',right:metric+'靠右'},
+        s.edgeLeft?'left':'right',id=>host.displayOption('edgeLeft',id==='left')),
+      axis('edgeVertical','竖向进度条',{top:metric+'靠上',bottom:metric+'靠下'},
+        s.edgeBottom?'bottom':'top',id=>host.displayOption('edgeBottom',id==='bottom'))
+    ])
   }
   const ids=[['glm','GLM Coding Plan'],['codex','OpenAI Codex'],...host.sources.map(x=>[x.id,x.name])]
+  function edgeSource(){
+    const choices={auto:'自动'}
+    for(const id of p.order){
+      if(!p.visible.includes(id))continue
+      const source=host.sources.find(x=>x.id===id)
+      const name=id==='codex'?'OpenAI Codex':id==='glm'?'GLM Coding Plan':source?.name
+      if(!name)continue
+      const data=s.providers[id]?.data
+      const slots=id==='glm'
+        ? ['tokenWindow','weeklyWindow'].filter(key=>data?.[key]).map(key=>({id:key}))
+        : source?.viewSlots??data?.windows??[]
+      for(const slot of slots){
+        if(!slot.id)continue
+        const reading=data?.windows?.find(w=>w.id===slot.id)??data?.[slot.id]
+        const label=slot.id==='primary'&&source?.prepaid?'余额':
+          source&&slot.label?slot.label:
+          reading?.periodMs===7*86400000||slot.id==='weeklyWindow'?'周额度':
+          reading?.periodMs===5*3600000||slot.id==='tokenWindow'?'5 小时':
+          slot.label||'额度'
+        choices[id+':'+slot.id]=name+'（'+label+'）'
+      }
+      // Preserve the pinned window across temporary failures and reconnects.
+      if(s.edgeSource.startsWith(id+':')&&!Object.hasOwn(choices,s.edgeSource))
+        choices[s.edgeSource]=name+'（暂无数据）'
+    }
+    const selected=Object.hasOwn(choices,s.edgeSource)?s.edgeSource:'auto'
+    return group('edgeSource','选择数据源',radios('edgeSource',choices,selected,host.setEdgeSource))
+  }
   const testConnection=source=>{
     const pending=host.testing.has(source.id)
     const label=s.observer?'请在采集端测试连接':pending?'测试中…':'测试连接'
@@ -126,7 +156,9 @@ window.quotaControls = function (host) {
       })
     ]),
     group('appearance','外观',[choose('theme','主题',THEMES),choose('fontSize','字号',named(FONT_SIZES)),choose('cardOpacity','卡片不透明度',named(CARD_OPACITIES)),
-      group('barMode','额度进度条',radios('barMode',{used:'用量模式',remaining:'余量模式'},p.showRemaining?'remaining':'used',mode=>patch({showRemaining:mode==='remaining'})))]),
+      group('barMode','额度进度条',radios('barMode',{used:'用量模式',remaining:'余量模式'},
+        p.showRemaining?'remaining':'used',mode=>patch({showRemaining:mode==='remaining'}))
+        .map(option=>({...option,trailingIcon:option.id==='used'?icons.left:icons.right})))]),
     group('balanceChart','余额趋势图',[
       ...radios('balanceChart',CHART_HEIGHTS,p.balanceChart,balanceChart=>patch({balanceChart})),toggle('showForecast','余额预测线'),
       check('backfill','回溯到 100%',s.balanceBackfill,()=>host.displayOption('balanceBackfill',!s.balanceBackfill))
@@ -147,9 +179,10 @@ window.quotaControls = function (host) {
     group('edge','贴边模式',[
       check('edgeAutoHide','启用',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
       ...(s.edgeAutoHide?[
-        edgeDirection(),
+        edgeSource(),
         group('edgeTheme','贴边条主题',radios('edgeTheme',{standard:'标准',power:'红警电量管'},
           s.edgePower?'power':'standard',id=>host.displayOption('edgePower',id==='power'))),
+        edgeDirection(),
         {id:'edgeLength',label:'贴边条长度',settingsOnly:true}
       ]:[])
     ]),

@@ -39,7 +39,11 @@
       remaining:templateText(saved.percentTemplates?.remaining)
     },
     edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
-    edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
+    edgeSource:typeof saved.edgeSource==='string'&&/^[a-z][a-z0-9-]{0,39}:[a-zA-Z_]{1,32}$/.test(saved.edgeSource)?saved.edgeSource:'auto',
+    // The original switch paired left with bottom and right with top.
+    edgeLeft:typeof saved.edgeLeft==='boolean'?saved.edgeLeft:saved.edgeReverse===true,
+    edgeBottom:typeof saved.edgeBottom==='boolean'?saved.edgeBottom:saved.edgeReverse===true,
+    edgePower:saved.edgePower===true,
     weeklyDepth:0, previewNextWeek:false,
     showWeekNav:saved.showWeekNav===true, showWeekEndpoint:saved.showWeekEndpoint===true,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
@@ -190,8 +194,8 @@
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       earlyResets:early.serialize(),
       percentTemplates:state.percentTemplates,
-      edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
-      edgeReverse:state.edgeReverse,edgePower:state.edgePower,
+      edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,edgeSource:state.edgeSource,
+      edgeLeft:state.edgeLeft,edgeBottom:state.edgeBottom,edgePower:state.edgePower,
       showWeekNav:state.showWeekNav,showWeekEndpoint:state.showWeekEndpoint,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
@@ -537,7 +541,7 @@
     } else emit()
   }
   function displayOption(key,value) {
-    if(!['showWeekNav','showWeekEndpoint','balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
+    if(!['showWeekNav','showWeekEndpoint','balanceBackfill','floatingFooter','edgeAutoHide','edgeLeft','edgeBottom','edgePower'].includes(key))return
     const before=edgeLength()
     state[key]=value===true
     if(key==='showWeekNav' && !state.showWeekNav) {
@@ -564,6 +568,7 @@
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
       edgeLength:edgeLength(),edgeMin:edgeMin(),
+      setEdgeSource(id){state.edgeSource=id;persisted();emit()},
       weeklyView,weeklyReport,displayOption,hasSnapshot,early,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},

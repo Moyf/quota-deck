@@ -172,7 +172,6 @@ window.quotaPrepaid = (() => {
         const value=el('span','chart-value',axis)
         cap.append(label,value)
         const path=(cls,d)=>svg.append(svgEl('path',cls,{d,'vector-effect':'non-scaling-stroke'}))
-        for (const seg of segments.slice(1)) path('prepaid-divider','M'+x(seg.start)*10+' 0V100')
         for (const run of runs) {
           const points=run.map(([at,v])=>(x(at)*10).toFixed(2)+' '+y(v).toFixed(2))
           const d='M'+points.join('L')
@@ -242,6 +241,7 @@ window.quotaPrepaid = (() => {
       if (mean!=null) hint.dataset.tooltip='近 7 天有效采样 '+(h.elapsed/hour).toFixed(1)+' 小时 · 平均 '+amount(mean)+' '+unit+' / h'
       meta.append(el('span','',usage),hint)
       body.append(bar,dates,meta)
+      window.quotaCharts.syncDividers(body,segments,svgEl)
       if (view.daily) window.quotaCharts.fitDates(dates,duration>10*day ? 1.5 : 3.1)
     }
     draw(now)
