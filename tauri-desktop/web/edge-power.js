@@ -3,22 +3,23 @@
 ;(() => {
   // Draw along the time axis. CSS turns the entire instrument, including the
   // original midnight ticks and cursor, to face the selected screen edge.
-  let canvas, ctx
+  const meters = new WeakMap()
   const green = ['#086921','#1fe52d','#a4ff76','#38ff3c','#12bd1e','#075e12']
   const amber = ['#a74904','#ffad09','#fff9a3','#ffe337','#e99408','#893b02']
   const red   = ['#800b09','#ec2113','#ff9180','#ff3820','#c1160b','#6b0906']
   const idle  = ['#1c2226','#323a40','#586169','#414a50','#30373b','#1a1e20']
   const brass = ['#754611','#d99a32','#fff7be','#ffe087','#c58b31','#714413']
-  const rect = (x,y,w,h,color) => {
-    ctx.fillStyle = color
-    ctx.fillRect(x,y,w,h)
-  }
-  function rib(x, width, colors) {
-    // An off-centre reflection and a dark return edge give each lamp a round face.
-    const cuts = [2,3,5,7,9,12,14]
-    colors.forEach((color,i) => rect(x,cuts[i],width,cuts[i+1]-cuts[i],color))
-  }
-  function paint(used) {
+  function paint(canvas,used) {
+    const ctx = canvas.getContext('2d')
+    const rect = (x,y,w,h,color) => {
+      ctx.fillStyle = color
+      ctx.fillRect(x,y,w,h)
+    }
+    function rib(x, width, colors) {
+      // An off-centre reflection and a dark return edge give each lamp a round face.
+      const cuts = [2,3,5,7,9,12,14]
+      colors.forEach((color,i) => rect(x,cuts[i],width,cuts[i+1]-cuts[i],color))
+    }
     const length = canvas.width - 10
     rect(0,0,canvas.width,16,'#0b0c09')
     rect(1,0,canvas.width-2,1,'#937443')
@@ -55,25 +56,26 @@
     }
   }
 
-  let shown = null, target = null, frame
   window.quotaPowerMeter = (meter, used) => {
-    if (!canvas) {
-      canvas = document.createElement('canvas')
-      ctx = canvas.getContext('2d')
+    let gauge = meters.get(meter)
+    if (!gauge) {
+      gauge = {canvas:document.createElement('canvas'),shown:null}
+      meters.set(meter,gauge)
     }
+    const {canvas,shown} = gauge
     const width = meter.clientWidth + 10
     const resized = canvas.width !== width || canvas.height !== 16
     meter.prepend(canvas)
-    if (!resized && used === target) return
-    cancelAnimationFrame(frame)
-    target = used
+    if (!resized && used === gauge.target) return
+    cancelAnimationFrame(gauge.frame)
+    gauge.target = used
     if (resized) {
       canvas.width = width
       canvas.height = 16
     }
     if (resized || shown == null || used == null || matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      shown = used
-      paint(shown)
+      gauge.shown = used
+      paint(canvas,used)
       return
     }
     // Animate readings only. The clock can update its own cursor without
@@ -81,18 +83,18 @@
     const from = shown, start = performance.now()
     function sweep(now) {
       const t = Math.min(1, Math.max(0, (now-start)/420))
-      shown = from + (used-from) * t
-      paint(shown)
-      if (t < 1) frame = requestAnimationFrame(sweep)
+      gauge.shown = from + (used-from) * t
+      paint(canvas,gauge.shown)
+      if (t < 1) gauge.frame = requestAnimationFrame(sweep)
     }
-    frame = requestAnimationFrame(sweep)
+    gauge.frame = requestAnimationFrame(sweep)
   }
 
   // Coupons can outlive this week. Use the nearest future expiry, independent
   // of the chart view. Stop ticking once the tab is hidden.
   let timer, readout
   const two = n => String(n).padStart(2,'0')
-  window.quotaCreditTimer = function update(tab, data, now, caption) {
+  window.quotaCreditTimer = function update(tab, data, now, caption, holder = tab) {
     clearTimeout(timer)
     const dates = data?.credits > 0 && Array.isArray(data.creditExpiries) ? data.creditExpiries : []
     const next = Math.min(...dates.filter(t => Number.isFinite(t) && t > now))
@@ -106,8 +108,8 @@
       readout = document.createElement('span')
       readout.className = 'edge-credit'
       readout.setAttribute('aria-hidden','true')
-      tab.append(readout)
     }
+    if (readout.parentNode !== holder) holder.append(readout)
     const left = next - now
     const days = Math.floor(left / 86400000)
     const seconds = days ? Math.floor(left / 1000) : Math.ceil(left / 1000)
@@ -120,6 +122,6 @@
     readout.textContent = vertical ? parts.join('\n') : days ? parts[0]+parts[1] : [h,m,s].join(':')
     tab.setAttribute('aria-label','重置券还有'+parts.join('')+'到期，'+caption)
     const delay = days ? left % 60000 + 1 : (left-1) % 1000 + 1
-    timer = setTimeout(() => update(tab,data,Date.now(),caption), delay)
+    timer = setTimeout(() => update(tab,data,Date.now(),caption,holder), delay)
   }
 })()

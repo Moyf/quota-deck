@@ -36,14 +36,24 @@ struct Geometry {
     full: Rect,
     tab: Rect,
     logical_length: f64,
+    lanes: u32,
 }
 
-fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) -> Geometry {
+fn geometry(
+    r: Rect,
+    work: Rect,
+    side: &'static str,
+    length: u64,
+    lanes: u32,
+    scale: f64,
+) -> Geometry {
     let px = |n: f64| (n * scale).round() as u32;
     let vertical = matches!(side, "left" | "right");
     let mut full = r.restore(&[(work, (px(290.), px(140.)))]).unwrap_or(r);
-    let width = px(if vertical { 44. } else { length as f64 }).min(work.width);
-    let height = px(if vertical { length as f64 } else { 40. }).min(work.height);
+    // Each meter spans the full configured length. Stack across the short axis.
+    let count = f64::from(lanes.max(1));
+    let width = px(if vertical { 44. * count } else { length as f64 }).min(work.width);
+    let height = px(if vertical { length as f64 } else { 40. * count }).min(work.height);
     let center = |pos: i32, size: u32, extent: u32, min: i32, range: u32| {
         (pos + (size as i32 - extent as i32) / 2).clamp(min, min + (range - extent) as i32)
     };
@@ -76,6 +86,7 @@ fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) ->
     };
     Geometry {
         side,
+        lanes,
         full,
         tab: Rect {
             x,
@@ -98,7 +109,7 @@ fn resized(g: Geometry, live: Rect, work: Rect, length: u64, dpi: f64) -> Option
     {
         return None;
     }
-    Some(geometry(live, work, g.side, length, dpi))
+    Some(geometry(live, work, g.side, length, g.lanes, dpi))
 }
 
 mod hover;
@@ -168,6 +179,7 @@ struct Dock {
     dragging: Option<Rect>,
     attached: Option<Geometry>,
     length: u64,
+    lanes: u32,
     folded: bool,
     hover: Hover,
     reveal: reveal::Reveal,
@@ -368,7 +380,7 @@ impl Dock {
             Some(g) => g.full,
             None => bounds(w)?,
         };
-        let g = geometry(full, area, side, self.length, dpi);
+        let g = geometry(full, area, side, self.length, self.lanes, dpi);
         if self.attached.is_none() {
             place(w, g.full, false)?;
             self.attached = Some(g);
@@ -404,7 +416,7 @@ impl Dock {
                 let p = pointer(w)?;
                 let (area, dpi) = screen(w, Some(p))?;
                 if let Some(side) = snap(r, area, p, dpi) {
-                    let g = geometry(r, area, side, self.length, dpi);
+                    let g = geometry(r, area, side, self.length, self.lanes, dpi);
                     place(w, g.full, false)?;
                     self.dragging = None;
                     self.attached = Some(g);
@@ -531,6 +543,7 @@ pub(crate) fn dock_widget(
     action: String,
     enabled: bool,
     length: Option<u64>,
+    lanes: Option<u32>,
     reveal: Option<u32>,
 ) -> Result<()> {
     if window.label() != "main" {
@@ -556,6 +569,7 @@ pub(crate) fn dock_widget(
     d.length = length
         .filter(|n| (80..=9_007_199_254_740_991).contains(n))
         .ok_or("贴边参数无效")?;
+    d.lanes = lanes.unwrap_or(1).max(1);
     match action.as_str() {
         "configure" if enabled => d.configure(&window)?,
         "configure" | "detach" => d.detach(&window)?,
@@ -645,7 +659,7 @@ mod tests {
     #[test]
     fn manual_resize_survives_fold_reveal_and_length_change_on_each_edge() {
         for side in SIDES {
-            let old = geometry(FULL, AREA, side, 96, 1.5);
+            let old = geometry(FULL, AREA, side, 96, 1, 1.5);
             let live = Rect {
                 width: 710,
                 height: 570,
@@ -654,7 +668,7 @@ mod tests {
             let new = resized(old, live, AREA, 96, 1.5).unwrap();
             assert_eq!((new.full.width, new.full.height), (710, 570));
             assert_eq!(new.side, side);
-            let configured = geometry(new.full, AREA, side, 160, 1.5);
+            let configured = geometry(new.full, AREA, side, 160, 1, 1.5);
             assert_eq!(configured.full, new.full);
             assert_eq!(configured.logical_length, 160.);
             for rect in [new.full, new.tab] {
@@ -705,9 +719,37 @@ mod tests {
         assert_eq!(snap(FULL, AREA, (-700, 440), 1.5), None);
     }
     #[test]
+    fn stacked_meters_grow_inward_without_changing_length_or_expanded_bounds() {
+        for side in SIDES {
+            let one = geometry(FULL, AREA, side, 250, 1, 1.5);
+            let three = geometry(one.full, AREA, side, 250, 3, 1.5);
+            assert_eq!(three.full, one.full);
+            assert_eq!(three.logical_length, 250.);
+            let tab = three.tab;
+            let vertical = matches!(side, "left" | "right");
+            let size = if vertical { (198, 375) } else { (375, 180) };
+            assert_eq!((tab.width, tab.height), size);
+            match side {
+                "left" => assert_eq!(tab.x, AREA.x),
+                "right" => assert_eq!(tab.x + tab.width as i32, 0),
+                "top" => assert_eq!(tab.y, AREA.y),
+                _ => assert_eq!(tab.y + tab.height as i32, 900),
+            }
+            let live = Rect {
+                width: 670,
+                ..three.full
+            };
+            let next = resized(three, live, AREA, 250, 1.5).unwrap();
+            assert_eq!((next.tab.width, next.tab.height), size);
+            let many = geometry(FULL, AREA, side, 250, 100, 1.5);
+            assert!(many.tab.width <= AREA.width && many.tab.height <= AREA.height);
+        }
+    }
+
+    #[test]
     fn tab_is_clamped_but_preferred_length_and_expanded_dimensions_survive() {
         for side in SIDES {
-            let g = geometry(FULL, AREA, side, 1200, 1.5);
+            let g = geometry(FULL, AREA, side, 1200, 1, 1.5);
             assert_eq!((g.full.width, g.full.height), (500, 520));
             let t = g.tab;
             assert!(inside(AREA, (t.x, t.y)));
@@ -738,7 +780,7 @@ mod tests {
                 ),
             }
         }
-        let g = geometry(FULL, AREA, "bottom", 96, 1.25);
+        let g = geometry(FULL, AREA, "bottom", 96, 1, 1.25);
         assert_eq!(g.tab.width, 120);
         assert_eq!(g.logical_length, 96.);
     }
