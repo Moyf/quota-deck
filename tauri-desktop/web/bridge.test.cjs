@@ -828,7 +828,14 @@ test('rate forecast dropdown follows the saved mode and dispatches the existing 
     assert.equal(JSON.parse(storage.get(key)).rateForecastMode,mode)
     assert.equal(picker().children[1].children.find(o=>o.selected).value,control.value)
   }
-  assert.match(read('dist/settings.js'),/item.id === 'rateMode'\) panel.append\(api.rateMode\(item\)\)/)
+  const script=read('dist/settings.js')
+  const controls=script.slice(script.indexOf('function controls('),script.indexOf('function general('))
+  const rendered=[]
+  vm.runInNewContext(controls+'\ncontrols(panel,items)',{
+    model:{ranges:{}},panel:{append:key=>rendered.push(key)},api:{rateMode:item=>item.id},
+    items:['rateMode','weekStart','edgeSource','edgeTheme'].map(id=>({id,children:[]}))
+  })
+  assert.deepEqual(rendered,['rateMode','weekStart','edgeSource','edgeTheme'])
 })
 
 test('mean consumption shares the observed balance rate even with the balance chart hidden',async()=>{
@@ -1386,7 +1393,9 @@ test('edge settings have their own group and a manual auto-hide opt-out survives
     const edge=items.find(i=>i.id==='edge')
     assert.equal(edge.label,'贴边模式')
     assert.equal(edge.children[0].label,'启用')
-    assert.deepEqual(edge.children.map(i=>i.id),['edgeAutoHide','edgeDirection','edgeTheme','edgeLength'])
+    assert.deepEqual(edge.children.map(i=>i.id),['edgeAutoHide','edgeSource','edgeTheme','edgeDirection','edgeLength'])
+    assert.equal(edge.children[1].label,'选择数据源')
+    assert.equal(edge.children[1].children.find(c=>c.checked).label,'自动')
     assert.equal(edge.children[0].checked,true)
     assert.ok(!items.find(i=>i.id==='window').children.some(i=>i.id.startsWith('edge')))
     await bridge.onDock(()=>{})
@@ -1412,6 +1421,8 @@ test('the two percent template fields persist separately without changing modes 
   let model=await settings.read()
   settings.subscribe(next=>{model=next})
   const fields=()=>settings.percentTemplates(model.percentTemplates).children[1].children
+  const modes=model.items.find(item=>item.id==='appearance').children.find(item=>item.id==='barMode').children
+  assert.deepEqual(modes.map(item=>[item.label,item.trailingIcon]),[['用量模式','◧'],['余量模式','◨']])
   const [used,remaining]=fields()
   assert.equal(used.placeholder,'已用 {used} {unit}')
   assert.equal(remaining.placeholder,'余 {remaining} {unit}')
@@ -1438,6 +1449,28 @@ test('the two percent template fields persist separately without changing modes 
   assert.deepEqual((await restart.bridge.state()).percentTemplates,{used:used.value,remaining:''})
 })
 
+test('Codex hides the entire credit row at zero and restores counts and expiry details',()=>{
+  const source=read('dist/renderer.js')
+  const fn=source.slice(source.indexOf('function updateCardBody('),source.indexOf('function updateCard('))
+  const el=(tag,className,textContent)=>({className,textContent,dataset:{},children:[],
+    append(...nodes){this.children.push(...nodes)},replaceChildren(){this.children=[]}})
+  const body=el(),card={dataset:{provider:'codex'},querySelector:()=>body}
+  const render=vm.runInNewContext(fn+'\nupdateCardBody',{
+    el,providerNote:()=>null,format:require('../../desktop/quota-format.js')
+  })
+  const now=Date.now()
+  for(const credits of [2,0,undefined,1,0]){
+    render(card,{data:{credits,creditExpiries:[now+HOUR]}},now)
+    assert.equal(body.children.length,credits>0?1:0)
+    if(credits>0){
+      const [line]=body.children
+      assert.equal(line.className,'quota-line credit-line')
+      assert.equal(line.children[1].textContent,'余 '+credits+' 张可用')
+      assert.match(line.children[1].dataset.tooltip,/重置券到期日期/)
+    }
+  }
+})
+
 test('prepaid range choices are per source, local and independent of reset cycles',async()=>{
   const display={balance:true,rate:true}
   const prepaid={mode:'manual',unit:'核时',total:200}
@@ -1462,12 +1495,18 @@ test('prepaid range choices are per source, local and independent of reset cycle
   assert.equal((await bridge.state()).extraProviders.find(s=>s.id==='wallet').display.decimals,2)
   const decimals=messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='extra')
     .children.find(x=>x.id==='provider-wallet').children.find(o=>o.id==='decimals')
-  const spin=settings.decimalPlaces(decimals).children[1]
+  const [minus,spin,plus]=settings.decimalPlaces(decimals).children[1].children
   assert.equal(spin.type,'number')
   assert.deepEqual([spin.min,spin.max,spin.step,spin.value],['0','6','1','2'])
+  plus.click()
+  assert.equal(spin.value,'3')
+  minus.click()
+  assert.equal(spin.value,'2')
   spin.value='0'
   spin.events.input()
   assert.equal((await bridge.state()).extraProviders.find(s=>s.id==='wallet').display.decimals,0)
+  assert.equal(minus.disabled,true)
+  assert.equal(plus.disabled,false)
   for(const invalid of ['','-1','1.5','7']){
     spin.value=invalid
     spin.events.input()
@@ -1476,6 +1515,8 @@ test('prepaid range choices are per source, local and independent of reset cycle
   }
   spin.value='6'
   spin.events.input()
+  assert.equal(plus.disabled,true)
+  assert.equal(minus.disabled,false)
   assert.ok(ids('wallet').includes('weekStart'))
   settings.select('wallet:weekStart:mon')
   settings.select('wallet:range:around')
@@ -1526,26 +1567,42 @@ test('remaining mode, edge length and native actions are display-only',async()=>
   assert.equal((await bridge.state()).disconnected,true)
 })
 
-test('edge direction symbols and the selected side stay fixed across quota modes',async()=>{
+test('old paired directions initialize both axes and independent edits persist',async()=>{
+  for(const reverse of [false,true]){
+    const storage=new Map([['quota-deck-rust-display-v1',JSON.stringify({edgeReverse:reverse})]])
+    const app=mock(name=>assert.fail(name),storage)
+    const initial=await app.bridge.state()
+    assert.equal(initial.edgeLeft,reverse)
+    assert.equal(initial.edgeBottom,reverse)
+    app.settings.select(reverse?'edgeVertical:top':'edgeVertical:bottom')
+    const restored=await mock(name=>assert.fail(name),storage).bridge.state()
+    assert.equal(restored.edgeLeft,reverse)
+    assert.equal(restored.edgeBottom,!reverse)
+  }
+})
+
+test('edge direction symbols and the selected sides stay fixed across quota modes',async()=>{
   const {settings,bridge,trays}=mock(name=>assert.fail(name))
   let model=await settings.read()
   settings.subscribe(next=>{model=next})
-  for(const reverse of [false,true]){
-    settings.select(reverse?'edgeDirection:reverse':'edgeDirection:forward')
+  for(const left of [false,true])for(const bottom of [false,true]){
+    settings.select(left?'edgeHorizontal:left':'edgeHorizontal:right')
+    settings.select(bottom?'edgeVertical:bottom':'edgeVertical:top')
     for(const remaining of [false,true]){
       settings.select(remaining?'barMode:remaining':'barMode:used')
       await tick()
       const direction=model.items.find(i=>i.id==='edge').children.find(i=>i.id==='edgeDirection')
       assert.equal(direction.label,'进度条方向')
-      const [forward,back]=direction.children
-      assert.equal(forward.checked,!reverse)
-      assert.equal(back.checked,reverse)
-      assert.equal((await bridge.state()).edgeReverse,reverse)
-      assert.deepEqual(direction.children.map(i=>[i.symbols,i.label]),remaining?
-        [['⬒ / ◨','余量靠上 / 靠右'],['⬓ / ◧','余量靠下 / 靠左']]:
-        [['⬒ / ◨','用量靠上 / 靠右'],['⬓ / ◧','用量靠下 / 靠左']])
+      const [horizontal,vertical]=direction.children
+      const prefix=remaining?'余量靠':'用量靠'
+      assert.deepEqual(horizontal.children.map(i=>[i.symbols,i.label,i.checked]),
+        [['◧',prefix+'左',left],['◨',prefix+'右',!left]])
+      assert.deepEqual(vertical.children.map(i=>[i.symbols,i.label,i.checked]),
+        [['⬒',prefix+'上',!bottom],['⬓',prefix+'下',bottom]])
+      assert.equal((await bridge.state()).edgeLeft,left)
+      assert.equal((await bridge.state()).edgeBottom,bottom)
       const menu=trays.at(-1).items.find(i=>i.id==='edge')
-      assert.deepEqual(Array.from(menu.children,i=>i.id),['edgeAutoHide','edgeDirection','edgeTheme'])
+      assert.deepEqual(Array.from(menu.children,i=>i.id),['edgeAutoHide','edgeSource','edgeTheme','edgeDirection'])
     }
   }
 })
@@ -1555,12 +1612,12 @@ test('mini direction and power are independent, persisted and apply the same min
   const model=await settings.read()
   assert.equal(model.ranges.edgeLength.min,80)
   assert.equal((await bridge.state()).edgePower,false)
-  assert.equal((await bridge.state()).edgeReverse,false)
+  assert.equal((await bridge.state()).edgeLeft,false)
   let power
   settings.subscribe(model=>{power=model})
   assert.equal((await bridge.state()).edgeAutoHide,true)
   settings.adjust('edgeLength',84)
-  settings.select('edgeDirection:reverse')
+  settings.select('edgeHorizontal:left')
   assert.equal((await bridge.state()).edgePower,false)
   assert.equal(calls.at(-1)[1].length,84)
   await native.get('quota-action')({payload:'edgeTheme:power'})
@@ -1575,15 +1632,20 @@ test('mini direction and power are independent, persisted and apply the same min
   restart.settings.subscribe(model=>{power=model})
   await restart.bridge.onDock(()=>{})
   assert.equal(restart.calls.at(-1)[1].length,112)
-  assert.equal((await restart.bridge.state()).edgeReverse,true)
-  restart.settings.select('edgeTheme:standard')
+  assert.equal((await restart.bridge.state()).edgeLeft,true)
+  const theme=power.items.find(i=>i.id==='edge').children.find(i=>i.id==='edgeTheme')
+  const picker=restart.settings.rateMode(theme).children[1]
+  assert.deepEqual(picker.children.map(o=>o.textContent),['标准','红警电量管'])
+  assert.equal(picker.children.find(o=>o.selected).value,'edgeTheme:power')
+  picker.value='edgeTheme:standard'
+  picker.events.change()
   assert.equal(restart.calls.at(-1)[1].length,84)
-  assert.equal((await restart.bridge.state()).edgeReverse,true)
+  assert.equal((await restart.bridge.state()).edgeLeft,true)
   restart.settings.adjust('edgeLength',540)
-  restart.settings.select('edgeDirection:forward')
+  restart.settings.select('edgeHorizontal:right')
   restart.settings.select('edgeTheme:power')
   assert.equal(power.appearance.edgeLength,540)
-  assert.equal((await restart.bridge.state()).edgeReverse,false)
+  assert.equal((await restart.bridge.state()).edgeLeft,false)
 })
 
 test('native resize leaves edge attachment in place',async()=>{
@@ -1637,6 +1699,82 @@ test('daily hover follows the green edge above all curves without changing date 
   assert.match(read('dist/widget-layout.css'),/\.chart-daily-hit \{ fill: transparent; pointer-events: all/)
 })
 
+test('edge source pins a visible supplier window by ID without making requests',async()=>{
+  const source={id:'wallet',name:'Example',revision:'one',saved:true,
+    prepaid:{unit:'积分',mode:'balance'},viewSlots:[{id:'primary',label:'主窗口'}]}
+  const storage=new Map()
+  const respond=name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return [source]
+    if(name==='refresh')return {providers:{codex:{data:{windows:[
+      {id:'primary_window',periodMs:5*HOUR,usedPercent:20},
+      {id:'secondary_window',periodMs:168*HOUR,usedPercent:70}]}}}}
+    if(name==='refresh_extra_source')return {source,provider:{data:{windows:[{id:'primary',balance:5}]}}}
+    if(name==='codex_charts')return []
+    assert.fail(name)
+  }
+  const app=mock(respond,storage)
+  await app.events.get('DOMContentLoaded')()
+  const selector=app=>app.messages.findLast(m=>m.type==='model').value.items.find(x=>x.id==='edge').children[1]
+  const menu=selector(app)
+  assert.deepEqual(menu.children.map(x=>x.label),['自动','OpenAI Codex（5 小时）','OpenAI Codex（周额度）','Example（余额）'])
+  const before=app.calls.length
+  const input=app.settings.rateMode(menu).children[1]
+  input.value='edgeSource:wallet:primary'
+  input.events.change()
+  assert.equal((await app.bridge.state()).edgeSource,'wallet:primary')
+  assert.deepEqual(selector(app).children.map(x=>x.id),menu.children.map(x=>x.id))
+  app.bridge.preferences({order:['wallet','glm','codex']})
+  assert.deepEqual(selector(app).children.map(x=>x.label),['自动','Example（余额）','OpenAI Codex（5 小时）','OpenAI Codex（周额度）'])
+  assert.equal(selector(app).children[1].checked,true)
+  assert.equal(app.calls.length,before)
+  source.name='Renamed'
+  const next=mock(respond,storage)
+  await next.events.get('DOMContentLoaded')()
+  assert.equal(selector(next).children.find(x=>x.checked).label,'Renamed（余额）')
+  next.settings.select('visible-wallet')
+  assert.equal(selector(next).children.find(x=>x.checked).id,'auto')
+  assert.ok(!selector(next).children.some(x=>x.id==='wallet:primary'))
+})
+
+test('edge source switches the readout, meter and coupon timer together',()=>{
+  const source=read('dist/renderer.js')
+  const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
+  const state={preferences:{order:['codex','glm','wallet'],visible:['codex','glm','wallet']},
+    edgePower:true,extraProviders:[{id:'wallet',prepaid:{unit:'积分'},display:{decimals:1}}],
+    providers:{
+      codex:{data:{credits:1,windows:[{id:'primary_window',usedPercent:24,periodMs:5*HOUR},
+        {id:'secondary_window',usedPercent:42,periodMs:168*HOUR}]}},
+      glm:{data:{tokenWindow:{usedPercent:12,periodMs:5*HOUR},weeklyWindow:{usedPercent:95}}},
+      wallet:{data:{windows:[{id:'primary',balance:8.25},{id:'weekly',periodMs:168*HOUR,usedPercent:77}]}}
+    }}
+  const value={},label={},meter={replaceChildren(){}}
+  const edgeTab={dataset:{},style:{setProperty(){}},
+    querySelector:s=>({'.edge-label':label,'.edge-meter':meter,'.edge-value':value})[s]}
+  let used,credits
+  const context={state,edgeTab,document:{body:{dataset:{dock:'left'}}},format:require('../../desktop/quota-format.js'),
+    window:{quotaCreditTimer(_,data){credits=data?.credits},quotaPowerMeter(_,n){used=n}}}
+  const update=vm.runInNewContext([fn('prefs'),fn('displayPercent'),fn('updateEdgeTab'),'updateEdgeTab'].join('\n'),context)
+  const show=key=>{
+    state.edgeSource=key
+    update()
+    return [value.textContent,used,credits]
+  }
+  assert.deepEqual(show('auto'),['42%',42,1])
+  assert.deepEqual(show('codex:primary_window'),['24%',24,1])
+  assert.equal(label.textContent,'5h')
+  assert.deepEqual(show('glm:tokenWindow'),['12%',12,undefined])
+  assert.deepEqual(show('glm:weeklyWindow'),['95%',95,undefined])
+  assert.deepEqual(show('wallet:primary'),['8.3 积分',null,undefined])
+  assert.equal(edgeTab.dataset.balance,'true')
+  assert.deepEqual(show('wallet:weekly'),['77%',77,undefined])
+  assert.equal(edgeTab.dataset.balance,undefined)
+  delete state.providers.wallet
+  assert.deepEqual(show('wallet:primary'),['—',null,undefined])
+  state.preferences.visible=['codex']
+  assert.deepEqual(show('wallet:primary'),['42%',42,1])
+})
+
 test('the mini tab anchors the displayed metric to the selected side in both themes',()=>{
   const source=read('dist/renderer.js')
   const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
@@ -1646,20 +1784,23 @@ test('the mini tab anchors the displayed metric to the selected side in both the
   const meter={replaceChildren(){}},value={}
   const edgeTab={dataset:{},style:{setProperty(){}},
     querySelector:s=>({'.edge-label':{},'.edge-meter':meter,'.edge-value':value})[s]}
-  const context={state,edgeTab,format:require('../../desktop/quota-format.js'),
+  const context={state,edgeTab,document:{body:{dataset:{}}},format:require('../../desktop/quota-format.js'),
     window:{quotaCreditTimer(){},quotaPowerMeter(node,used){assert.equal(node,meter);assert.equal(used,30)}}}
   const update=vm.runInNewContext([fn('prefs'),fn('displayPercent'),fn('updateEdgeTab'),'updateEdgeTab'].join('\n'),context)
   for(const power of [false,true]){
     state.edgePower=power
-    for(const reverse of [false,true]){
-      state.edgeReverse=reverse
+    for(const dock of ['left','right','top','bottom'])for(const reverse of [false,true]){
+      context.document.body.dataset.dock=dock
+      state.edgeLeft=reverse
+      state.edgeBottom=!reverse
       for(const remaining of [true,false]){
         state.preferences.showRemaining=remaining
         update()
         assert.equal(value.textContent,remaining?'70%':'30%')
         // Unmirrored, the CSS fill and the power lamps put usage on the left and remaining on the right.
         const rightOrTop=edgeTab.dataset.reverse==='true'?!remaining:remaining
-        assert.equal(rightOrTop,!reverse,JSON.stringify({power,reverse,remaining}))
+        assert.equal(rightOrTop,['left','right'].includes(dock)?reverse:!reverse,
+          JSON.stringify({dock,power,reverse,remaining}))
       }
     }
   }
@@ -1679,7 +1820,7 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
     querySelector:s=>({'.edge-label':label,'.edge-meter':meter,'.edge-value':value})[s]}
   const source=read('dist/renderer.js')
   const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
-  const context={edgeTab,state,prefs:()=>prefs,format,window:{quotaCreditTimer(){}},el:(_,cls)=>({cls,style:{}})}
+  const context={edgeTab,state,document:{body:{dataset:{dock:'top'}}},prefs:()=>prefs,format,window:{quotaCreditTimer(){}},el:(_,cls)=>({cls,style:{}})}
   const update=vm.runInNewContext(fn('displayPercent')+'\n'+fn('updateEdgeTab')+'\nupdateEdgeTab',context)
   update(now)
   assert.equal(value.textContent,'92%')
@@ -1695,7 +1836,7 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)
   state.edgePower=true
-  state.edgeReverse=true
+  state.edgeLeft=true
   let used
   context.window.quotaPowerMeter=(node,n)=>{assert.equal(node,meter);used=n}
   update(now)
