@@ -703,27 +703,45 @@
       return row
     },
     decimalPlaces(item){
-      const row=el('label'),input=el('input')
+      const row=el('div'),box=el('div'),input=el('input')
       row.className='row'
+      box.className='decimal-stepper'
       input.className='decimal-places'
+      input.setAttribute('aria-label',item.label)
       input.type='number'
       input.min=item.children[0].id
       input.max=item.children.at(-1).id
       input.step='1'
       input.disabled=!item.enabled
       let selected=item.children.find(choice=>choice.checked)
-      input.value=selected.id
-      input.addEventListener('input',()=>{
-        const next=item.children.find(choice=>choice.id===input.value)
+      const stepButton=(delta,label)=>{
+        const button=el('button')
+        button.type='button'
+        button.setAttribute('aria-label',label+item.label)
+        button.addEventListener('click',()=>choose(item.children[item.children.indexOf(selected)+delta]))
+        return button
+      }
+      const minus=stepButton(-1,'减少'),plus=stepButton(1,'增加')
+      function sync(){
+        input.value=selected.id
+        const index=item.children.indexOf(selected)
+        minus.disabled=input.disabled||!item.children[index-1]?.enabled
+        plus.disabled=input.disabled||!item.children[index+1]?.enabled
+      }
+      function choose(next){
         if(!next||!next.enabled||next===selected)return
         selected=next
+        sync()
         send('select',next.key)
-      })
-      input.addEventListener('blur',()=>{input.value=selected.id})
+      }
+      sync()
+      input.addEventListener('input',()=>choose(item.children.find(choice=>choice.id===input.value)))
+      input.addEventListener('blur',sync)
       input.addEventListener('keydown',event=>{
         if(event.key==='Enter')input.blur()
       })
-      row.append(el('span',item.label),input)
+      box.append(minus,input,plus)
+      row.append(el('span',item.label),box)
       return row
     },
     rateMode(item){
